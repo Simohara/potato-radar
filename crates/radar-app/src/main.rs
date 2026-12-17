@@ -49,6 +49,9 @@ fn start_server(port: u16, game: Option<&Path>, prefs: view::Prefs) -> Option<Ch
     if prefs.personal {
         cmd.arg("--personal");
     }
+    if prefs.lan {
+        cmd.arg("--lan");
+    }
     if let Some(game) = game {
         cmd.arg("--game").arg(game);
     }

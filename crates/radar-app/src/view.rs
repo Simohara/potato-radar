@@ -235,6 +235,8 @@ pub enum Toggle {
     Stats,
     /// 简约 by the tabs: the roster draws only the key players in full.
     Compact,
+    /// 允许局域网连接: the server listens on the LAN too, for the macOS window (主辅机分离).
+    Lan,
 }
 
 /// The settings: Chinese ship names, and what an opened player shows.
@@ -254,11 +256,13 @@ pub struct Prefs {
     /// The roster's 简约 version: players with no mark and little pull on one line, ship, name and score
     /// (user, 2026-12-16: "只显示关键人的数据即可，普通人就略过写个pr").
     pub compact: bool,
+    /// 允许局域网连接: the server also answers the local network (another machine, e.g. the macOS window).
+    pub lan: bool,
 }
 impl Default for Prefs {
     fn default() -> Self {
         // user, 2026-12-12: "默认是请求军团的完整版,带勾选,去掉勾之后才不勾选"
-        Self { zh: true, karma: true, yuyuko: true, maps: Maps::Asia, model: Mode::Full, personal: false, update: true, stats: true, lang: Lang::Zh, compact: false }
+        Self { zh: true, karma: true, yuyuko: true, maps: Maps::Asia, model: Mode::Full, personal: false, update: true, stats: true, lang: Lang::Zh, compact: false, lan: false }
     }
 }
 

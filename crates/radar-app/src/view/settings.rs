@@ -9,7 +9,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let lang = crate::lang::now();
     let ship_names = matches!(lang, Lang::Zh | Lang::Tw | Lang::Ja);
     let map_names = matches!(lang, Lang::Zh | Lang::Ja);
-    let height = pitch * (9 + usize::from(ship_names) + usize::from(map_names)) as f32 - pen.hair;
+    let height = pitch * (10 + usize::from(ship_names) + usize::from(map_names)) as f32 - pen.hair;
     pen.fill(left, top, right - left, height, 8.0, WHITE);
     let mut n = 0;
     let mut next = |pen: &mut Pen| {
@@ -25,6 +25,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         (Toggle::Zh, "中文船名", v.prefs.zh, "set_zh", ship_names),
         (Toggle::Karma, "显示人品", v.prefs.karma, "set_karma", true),
         (Toggle::Yuyuko, "近7天战绩", v.prefs.yuyuko, "set_recent", true),
+        (Toggle::Lan, "允许局域网连接", v.prefs.lan, "set_lan", true),
     ];
     for (which, text, on, tip, _) in rows.into_iter().filter(|r| r.4) {
         let row = next(pen);

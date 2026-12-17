@@ -50,7 +50,7 @@ cargo run --release -p radar-cli -- --karma --pretty
 
 同一台路由器下的两台机器可以一台只开游戏、一台只开软件（有线、无线一样）：
 
-- **主机（开游戏的那台，Windows）**：`radar-app.exe serve --lan`（或 `cargo build --release -p radar-cli` 后的 `radar-cli serve --lan`）。`serve` 默认只监听 `127.0.0.1`；`--lan` 绑到所有网卡并把局域网地址打印出来（如 `http://192.168.1.20:5174/battle`），`--host IP` 只绑一个网卡，其余参数同 `serve`。主机算好阵容、评分、实况胜率和历史，别的机器只读它。
+- **主机（开游戏的那台，Windows）**：在设置里勾上「允许局域网连接」，窗口会把自带的后台服务带 `--lan` 重启（第一次运行 Windows 防火墙可能会询问，要允许）。也可以命令行跑 `radar-app.exe serve --lan`（或 `cargo build --release -p radar-cli` 后的 `radar-cli serve --lan`）。`serve` 默认只监听 `127.0.0.1`；`--lan` 绑到所有网卡并把局域网地址打印出来（如 `http://192.168.1.20:5174/battle`），`--host IP` 只绑一个网卡，其余参数同 `serve`。主机算好阵容、评分、实况胜率和历史，别的机器只读它。
 - **辅机（只开软件的那台，macOS）**：`cargo build --release -p radar-mac`，直接运行 `./target/release/radar-mac` 就行：启动时会用 UDP 广播（和 HTTP 同端口）自动寻找同网段的主机并连上；也可以在窗口里点「自动寻找主机」，或手动填地址（`radar-mac 192.168.1.20:5174`，或在「设置」里填，记在数据目录的 `mac-ui.json`）。主机换了 IP 也不用改配置。
 - 辅机读主机的 `/battle`、`/live`、`/frames`、`/history`，显示 阵容 / 实况 / 历史 三页。
 

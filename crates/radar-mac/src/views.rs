@@ -244,7 +244,7 @@ fn note(ui: &mut egui::Ui, app: &mut App) {
             } else {
                 ink_label(ui, "没有连上主机", 18.0, INK);
                 ui.add_space(4.0);
-                ui.label(RichText::new("开游戏的电脑上运行 radar-app.exe serve --lan，两台电脑连在同一个路由器下就行。").size(13.0).color(MUTE));
+                ui.label(RichText::new("开游戏的电脑上在 设置 里打开「允许局域网连接」，两台电脑连在同一个路由器下就行。").size(13.0).color(MUTE));
                 ui.add_space(10.0);
                 search_controls(ui, app);
             }
@@ -261,7 +261,7 @@ fn search_controls(ui: &mut egui::Ui, app: &mut App) {
             app.search();
         }
         if !app.connected && !app.searching && app.searched && app.found.is_empty() {
-            ink_label(ui, "没找到？确认主机开着 serve --lan，或者到「设置」手动填地址", 13.0, MUTE);
+            ink_label(ui, "没找到？确认主机的 设置 里打开了「允许局域网连接」，或者到「设置」手动填地址", 13.0, MUTE);
         }
     });
     if !app.found.is_empty() {
@@ -797,7 +797,7 @@ fn settings(ui: &mut egui::Ui, app: &mut App) {
             });
         });
         ui.add_space(4.0);
-        ui.label(RichText::new("主机（开游戏的电脑）运行 radar-app.exe serve --lan；同一路由器下的这台电脑会自动找到它，点一下就连上，以后打开自动连。").size(13.0).color(MUTE));
+        ui.label(RichText::new("主机（开游戏的电脑）在 设置 里打开「允许局域网连接」（也可以命令行运行 radar-app.exe serve --lan）；同一路由器下的这台电脑会自动找到它，点一下就连上，以后打开自动连。").size(13.0).color(MUTE));
         ui.add_space(8.0);
         search_controls(ui, app);
         ui.add_space(8.0);
@@ -819,7 +819,7 @@ fn settings(ui: &mut egui::Ui, app: &mut App) {
         ink_label(ui, "怎么用", 15.0, INK);
         ui.add_space(2.0);
         for line in [
-            "1. 主机（开游戏、装有 radar-app.exe 的电脑）运行：radar-app.exe serve --lan，它会打印局域网地址。",
+            "1. 主机（开游戏、装有 radar-app.exe 的电脑）在 设置 里打开「允许局域网连接」（也可以运行 radar-app.exe serve --lan）。",
             "2. 这台 Mac 打开 radar-mac：自动寻找局域网里的主机并连上；也可以随时点「自动寻找主机」。",
             "3. 主机进随机战或排位，这里就会出现阵容和实况；主机算好一切，这台电脑只负责显示。",
         ] {
