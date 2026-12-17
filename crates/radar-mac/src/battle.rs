@@ -374,7 +374,8 @@ pub fn chance(p: Option<f64>) -> String {
 
 /// Percentage points, signed.
 pub fn pp(d: f64, digits: usize) -> String {
-    format!("{}{:.digits$}%", if d < 0.0 { "−" } else { "+" }, (d * 100.0).abs())
+    // ASCII minus: the Unicode minus is not in the Chinese faces, and a fallback glyph sits at a different height
+    format!("{}{:.digits$}%", if d < 0.0 { "-" } else { "+" }, (d * 100.0).abs())
 }
 
 pub fn mmss(sec: f64) -> String {
@@ -489,7 +490,7 @@ mod tests {
         assert_eq!(chance(Some(0.427)), "43%");
         assert_eq!(mmss(125.0), "2:05");
         assert_eq!(pp(0.0123, 1), "+1.2%");
-        assert_eq!(pp(-0.0123, 1), "−1.2%");
+        assert_eq!(pp(-0.0123, 1), "-1.2%");
         assert_eq!(lean(Some(0.5)), "0%");
         assert_eq!(lean(Some(0.523)), "+5%");
         assert_eq!(verdict(None), ("暂无预判", Side::Even));
