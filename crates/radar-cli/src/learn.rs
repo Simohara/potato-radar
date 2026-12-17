@@ -300,6 +300,9 @@ mod tests {
 
     #[test]
     fn bot_padded_random_battle_is_skipped_and_remembered() {
+        if !radar_model_sys::HAS_MODEL {
+            return; // no win module on this target
+        }
         let bytes = include_bytes!("../tests/fixtures/bot_padded_random.wowsreplay");
         let (taken, fresh, me) = run_learn_on_fixture("bots", "20261215_000001_bot.wowsreplay", bytes);
         assert_eq!((taken, fresh), (0, 0));
@@ -309,6 +312,9 @@ mod tests {
 
     #[test]
     fn non_finite_logit_is_not_learned_and_not_reopened() {
+        if !radar_model_sys::HAS_MODEL {
+            return; // no win module on this target
+        }
         let bytes = include_bytes!("../tests/fixtures/one_sided_random.wowsreplay");
         let (taken, fresh, me) = run_learn_on_fixture("nan", "20261215_000002_onesided.wowsreplay", bytes);
         assert_eq!((taken, fresh), (0, 0));
@@ -319,6 +325,9 @@ mod tests {
 
     #[test]
     fn unfinished_non_random_or_stale_replays_are_passed_and_not_reopened() {
+        if !radar_model_sys::HAS_MODEL {
+            return; // no win module on this target
+        }
         let make_unfinished = |arena_json: &[u8]| {
             // Blowfish-ECB encrypted zlib stream of empty payload (replay::results returns None).
             const EMPTY_STREAM: [u8; 8] = [0x77, 0x73, 0x6a, 0xe7, 0x42, 0xfc, 0xe1, 0x50];

@@ -193,6 +193,8 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
     for n in 0..workers {
         let (cfg, fill, taken, report, stage) = (cfg.clone(), fill.clone(), taken.clone(), report.clone(), stage.join(n.to_string()));
         std::thread::spawn(move || {
+            // Windows only: the other systems have no per-thread priority to lower from the standard library
+            #[cfg(windows)]
             // SAFETY: changes the priority of the calling thread only
             unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL) };
             loop {

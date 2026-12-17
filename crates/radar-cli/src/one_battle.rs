@@ -511,6 +511,9 @@ mod tests {
 
     #[test]
     fn ranked_numbers_move_the_pre_battle_odds() {
+        if !radar_model_sys::HAS_MODEL {
+            return; // no win module on this target
+        }
         // seven a side, all alike in random battles; ours are strong in ranked
         let vehicles: Vec<String> = (1..=14).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i <= 7 { 1 } else { 2 })).collect();
         let arena = arena::parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"ranked","playersPerTeam":7,"mapName":"spaces/00_CO_ocean"}}"#, vehicles.join(",")).as_bytes()).unwrap();

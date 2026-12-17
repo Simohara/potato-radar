@@ -15,6 +15,10 @@ pub use wire::{from_bytes, to_bytes, Wire};
 #[cfg(feature = "host")]
 pub use host::*;
 
+/// Whether this build links the prebuilt win module (the Windows x64 library); without it (the stub host) every
+/// call answers None.
+pub const HAS_MODEL: bool = cfg!(not(radar_model_stub));
+
 #[doc(hidden)]
 pub use alloc::vec::Vec as WireVec;
 

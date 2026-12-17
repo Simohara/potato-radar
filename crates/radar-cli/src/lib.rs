@@ -2,7 +2,10 @@
 //! Without a file, uses the newest tempArenaInfo.json of the detected game.
 //! Players looked up in the last 6 hours come from the cache; `--force` ignores it.
 //!
-//! radar-cli serve [--port N] [--game DIR] [--region R] [--karma] [--yuyuko] [--model noapi|full] [--personal]
+//! radar-cli serve [--port N] [--game DIR] [--region R] [--karma] [--yuyuko] [--model noapi|full] [--personal] [--lan | --host IP]
+//! The server listens on 127.0.0.1 only unless told otherwise: `--lan` opens it to the local network (another
+//! machine on the same router, e.g. the macOS app with this one's address), `--host IP` to one interface. The
+//! machine with the game runs it; the other one only reads it (主辅机分离). The battle data is the same HTTP.
 //! Stays running for the UI: whenever the game starts a battle it builds the battle view (with the
 //!   GET /battle -> the current (or last) battle view, 204 before the first battle
 //!   GET /live   -> the latest live line (same shape as `watch`), 204 until the battle has started
@@ -52,6 +55,7 @@ use feed::{LiveFeed, Plans, Poll};
 use radar_core::plan_a::{self, seat};
 use radar_core::{arena, battle, cache, expected, fetch, game, live, ships, win};
 use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -61,6 +65,7 @@ pub async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     let mode = args.next_if(|a| matches!(a.as_str(), "watch" | "simulate" | "serve" | "unpack" | "prune-bots")).unwrap_or_default();
     let (mut files, mut game_dir, mut region, mut pretty, mut force, mut stream, mut speed, mut port) = (Vec::new(), None, None, false, false, None, 30.0, 5174u16);
+    let mut host = IpAddr::from([127, 0, 0, 1]);
     let mut personal = false;
     let mut dry_run = false;
     let mut opts = fetch::Options::default();
@@ -78,6 +83,8 @@ pub async fn run() -> Result<()> {
             "--stream" => stream = args.next().map(PathBuf::from),
             "--speed" => speed = args.next().and_then(|v| v.parse().ok()).filter(|v| *v > 0.0).context("--speed 要一个正数")?,
             "--port" => port = args.next().and_then(|v| v.parse().ok()).context("--port 要一个端口号")?,
+            "--lan" => host = IpAddr::from([0, 0, 0, 0]),
+            "--host" => host = args.next().and_then(|v| v.parse().ok()).context("--host 要一个 IP 地址")?,
             s if s.starts_with("--") => bail!("未知参数 {s}"),
             _ => files.push(PathBuf::from(a)),
         }
@@ -98,7 +105,7 @@ pub async fn run() -> Result<()> {
     }
     if mode == "serve" {
         let game_dir = game_dir.context("找不到游戏目录，请用 --game 指定")?;
-        return serve::serve(&game_dir, region, &data, opts, port, personal).await;
+        return serve::serve(&game_dir, region, &data, opts, SocketAddr::new(host, port), personal).await;
     }
     let file = match files.into_iter().next() {
         Some(f) => f,
