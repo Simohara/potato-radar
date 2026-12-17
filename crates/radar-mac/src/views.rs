@@ -1,7 +1,6 @@
 //! The window: a top bar with the tabs and four pages — 阵容, 实况, 历史, 设置 — drawn with egui. Colours and words
 //! follow radar-app's roster and live pages; the cards on a light ground are this window's own.
 use crate::battle::*;
-use crate::server::FoundHost;
 use crate::{App, Tab};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke};
 use radar_core::rating::{PR_CUTS, band};
@@ -97,6 +96,14 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
+/// A fixed-width cell of a row: the text starts at its left edge, cut with … when it does not fit, so the next
+/// column starts at the same place in every row.
+fn cell(ui: &mut egui::Ui, width: f32, text: RichText) {
+    ui.allocate_ui_with_layout(egui::vec2(width, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.add(egui::Label::new(text).truncate());
+    });
+}
+
 fn band_color(score: Option<f64>) -> Color32 {
     score.map_or(MUTE, |s| BAND[usize::from(band(s, &PR_CUTS)).min(7)])
 }
@@ -186,29 +193,31 @@ fn search_controls(ui: &mut egui::Ui, app: &mut App) {
         }
     });
     if !app.found.is_empty() {
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         let mut pick = None;
         for h in &app.found {
             let here = h.server == app.server && app.connected;
-            let text = if here { format!("{}（当前）", host_label(h)) } else { format!("连接 {}", host_label(h)) };
-            let button = egui::Button::new(RichText::new(text).size(14.0).color(if here { US } else { INK })).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(260.0, 28.0));
-            if ui.add_enabled(!here, button).clicked() {
-                pick = Some(h.server.clone());
-            }
+            egui::Frame::new().fill(GROUND).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (name, addr) = if h.name.is_empty() { (h.server.label(), String::new()) } else { (h.name.clone(), h.server.label()) };
+                    cell(ui, 170.0, RichText::new(name).strong().size(14.0).color(INK));
+                    cell(ui, 150.0, RichText::new(addr).size(12.0).color(MUTE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if here {
+                            chip(ui, "当前", US);
+                        } else if ui.add(egui::Button::new(RichText::new("连接").strong().color(Color32::WHITE)).fill(US).stroke(Stroke::NONE).corner_radius(CornerRadius::same(6)).min_size(egui::vec2(54.0, 24.0))).clicked() {
+                            pick = Some(h.server.clone());
+                        }
+                    });
+                });
+            });
         }
         if let Some(server) = pick {
             app.address = server.label();
             app.server = server;
             app.connect();
         }
-    }
-}
-
-fn host_label(h: &FoundHost) -> String {
-    if h.name.is_empty() {
-        h.server.label()
-    } else {
-        format!("{} · {}", h.name, h.server.label())
     }
 }
 
@@ -271,11 +280,9 @@ fn team(ui: &mut egui::Ui, t: &Team, ally: bool, expanded: &mut Option<String>) 
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let tier = roman(p.ship.tier);
-                        if !tier.is_empty() {
-                            chip(ui, tier, MUTE);
-                        }
-                        ui.label(RichText::new(kind_zh(&p.ship.kind)).size(11.0).color(MUTE));
-                        ui.label(RichText::new(p.ship_label()).strong().size(14.0).color(INK));
+                        cell(ui, 26.0, RichText::new(tier).size(11.0).color(MUTE).strong());
+                        cell(ui, 28.0, RichText::new(kind_zh(&p.ship.kind)).size(11.0).color(MUTE));
+                        cell(ui, 116.0, RichText::new(p.ship_label()).strong().size(14.0).color(INK));
                         for (text, color) in tags(p) {
                             chip(ui, text, color);
                         }
@@ -285,7 +292,7 @@ fn team(ui: &mut egui::Ui, t: &Team, ally: bool, expanded: &mut Option<String>) 
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(p.short_name()).size(12.0).color(if p.is_self { US } else { MUTE }).strong());
+                        cell(ui, 70.0, RichText::new(p.short_name()).size(12.0).color(if p.is_self { US } else { MUTE }).strong());
                         match (&p.overall, p.status.as_str()) {
                             (Some(o), _) => {
                                 ui.label(RichText::new(format!("{}场 · 胜率 {} · {}", int(Some(o.battles)), pct(Some(o.win_rate), 0), p.key_figure())).size(12.0).color(MUTE));
@@ -462,23 +469,35 @@ fn live(ui: &mut egui::Ui, app: &mut App) {
     ui.add_space(10.0);
     let enemies = top2(&frame.ship_weights, false);
     let allies = top2(&frame.ship_weights, true);
+    let gap = 12.0;
+    let half = ((ui.available_width() - gap) / 2.0).max(180.0);
     if !enemies.is_empty() || !allies.is_empty() {
-        card(ui, |ui| {
-            ui.columns(2, |cols| {
-                focus(&mut cols[0], "集火", "沉了它涨多少", US, &enemies, b);
-                focus(&mut cols[1], "保它", "它沉了掉多少", THEM, &allies[..allies.len().min(1)], b);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(half);
+                focus(ui, "集火", "沉了它涨多少", US, &enemies, b);
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(half);
+                focus(ui, "保它", "它沉了掉多少", THEM, &allies[..allies.len().min(1)], b);
             });
         });
     } else {
         let (threats, soft) = threats_and_soft(b);
         if !threats.is_empty() || !soft.is_empty() {
-            card(ui, |ui| {
-                ui.columns(2, |cols| {
-                    let rows = |players: &[&Player]| -> Vec<(String, String, String)> {
-                        players.iter().map(|p| (p.ship_label(), kind_zh(&p.ship.kind).to_string(), p.key_figure())).collect()
-                    };
-                    named_rows(&mut cols[0], "硬茬", "敌方最强的几个", THEM, &rows(&threats));
-                    named_rows(&mut cols[1], "突破口", "敌方最弱的几个", US, &rows(&soft));
+            let rows = |players: &[&Player]| -> Vec<(String, String, String)> {
+                players.iter().map(|p| (p.ship_label(), kind_zh(&p.ship.kind).to_string(), p.key_figure())).collect()
+            };
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    named_rows(ui, "硬茬", "敌方最强的几个", THEM, &rows(&threats));
+                });
+                ui.add_space(gap);
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    named_rows(ui, "突破口", "敌方最弱的几个", US, &rows(&soft));
                 });
             });
         }
@@ -512,45 +531,55 @@ fn live(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
-/// One column of 集火 or 保它: the ship, its kind and what its sinking is worth.
-fn focus(ui: &mut egui::Ui, title: &str, hint: &str, color: Color32, rows: &[&ShipWeight], b: &Battle) {
+/// One column of 集火/保它 or 硬茬/突破口: a card of its own, so the two columns line up apart.
+fn boxed(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    card(ui, add);
+}
+
+fn row_header(ui: &mut egui::Ui, title: &str, hint: &str, color: Color32) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).strong().size(15.0).color(color));
+        ui.label(RichText::new(title).strong().size(14.0).color(color));
         ui.label(RichText::new(hint).size(12.0).color(MUTE));
     });
-    if rows.is_empty() {
-        ui.label(RichText::new("–").size(13.0).color(MUTE));
-    }
-    for w in rows {
-        let (name, kind) = match b.player(w.account) {
-            Some(p) => (p.ship_label(), kind_zh(&p.ship.kind).to_string()),
-            None => (format!("?{}", w.account), String::new()),
-        };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(name).strong().size(14.0).color(INK));
-            ui.label(RichText::new(kind).size(12.0).color(MUTE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(pp(w.dp, 1)).strong().size(14.0).color(color));
+}
+
+/// 集火 or 保它: the ship, its kind and what its sinking is worth.
+fn focus(ui: &mut egui::Ui, title: &str, hint: &str, color: Color32, rows: &[&ShipWeight], b: &Battle) {
+    boxed(ui, |ui| {
+        row_header(ui, title, hint, color);
+        if rows.is_empty() {
+            ui.label(RichText::new("–").size(13.0).color(MUTE));
+        }
+        for w in rows {
+            let (name, kind) = match b.player(w.account) {
+                Some(p) => (p.ship_label(), kind_zh(&p.ship.kind).to_string()),
+                None => (format!("?{}", w.account), String::new()),
+            };
+            ui.horizontal(|ui| {
+                cell(ui, 112.0, RichText::new(name).strong().size(14.0).color(INK));
+                cell(ui, 28.0, RichText::new(kind).size(12.0).color(MUTE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(pp(w.dp, 1)).strong().size(14.0).color(color));
+                });
             });
-        });
-    }
+        }
+    });
 }
 
 /// A column of the pre-battle lists: ship, kind, his one key figure.
 fn named_rows(ui: &mut egui::Ui, title: &str, hint: &str, color: Color32, rows: &[(String, String, String)]) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(title).strong().size(15.0).color(color));
-        ui.label(RichText::new(hint).size(12.0).color(MUTE));
-    });
-    for (name, kind, figure) in rows {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(name).strong().size(14.0).color(INK));
-            ui.label(RichText::new(kind).size(12.0).color(MUTE));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(figure).size(13.0).color(MUTE));
+    boxed(ui, |ui| {
+        row_header(ui, title, hint, color);
+        for (name, kind, figure) in rows {
+            ui.horizontal(|ui| {
+                cell(ui, 112.0, RichText::new(name.clone()).strong().size(14.0).color(INK));
+                cell(ui, 28.0, RichText::new(kind.clone()).size(12.0).color(MUTE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(figure.clone()).size(13.0).color(MUTE));
+                });
             });
-        });
-    }
+        }
+    });
 }
 
 /// The win-chance curve across the battle so far: the even line dashed at the middle, the latest point marked.
@@ -617,14 +646,24 @@ fn history(ui: &mut egui::Ui, app: &mut App) {
                             None => ("–", MUTE),
                         };
                         let is_sel = selected.as_deref() == Some(p.id.as_str());
-                        let label = format!("{res}  {own} · {}  {}", map_name(&p.battle.map), p.battle.date_time.get(11..16).unwrap_or(""));
-                        let text = RichText::new(label).size(13.0).color(if is_sel { Color32::WHITE } else { color });
-                        let button = egui::Button::new(text)
+                        let ink = if is_sel { Color32::WHITE } else { INK };
+                        let soft = if is_sel { Color32::WHITE } else { MUTE };
+                        let row = egui::Frame::new()
                             .fill(if is_sel { US } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(ui.available_width(), 0.0));
-                        if ui.add(button).clicked() {
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    cell(ui, 18.0, RichText::new(res).size(12.0).color(if is_sel { Color32::WHITE } else { color }).strong());
+                                    cell(ui, 96.0, RichText::new(own).size(13.0).color(ink).strong());
+                                    cell(ui, 84.0, RichText::new(map_name(&p.battle.map)).size(12.0).color(soft));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(RichText::new(p.battle.date_time.get(11..16).unwrap_or("")).size(12.0).color(soft));
+                                    });
+                                });
+                            });
+                        if row.response.interact(Sense::click()).clicked() {
                             open = Some(p.id.clone());
                         }
                     }
