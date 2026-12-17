@@ -1,6 +1,7 @@
 //! The window: a top bar with the tabs and four pages — 阵容, 实况, 历史, 设置 — drawn with egui. Colours and words
 //! follow radar-app's roster and live pages; the cards on a light ground are this window's own.
 use crate::battle::*;
+use crate::server::FoundHost;
 use crate::{App, Tab};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke};
 use radar_core::rating::{PR_CUTS, band};
@@ -145,33 +146,80 @@ pub fn draw(app: &mut App, ctx: &egui::Context) {
     });
 }
 
-/// What the pages say when there is no battle on show.
-fn note(ui: &mut egui::Ui, app: &App) {
-    ui.add_space(36.0);
+/// What the pages say when there is no battle on show; without a server it looks for one.
+fn note(ui: &mut egui::Ui, app: &mut App) {
+    ui.add_space(30.0);
     ui.vertical_centered(|ui| {
-        let (title, hint) = if app.connected {
-            ("还没有对局", "主机那边进随机战（或排位）就会出来")
-        } else {
-            ("没有连上主机", "在「设置」里填主机地址，比如 192.168.1.20:5174")
-        };
-        ui.set_max_width(460.0);
+        ui.set_max_width(600.0);
         card(ui, |ui| {
-            ui.add_space(18.0);
-            ui.label(RichText::new(title).strong().size(18.0).color(INK));
-            ui.add_space(4.0);
-            ui.label(RichText::new(hint).size(13.0).color(MUTE));
-            ui.add_space(18.0);
+            ui.add_space(14.0);
+            if app.connected {
+                ui.label(RichText::new("还没有对局").strong().size(18.0).color(INK));
+                ui.add_space(4.0);
+                ui.label(RichText::new("主机那边进随机战（或排位）就会出来。").size(13.0).color(MUTE));
+            } else {
+                ui.label(RichText::new("没有连上主机").strong().size(18.0).color(INK));
+                ui.add_space(4.0);
+                ui.label(RichText::new("开游戏的电脑上运行 radar-app.exe serve --lan，两台电脑连在同一个路由器下就行。").size(13.0).color(MUTE));
+                ui.add_space(10.0);
+                search_controls(ui, app);
+            }
+            ui.add_space(14.0);
         });
     });
+}
+
+/// 「自动寻找主机」 and the hosts the last search found: one click connects.
+fn search_controls(ui: &mut egui::Ui, app: &mut App) {
+    ui.horizontal(|ui| {
+        let label = if app.searching { "正在寻找…" } else { "自动寻找主机" };
+        let button = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+            .fill(if app.searching { MUTE } else { US })
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(7))
+            .min_size(egui::vec2(140.0, 30.0));
+        if ui.add_enabled(!app.searching, button).clicked() {
+            app.search();
+        }
+        if !app.connected && !app.searching && app.searched && app.found.is_empty() {
+            ui.label(RichText::new("没找到？确认主机开着 serve --lan，或者到「设置」手动填地址").size(12.0).color(MUTE));
+        }
+    });
+    if !app.found.is_empty() {
+        ui.add_space(4.0);
+        let mut pick = None;
+        for h in &app.found {
+            let here = h.server == app.server && app.connected;
+            let text = if here { format!("{}（当前）", host_label(h)) } else { format!("连接 {}", host_label(h)) };
+            let button = egui::Button::new(RichText::new(text).size(14.0).color(if here { US } else { INK })).corner_radius(CornerRadius::same(7)).min_size(egui::vec2(260.0, 28.0));
+            if ui.add_enabled(!here, button).clicked() {
+                pick = Some(h.server.clone());
+            }
+        }
+        if let Some(server) = pick {
+            app.address = server.label();
+            app.server = server;
+            app.connect();
+        }
+    }
+}
+
+fn host_label(h: &FoundHost) -> String {
+    if h.name.is_empty() {
+        h.server.label()
+    } else {
+        format!("{} · {}", h.name, h.server.label())
+    }
 }
 
 // ---------- 阵容 ----------
 
 fn roster(ui: &mut egui::Ui, app: &mut App) {
-    let Some(b) = app.model.battle.as_ref() else {
+    if app.model.battle.is_none() {
         note(ui, app);
         return;
-    };
+    }
+    let Some(b) = app.model.battle.as_ref() else { return };
     let (word, side) = verdict(b.win.margin);
     card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -214,21 +262,27 @@ fn team(ui: &mut egui::Ui, t: &Team, ally: bool, expanded: &mut Option<String>) 
         for (i, p) in t.players.iter().enumerate() {
             let key = p.account_id.clone().unwrap_or_else(|| format!("{}-{i}", p.name));
             let open = expanded.as_deref() == Some(key.as_str());
+            let bg = if open { GROUND } else if i % 2 == 1 { Color32::from_rgb(0xfa, 0xfb, 0xfc) } else { Color32::TRANSPARENT };
             let frame = egui::Frame::new()
-                .fill(if open { GROUND } else { Color32::TRANSPARENT })
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(8, 5))
+                .fill(bg)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{} {}", roman(p.ship.tier), kind_zh(&p.ship.kind))).size(11.0).color(MUTE));
-                        ui.label(RichText::new(p.ship_label()).strong().size(14.0).color(INK));
-                        if let Some(pr) = p.score.filter(|_| p.overall.is_some() && !p.flags.afk_bot) {
-                            chip(ui, &int(Some(pr)), band_color(Some(pr)));
+                        let tier = roman(p.ship.tier);
+                        if !tier.is_empty() {
+                            chip(ui, tier, MUTE);
                         }
+                        ui.label(RichText::new(kind_zh(&p.ship.kind)).size(11.0).color(MUTE));
+                        ui.label(RichText::new(p.ship_label()).strong().size(14.0).color(INK));
                         for (text, color) in tags(p) {
                             chip(ui, text, color);
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let score = p.score.filter(|_| p.overall.is_some() && !p.flags.afk_bot);
+                            ui.label(RichText::new(int(score)).strong().size(16.0).color(band_color(score)));
+                        });
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(p.short_name()).size(12.0).color(if p.is_self { US } else { MUTE }).strong());
@@ -330,10 +384,11 @@ fn details(ui: &mut egui::Ui, p: &Player) {
 // ---------- 实况 ----------
 
 fn live(ui: &mut egui::Ui, app: &mut App) {
-    let (Some(b), Some(frame)) = (app.model.battle.as_ref(), app.model.live.as_ref()) else {
+    if app.model.battle.is_none() || app.model.live.is_none() {
         note(ui, app);
         return;
-    };
+    }
+    let (Some(b), Some(frame)) = (app.model.battle.as_ref(), app.model.live.as_ref()) else { return };
     let (word, side) = verdict(frame.p);
     let (open_word, open_side) = verdict(b.win.margin);
     card(ui, |ui| {
@@ -353,7 +408,7 @@ fn live(ui: &mut egui::Ui, app: &mut App) {
             ui.label(RichText::new(word).size(20.0).color(side_color(side)));
         });
         ui.add_space(4.0);
-        chart(ui, &app.model.curve, 150.0);
+        chart(ui, &app.model.curve, 128.0);
     });
 
     if let Some(o) = &frame.own {
@@ -369,7 +424,8 @@ fn live(ui: &mut egui::Ui, app: &mut App) {
                 Some(even) => format!("已打 {} · 五五开要 {}（{}%）", wan(Some(o.dealt)), wan(Some(even)), (o.dealt / even * 100.0).round()),
                 None => format!("已打 {} · 还差 {}", wan(Some(o.dealt)), wan(Some((o.target - o.dealt).max(0.0)))),
             };
-            ui.add(egui::ProgressBar::new(done as f32).text(text).desired_width(ui.available_width()).corner_radius(CornerRadius::same(6)).fill(if done >= 1.0 { GOLD } else { US }));
+            ui.add(egui::ProgressBar::new(done as f32).desired_width(ui.available_width()).corner_radius(CornerRadius::same(6)).fill(if done >= 1.0 { GOLD } else { US }));
+            ui.label(RichText::new(text).size(12.0).color(MUTE));
         });
     }
     if let Some(r) = &frame.risk {
@@ -519,11 +575,12 @@ fn chart(ui: &mut egui::Ui, curve: &[(f64, f64)], height: f32) {
     let at = |s: f64, p: f64| egui::pos2(inner.left() + ((s / t_max) as f32) * inner.width(), y_of(p));
     if points.len() >= 2 {
         let line: Vec<egui::Pos2> = points.iter().map(|(s, p)| at(*s, *p)).collect();
-        // a soft band under the line, then the line itself
-        let mut area = line.clone();
-        area.push(egui::pos2(inner.right(), inner.bottom()));
-        area.push(egui::pos2(inner.left(), inner.bottom()));
-        painter.add(egui::Shape::convex_polygon(area, US.gamma_multiply(0.08), Stroke::NONE));
+        // the area under the line, one quad per segment: any curve fills right, without a mesh to triangulate
+        let fill = Color32::from_rgb(0xdd, 0xea, 0xe3);
+        for w in line.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            painter.add(egui::Shape::convex_polygon(vec![a, b, egui::pos2(b.x, inner.bottom()), egui::pos2(a.x, inner.bottom())], fill, Stroke::NONE));
+        }
         painter.add(egui::Shape::line(line, Stroke::new(2.2_f32, US)));
     }
     if let Some((s, p)) = points.last() {
@@ -615,15 +672,27 @@ fn history(ui: &mut egui::Ui, app: &mut App) {
 fn settings(ui: &mut egui::Ui, app: &mut App) {
     ui.set_max_width(720.0);
     card(ui, |ui| {
-        ui.label(RichText::new("主机地址").strong().size(16.0).color(INK));
-        ui.label(
-            RichText::new("开游戏的那台电脑上跑 `radar-cli serve --lan`（或 `radar-app.exe serve --lan`），这里填它打印出来的局域网地址，比如 192.168.1.20:5174；本机自己跑时填 127.0.0.1:5174。")
-                .size(13.0)
-                .color(MUTE),
-        );
-        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let edit = ui.add(egui::TextEdit::singleline(&mut app.address).desired_width(260.0).hint_text("192.168.1.20:5174"));
+            ui.label(RichText::new("主机").strong().size(16.0).color(INK));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (state, color) = if app.connected {
+                    (format!("● 已连接 {}", app.server.label()), US)
+                } else if app.searching {
+                    ("正在寻找…".to_string(), MUTE)
+                } else {
+                    (format!("○ 未连接 {}", app.server.label()), THEM)
+                };
+                ui.label(RichText::new(state).size(13.0).color(color));
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(RichText::new("主机（开游戏的电脑）运行 radar-app.exe serve --lan；同一路由器下的这台电脑会自动找到它，点一下就连上，以后打开自动连。").size(13.0).color(MUTE));
+        ui.add_space(8.0);
+        search_controls(ui, app);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("或手动填地址").size(12.0).color(MUTE));
+            let edit = ui.add(egui::TextEdit::singleline(&mut app.address).desired_width(170.0).hint_text("192.168.1.20:5174"));
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("连接").clicked() || enter {
                 if let Some(server) = crate::server::Server::parse(&app.address) {
@@ -633,16 +702,23 @@ fn settings(ui: &mut egui::Ui, app: &mut App) {
                 }
             }
         });
-        ui.add_space(6.0);
-        let (state, color) = if app.connected { ("已连接", US) } else { ("未连接", THEM) };
-        ui.label(RichText::new(format!("当前 {} · {state}", app.server.label())).size(13.0).color(color));
+    });
+    ui.add_space(10.0);
+    card(ui, |ui| {
+        ui.label(RichText::new("怎么用").strong().size(15.0).color(INK));
+        ui.add_space(2.0);
+        for line in [
+            "1. 主机（开游戏、装有 radar-app.exe 的电脑）运行：radar-app.exe serve --lan，它会打印局域网地址。",
+            "2. 这台 Mac 打开 radar-mac：自动寻找局域网里的主机并连上；也可以随时点「自动寻找主机」。",
+            "3. 主机进随机战或排位，这里就会出现阵容和实况；主机算好一切，这台电脑只负责显示。",
+        ] {
+            ui.label(RichText::new(line).size(13.0).color(MUTE));
+        }
     });
     ui.add_space(10.0);
     card(ui, |ui| {
         ui.label(RichText::new("数据目录").strong().size(15.0).color(INK));
         ui.label(RichText::new(radar_core::data::dir().display().to_string()).size(13.0).color(MUTE));
-        ui.add_space(4.0);
-        ui.label(RichText::new("这是 macOS 版（radar-mac）：和 Windows 版一样读 `radar-cli serve` 的 /battle、/live、/history——主机算好一切，这里只负责显示。").size(13.0).color(MUTE));
     });
 }
 

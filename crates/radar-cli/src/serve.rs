@@ -68,6 +68,8 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     let opts = fetch::Options { yuyuko: false, ..opts };
     let state = Arc::new(Mutex::new(Served::default()));
     let listener = TcpListener::bind(addr).with_context(|| format!("端口 {} 用不了", addr.port()))?;
+    // the macOS window finds a server on the same network by itself (UDP on the same port answers)
+    announce(addr);
     let (log_dir, models, expected) = (data.join("live-log"), models_dir(data), data.join("expected.json"));
     std::fs::create_dir_all(&log_dir)?;
     // one table for both who add to it: the sync of finished replays and the settling of the battle just played
@@ -422,6 +424,38 @@ fn lan_ip() -> Option<IpAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("10.255.255.255:1").ok()?;
     Some(socket.local_addr().ok()?.ip())
+}
+
+/// The datagram a client on the same network sends (UDP, the HTTP port) to find `serve` without typing its address.
+pub const DISCOVER: &[u8] = b"POTATO-RADAR?";
+
+/// Answers discovery pings on UDP at the address the HTTP listens on: one JSON line, `{"app": "potato-radar",
+/// "port": …, "name": …}`. On a thread of its own; it tells only this machine's name and the port. A server open
+/// to the network answers broadcasts, so it binds all addresses; one on loopback answers loopback only (a client
+/// that found it could not reach the HTTP otherwise).
+fn announce(addr: SocketAddr) {
+    let bind = if addr.ip().is_loopback() { SocketAddr::new(addr.ip(), addr.port()) } else { SocketAddr::new(IpAddr::from([0, 0, 0, 0]), addr.port()) };
+    let Ok(socket) = UdpSocket::bind(bind) else { return };
+    let (port, name) = (addr.port(), host_name());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        loop {
+            let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+            if &buf[..n] != DISCOVER {
+                continue;
+            }
+            let reply = serde_json::json!({ "app": "potato-radar", "port": port, "name": name });
+            let _ = socket.send_to(reply.to_string().as_bytes(), from);
+        }
+    });
+}
+
+/// This machine's name, for the list of hosts a client finds.
+fn host_name() -> String {
+    if let Some(name) = ["COMPUTERNAME", "HOSTNAME"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
+        return name;
+    }
+    std::process::Command::new("hostname").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 /// `history::Settler` for every battle in the log, and /live for the one on show.

@@ -7,7 +7,7 @@ mod views;
 
 use battle::{Battle, Frame, Live, Past};
 use eframe::egui;
-use server::{Reply, Server};
+use server::{FoundHost, Reply, Server};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,8 @@ pub enum News {
     Curve(String, Vec<(f64, f64)>),
     /// Whether the server answered the last look.
     Up(bool),
+    /// What a search of the local network found.
+    Found(Vec<FoundHost>),
 }
 
 #[derive(Default)]
@@ -55,6 +57,13 @@ pub struct App {
     pub tab: Tab,
     pub model: Model,
     pub connected: bool,
+    /// Hosts the last search found on the local network.
+    pub found: Vec<FoundHost>,
+    pub searching: bool,
+    /// A search has finished at least once: [found] is its answer, not just the empty start.
+    pub searched: bool,
+    /// No address was given on the command line: a host found by the search may be taken by itself.
+    auto: bool,
     /// The player opened in 阵容: his account id, or `name-index` when he has none.
     pub expanded: Option<String>,
     gen: Arc<AtomicU64>,
@@ -85,7 +94,7 @@ fn save_saved(saved: &Saved) {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, server: Server) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, server: Server, given: bool) -> Self {
         views::setup(&cc.egui_ctx);
         let (tx, rx) = channel();
         let mut app = App {
@@ -94,12 +103,19 @@ impl App {
             tab: Tab::Roster,
             model: Model::default(),
             connected: false,
+            found: Vec::new(),
+            searching: false,
+            searched: false,
+            auto: !given,
             expanded: None,
             gen: Arc::new(AtomicU64::new(0)),
             tx,
             rx,
         };
         app.connect();
+        if !given {
+            app.search();
+        }
         app
     }
 
@@ -111,6 +127,18 @@ impl App {
         let (server, gen, tx) = (self.server.clone(), self.gen.clone(), self.tx.clone());
         std::thread::spawn(move || follow(server, gen, mine, tx));
         save_saved(&Saved { server: self.server.label() });
+    }
+
+    /// Looks for `serve` hosts on the local network (UDP broadcast); the answer lands on the channel.
+    pub fn search(&mut self) {
+        if self.searching {
+            return;
+        }
+        self.searching = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(News::Found(server::discover()));
+        });
     }
 
     /// Opens a logged battle in 历史: its roster at once, its win-chance curve from the server.
@@ -153,6 +181,12 @@ impl App {
                             self.model.open_past = None;
                         }
                     }
+                    // the newest battle opens by itself, so the page is never blank
+                    if self.model.open_past.is_none() {
+                        if let Some(id) = self.model.history.first().map(|p| p.id.clone()) {
+                            self.open_past(id);
+                        }
+                    }
                 }
                 News::Curve(id, curve) => {
                     if self.model.open_past.as_deref() == Some(id.as_str()) {
@@ -160,6 +194,19 @@ impl App {
                     }
                 }
                 News::Up(up) => self.connected = up,
+                News::Found(list) => {
+                    self.searching = false;
+                    self.searched = true;
+                    self.found = list;
+                    // no address on the command line and nothing connected yet: take the host the network answered with
+                    if self.auto && !self.connected {
+                        if let Some(first) = self.found.first().cloned() {
+                            self.address = first.server.label();
+                            self.server = first.server;
+                            self.connect();
+                        }
+                    }
+                }
             }
         }
     }
@@ -244,15 +291,13 @@ fn follow(server: Server, gen: Arc<AtomicU64>, mine: u64, tx: Sender<News>) {
 
 fn main() -> eframe::Result<()> {
     let saved = load_saved();
-    let server = std::env::args()
-        .nth(1)
-        .and_then(|a| Server::parse(&a))
-        .or_else(|| Server::parse(&saved.server))
-        .unwrap_or(Server { host: "127.0.0.1".into(), port: Server::DEFAULT_PORT });
+    let given = std::env::args().nth(1).and_then(|a| Server::parse(&a));
+    let server = given.clone().or_else(|| Server::parse(&saved.server)).unwrap_or(Server { host: "127.0.0.1".into(), port: Server::DEFAULT_PORT });
+    let with_arg = given.is_some();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1060.0, 700.0]).with_min_inner_size([760.0, 520.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1060.0, 640.0]).with_min_inner_size([760.0, 520.0]),
         ..Default::default()
     };
-    eframe::run_native("海猴通鉴", options, Box::new(move |cc| Ok(Box::new(App::new(cc, server)))))
+    eframe::run_native("海猴通鉴", options, Box::new(move |cc| Ok(Box::new(App::new(cc, server, with_arg)))))
 }
 

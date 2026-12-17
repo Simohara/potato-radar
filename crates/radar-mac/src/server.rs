@@ -2,8 +2,49 @@
 //! or on another one of the same network (`serve --lan`, 主辅机分离); the HTTP is the same either way.
 use serde::de::DeserializeOwned;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, Instant};
+
+/// The datagram `serve` answers (UDP, its HTTP port): `{"app": "potato-radar", "port": …, "name": …}` comes back.
+pub const DISCOVER: &[u8] = b"POTATO-RADAR?";
+
+/// A `serve` found on the local network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundHost {
+    pub server: Server,
+    /// This machine's name, as the server told it; empty when it has none.
+    pub name: String,
+}
+
+/// Asks the local network (broadcast) and this machine for `serve` hosts, waiting up to `wait` for answers.
+pub fn discover() -> Vec<FoundHost> {
+    discover_on(Server::DEFAULT_PORT, Duration::from_millis(1200))
+}
+
+fn discover_on(port: u16, wait: Duration) -> Vec<FoundHost> {
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else { return Vec::new() };
+    let _ = socket.set_broadcast(true);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(150)));
+    for target in [SocketAddr::from(([255, 255, 255, 255], port)), SocketAddr::from(([127, 0, 0, 1], port))] {
+        let _ = socket.send_to(DISCOVER, target);
+    }
+    let mut found: Vec<FoundHost> = Vec::new();
+    let mut buf = [0u8; 512];
+    let started = Instant::now();
+    while started.elapsed() < wait {
+        let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) else { continue };
+        if v["app"].as_str() != Some("potato-radar") {
+            continue;
+        }
+        let server = Server { host: from.ip().to_string(), port: v["port"].as_u64().unwrap_or(port as u64) as u16 };
+        if found.iter().any(|f| f.server == server) {
+            continue;
+        }
+        found.push(FoundHost { server, name: v["name"].as_str().unwrap_or_default().to_string() });
+    }
+    found
+}
 
 /// Where the server is: a host name or address and its port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +103,9 @@ impl Server {
             return Reply::Down;
         }
         let Some((head, body)) = reply.split_once("\r\n\r\n") else { return Reply::Down };
-        if head.starts_with("HTTP/1.1 200") {
+        // any HTTP version answers alike: the server speaks 1.1, other local servers may speak 1.0
+        let status = head.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok());
+        if status == Some(200) {
             Reply::Body(body.to_string())
         } else {
             Reply::Empty
@@ -94,6 +137,23 @@ mod tests {
         assert_eq!(Server::parse("desktop.local:5174").map(|s| s.label()), Some("desktop.local:5174".into()));
         assert_eq!(Server::parse(""), None);
         assert_eq!(Server::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn discovery_finds_a_server_that_answers() {
+        let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = responder.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            while let Ok((n, from)) = responder.recv_from(&mut buf) {
+                if &buf[..n] == DISCOVER {
+                    let reply = format!(r#"{{"app":"potato-radar","port":{port},"name":"Test PC"}}"#);
+                    let _ = responder.send_to(reply.as_bytes(), from);
+                }
+            }
+        });
+        let found = discover_on(port, Duration::from_millis(600));
+        assert_eq!(found, vec![FoundHost { server: Server { host: "127.0.0.1".into(), port }, name: "Test PC".into() }]);
     }
 
     #[test]
