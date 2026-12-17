@@ -46,6 +46,20 @@ cargo run --release -p radar-cli -- --karma --pretty
 
 程序每次启动都会自己去拉最新的船表和船强弱表，exe 里带的那份只是拉不到时的底。
 
+## macOS 与局域网（主辅机分离）
+
+同一台路由器下的两台机器可以一台只开游戏、一台只开软件（有线、无线一样）：
+
+- **主机（开游戏的那台，Windows）**：`radar-app.exe serve --lan`（或 `cargo build --release -p radar-cli` 后的 `radar-cli serve --lan`）。`serve` 默认只监听 `127.0.0.1`；`--lan` 绑到所有网卡并把局域网地址打印出来（如 `http://192.168.1.20:5174/battle`），`--host IP` 只绑一个网卡，其余参数同 `serve`。主机算好阵容、评分、实况胜率和历史，别的机器只读它。
+- **辅机（只开软件的那台，macOS）**：`cargo build --release -p radar-mac`，再 `./target/release/radar-mac 192.168.1.20:5174`；也可以直接启动，在「设置」里填主机地址点「连接」（地址记在数据目录的 `mac-ui.json`）。`radar-mac` 读主机的 `/battle`、`/live`、`/frames`、`/history`，显示 阵容 / 实况 / 历史 三页。
+
+macOS 说明：
+
+- `radar-app`（Win32 + Direct2D）仍是 Windows 专用；macOS 上的窗口是 `crates/radar-mac`（egui），界面只做了主辅机查看用的部分。
+- 胜率模型 `radar_model.lib` 只有 Windows x64：macOS 编译 `radar-core` / `radar-cli` 时 `radar-model-sys` 用一个无模型的宿主机（每个调用都答「没有模型」），所以 macOS 本地跑 `serve` 没有实时/赛前胜率；主辅机模式下这些都由主机算好，不受影响。
+- macOS 的数据目录是 `~/Library/Application Support/potato-radar`（其他 Unix 是 `$XDG_DATA_HOME/potato-radar` 或 `~/.local/share/potato-radar`）。
+- 需要模型的测试（`radar-cli` 的 `learn`、排位相关的几项）在没有模型的平台上直接跳过。
+
 ## 发布
 
 把 `radar-app.exe` 单独发，或者压成 zip。程序没有别的文件。
