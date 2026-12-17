@@ -822,6 +822,7 @@ dependencies = [
  "radar-model-sys",
  "regex",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

@@ -174,7 +174,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     // that has it; and ShipTool's table of how strong each ship is, which changes with every game version. A failure
     // costs nothing: the catalogue on disk and the table on disk or built in stay in use. Battles read both afresh.
     {
-        let (file, table, wg) = (data.join("ships-extra.json"), radar_core::shiptool::file(data), fetch::Clients::new()?.wg);
+        let (file, table, data_dir, wg) = (data.join("ships-extra.json"), radar_core::shiptool::file(data), data.to_path_buf(), fetch::Clients::new()?.wg);
         // each on its own: the encyclopedia is eleven slow pages, ShipTool three quick requests
         let http = wg.clone();
         tokio::spawn(async move {
@@ -184,6 +184,9 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             }
         });
         tokio::spawn(async move {
+            if let Err(e) = ships::refresh_online(region, &data_dir).await {
+                eprintln!("在线舰艇目录更新失败，沿用已有的: {e:#}");
+            }
             match ships::Catalog::load(Some(file)).fill_all(&wg, region).await {
                 Ok(added) => eprintln!("船表和 WG 对过了，新增 {added} 条"),
                 Err(e) => eprintln!("船表更新失败: {e:#}"),

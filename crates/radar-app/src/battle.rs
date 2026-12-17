@@ -9,10 +9,28 @@ use std::sync::LazyLock;
 pub struct Ship {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub names: HashMap<String, String>,
     pub kind: String,
     /// 0 for a ship the table does not know.
     #[serde(default)]
     pub tier: u8,
+}
+
+impl Ship {
+    /// Localized name from catalog translations, falling back to English / Simplified Chinese.
+    pub fn localized_name(&self, lang: Lang, local: bool) -> Option<&str> {
+        let keys: &[&str] = match (lang, local) {
+            (Lang::Zh, true) => &["zh-CN", "en"],
+            (Lang::Zh, false) => &["en", "zh-CN"],
+            (Lang::Tw, true) => &["zh-TW", "zh-CN", "en"],
+            (Lang::Tw, false) => &["en", "zh-TW", "zh-CN"],
+            (Lang::Ja, true) => &["ja", "en", "zh-CN"],
+            (Lang::Ja, false) => &["en", "zh-CN"],
+            (Lang::En, _) => &["en", "zh-CN"],
+        };
+        keys.iter().find_map(|k| self.names.get(*k).map(String::as_str).filter(|s| !s.is_empty()))
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -437,7 +455,9 @@ impl Player {
 
     /// In the window's language, or the English name when `zh` (设置's local names) is off.
     pub fn ship_name(&self, zh: bool) -> &str {
-        local_ship_name(&self.ship.id, zh).unwrap_or(&self.ship.name)
+        local_ship_name(&self.ship.id, zh)
+            .or_else(|| self.ship.localized_name(crate::lang::now(), zh))
+            .unwrap_or(&self.ship.name)
     }
 
     /// The one figure shown for a player: DD and CV are judged on win rate, BB and CA on damage.
@@ -783,5 +803,20 @@ mod tests {
         assert!(is_ship_name("維托里奧·維內托"));
         assert_eq!(crate::lang::t("敌方 維托里奧·維內托 血量 80%→10%(刚点亮)"), "敵方 維托里奧·維內托 血量 80%→10%(剛點亮)");
         crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn catalog_translations_fall_back_to_english_and_zh_cn() {
+        let mut names = HashMap::new();
+        names.insert("zh-CN".to_owned(), "仅简中".to_owned());
+        let ship_zh_only = Ship { id: "1".into(), name: "仅简中".into(), names, kind: "Cruiser".into(), tier: 8 };
+        assert_eq!(ship_zh_only.localized_name(Lang::En, true), Some("仅简中"));
+        assert_eq!(ship_zh_only.localized_name(Lang::Ja, true), Some("仅简中"));
+
+        let mut names = HashMap::new();
+        names.insert("en".to_owned(), "Only En".to_owned());
+        let ship_en_only = Ship { id: "2".into(), name: "Only En".into(), names, kind: "Destroyer".into(), tier: 10 };
+        assert_eq!(ship_en_only.localized_name(Lang::Zh, true), Some("Only En"));
+        assert_eq!(ship_en_only.localized_name(Lang::Tw, true), Some("Only En"));
     }
 }
