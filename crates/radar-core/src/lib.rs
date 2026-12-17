@@ -14,6 +14,7 @@ pub mod plan_a;
 pub mod rating;
 pub mod recent;
 pub mod review;
+pub mod scoring;
 pub mod seen;
 pub mod ships;
 pub mod shiptool;
