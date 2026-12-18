@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn a_test_ship_sails_as_the_ship_it_was_matched_against() {
-        let ship = |id: &str, tier: u8, kind: &str| Ship { id: id.into(), name: "x".into(), tier, kind: kind.into(), nation: "usa".into(), stand_in: None };
+        let ship = |id: &str, tier: u8, kind: &str| Ship { id: id.into(), name: "x".into(), tier, kind: kind.into(), nation: "usa".into(), stand_in: None, lesta: false };
         let unknown = |id: &str| ship(id, 0, "Unknown");
         // our side has a test ship where theirs has a tier-10 cruiser no ship of ours matches
         let got = stand_ins(vec![(true, ship("1", 10, "Battleship")), (true, unknown("99")), (false, ship("2", 10, "Battleship")), (false, ship("3", 10, "Cruiser"))]);

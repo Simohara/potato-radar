@@ -29,6 +29,9 @@ pub struct Ship {
     /// read this id (`battle::stand_ins`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stand_in: Option<String>,
+    /// True when resolved from the Lesta (Mir Korabley) catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lesta: bool,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +43,7 @@ struct CatalogFile {
 pub struct Catalog {
     ships: HashMap<String, CatalogShip>,
     cache_file: Option<PathBuf>,
+    lesta: bool,
     /// How strong each ship is among its tier and class (`shiptool`), by the ships known when the catalogue was read:
     /// a ship learned later has none until the next battle.
     strength: std::sync::Arc<crate::shiptool::Strength>,
@@ -84,14 +88,34 @@ fn testing_file(cache_file: Option<&PathBuf>) -> Option<PathBuf> {
     cache_file.map(|p| p.with_file_name("ships-testing.json"))
 }
 
-fn bundled() -> HashMap<String, CatalogShip> {
-    serde_json::from_str::<CatalogFile>(include_str!("../resources/ships.json")).expect("bundled ships.json").ships
+fn bundled_wg() -> HashMap<String, CatalogShip> {
+    serde_json::from_str::<CatalogFile>(include_str!("../resources/ships-wg.json")).expect("bundled ships-wg.json").ships
+}
+
+fn bundled_lesta() -> HashMap<String, CatalogShip> {
+    serde_json::from_str::<CatalogFile>(include_str!("../resources/ships-lesta.json")).expect("bundled ships-lesta.json").ships
 }
 
 impl Catalog {
     /// `cache_file` keeps ships fetched from the encyclopedia between runs.
+    /// Loads WG with Lesta as fallback for unknown-region callers.
     pub fn load(cache_file: Option<PathBuf>) -> Self {
-        let mut ships = bundled();
+        let mut ships = bundled_lesta();
+        ships.extend(bundled_wg());
+        Self::finish_load(ships, cache_file, false)
+    }
+
+    /// Region-aware catalog: `Region::Ru` overlays Lesta on WG; other regions load WG only so Lesta ids never overwrite WG.
+    pub fn load_for(cache_file: Option<PathBuf>, region: Region) -> Self {
+        let mut ships = bundled_wg();
+        let lesta = region == Region::Ru;
+        if lesta {
+            ships.extend(bundled_lesta());
+        }
+        Self::finish_load(ships, cache_file, lesta)
+    }
+
+    fn finish_load(mut ships: HashMap<String, CatalogShip>, cache_file: Option<PathBuf>, lesta: bool) -> Self {
         if let Some(extra) = cache_file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
             if let Ok(extra) = serde_json::from_str::<HashMap<String, CatalogShip>>(&extra) {
                 ships.extend(extra);
@@ -104,7 +128,7 @@ impl Catalog {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| serde_json::from_str(include_str!("../resources/ships-testing.json")).expect("bundled ships-testing.json"));
-        Self { ships, cache_file, strength: std::sync::Arc::new(strength), testing }
+        Self { ships, cache_file, lesta, strength: std::sync::Arc::new(strength), testing }
     }
 
     /// A ship no table has (a test ship from a test client, or one the encyclopedia has not got yet) or one in testing.
@@ -128,8 +152,8 @@ impl Catalog {
 
     pub fn get(&self, id: &str) -> Ship {
         match self.ships.get(id) {
-            Some(s) => Ship { id: id.into(), name: s.name.clone(), tier: s.tier, kind: s.kind.clone(), nation: s.nation.clone(), stand_in: None },
-            None => Ship { id: id.into(), name: "Unknown ship".into(), tier: 0, kind: "Unknown".into(), nation: "unknown".into(), stand_in: None },
+            Some(s) => Ship { id: id.into(), name: s.name.clone(), tier: s.tier, kind: s.kind.clone(), nation: s.nation.clone(), stand_in: None, lesta: self.lesta },
+            None => Ship { id: id.into(), name: "Unknown ship".into(), tier: 0, kind: "Unknown".into(), nation: "unknown".into(), stand_in: None, lesta: self.lesta },
         }
     }
 
@@ -200,9 +224,9 @@ impl Catalog {
     /// added since this catalogue was read.
     fn save(&self) -> Result<()> {
         let Some(path) = &self.cache_file else { return Ok(()) };
-        let base = bundled();
+        let (wg, lesta) = (bundled_wg(), bundled_lesta());
         let mut extra: HashMap<String, CatalogShip> = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        extra.extend(self.ships.iter().filter(|(id, _)| !base.contains_key(*id)).map(|(id, ship)| (id.clone(), ship.clone())));
+        extra.extend(self.ships.iter().filter(|(id, _)| !wg.contains_key(*id) && !lesta.contains_key(*id)).map(|(id, ship)| (id.clone(), ship.clone())));
         Ok(crate::cache::replace(path, serde_json::to_vec_pretty(&extra)?)?)
     }
 }
@@ -287,5 +311,14 @@ mod tests {
         let mut lesta = battle(testing, known);
         lesta["clientVersionFromXml"] = serde_json::json!("26.12.0.0");
         assert!(!c.plays_test_ship(&lesta), "Lesta's battles are not filtered");
+    }
+
+    #[test]
+    fn lesta_and_wg_catalogs_are_isolated_by_region() {
+        let wg = Catalog::load_for(None, Region::Asia);
+        let ru = Catalog::load_for(None, Region::Ru);
+        assert_eq!(wg.get("3257808336").tier, 0); // Veles is Lesta-only
+        assert_eq!(ru.get("3257808336").name, "Veles");
+        assert_eq!(ru.get("3248404240").name, "Statenland");
     }
 }

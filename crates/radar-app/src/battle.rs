@@ -33,6 +33,8 @@ pub struct Ship {
     /// A test ship no table has sails as this one (`radar_core::battle::stand_ins`).
     #[serde(default)]
     pub stand_in: Option<String>,
+    #[serde(default)]
+    pub lesta: bool,
 }
 
 #[derive(Deserialize, Clone)]
@@ -542,7 +544,7 @@ impl Player {
 
     /// In the window's language, or the English name when `zh` (设置's local names) is off.
     pub fn ship_name(&self, zh: bool) -> &str {
-        local_ship_name(&self.ship.id, zh).unwrap_or(&self.ship.name)
+        local_ship_name_for(&self.ship.id, zh, self.ship.lesta).unwrap_or(&self.ship.name)
     }
 
     /// The one figure shown for a player: DD and CV are judged on win rate, BB and CA on damage.
@@ -601,6 +603,9 @@ pub fn zh_ship_name(id: &str) -> Option<&'static str> {
 static JA: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-ja.json")).unwrap_or_default());
 static TW: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-tw.json")).unwrap_or_default());
 static HANT: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-hant.json")).unwrap_or_default());
+static LESTA_ZH: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-zh.json")).unwrap_or_default());
+static LESTA_TW: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-tw.json")).unwrap_or_default());
+static LESTA_JA: LazyLock<HashMap<String, String>> = LazyLock::new(|| serde_json::from_str(include_str!("../../../ui/fixtures/ship-names-lesta-ja.json")).unwrap_or_default());
 
 /// A Japanese or Traditional Chinese ship's name: said as it is in a sentence of either language.
 pub fn is_ship_name(s: &str) -> bool {
@@ -612,6 +617,22 @@ pub fn is_ship_name(s: &str) -> bool {
 /// None in an English window, when `local` is off (except Traditional Chinese, which falls back to `zh_tw`), or for
 /// a ship the pack lacks: the English name then.
 pub fn local_ship_name(id: &str, local: bool) -> Option<&'static str> {
+    local_ship_name_for(id, local, false)
+}
+
+/// Like [`local_ship_name`], checking Lesta-specific tables first when `lesta` is true.
+pub fn local_ship_name_for(id: &str, local: bool, lesta: bool) -> Option<&'static str> {
+    if lesta {
+        let hit = match crate::lang::now() {
+            Lang::Tw if !local => LESTA_TW.get(id).map(String::as_str),
+            Lang::Zh if local => LESTA_ZH.get(id).map(String::as_str),
+            Lang::Ja if local => LESTA_JA.get(id).map(String::as_str),
+            _ => None,
+        };
+        if hit.is_some() {
+            return hit;
+        }
+    }
     match crate::lang::now() {
         Lang::Tw => if local { HANT.get(id) } else { TW.get(id) }.map(String::as_str),
         _ if !local => None,

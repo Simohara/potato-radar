@@ -180,7 +180,7 @@ fn map_id(arena: &arena::Arena) -> &str {
 async fn load_battle(file: &Path, region: game::Region, data: &Path, opts: fetch::Options, force: bool, with_win: bool) -> Result<(arena::Arena, battle::BattleView)> {
     let arena = arena::read_arena(file)?;
     let clients = fetch::Clients::new()?;
-    let mut catalog = ships::Catalog::load(Some(data.join("ships-extra.json")));
+    let mut catalog = ships::Catalog::load_for(Some(data.join("ships-extra.json")), region);
     let mut players = cache::PlayerCache::load(Some(data.join("players.json")));
     let ids: Vec<String> = arena.vehicles.iter().map(|v| v.ship_id.clone()).collect();
     let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();

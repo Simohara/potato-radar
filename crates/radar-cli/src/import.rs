@@ -281,7 +281,7 @@ async fn prepare(cfg: &Cfg, clients: &fetch::Clients, id: &str, file: &Path, rea
     let began = Instant::now();
     let (read, path) = (read.clone(), file.to_path_buf());
     let (arena, stream) = tokio::task::spawn_blocking(move || read(&path)).await??;
-    if ships::Catalog::load(Some(cfg.data.join("ships-extra.json"))).plays_test_ship(&arena) {
+    if ships::Catalog::load_for(Some(cfg.data.join("ships-extra.json")), cfg.region).plays_test_ship(&arena) {
         anyhow::bail!("本人开的是测试船，不读");
     }
     let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
@@ -395,7 +395,7 @@ pub(crate) async fn seats_for_learning(cfg: Arc<Cfg>, recent: Arc<Recent>, state
     eprintln!("个人修正：最近 {DAYS} 天有 {} 局随机战没有开局战绩，后台慢速去查（缓存里有的人不重查）", todo.len());
     let Ok(clients) = fetch::Clients::slow() else { return };
     let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
-    let catalog = ships::Catalog::load(Some(cfg.data.join("ships-extra.json")));
+    let catalog = ships::Catalog::load_for(Some(cfg.data.join("ships-extra.json")), cfg.region);
     let expected = expected::cached(&cfg.data.join("expected.json")).unwrap_or_default();
     let (started, mut done, mut left, mut failed) = (Instant::now(), 0, 0, 0);
     for (id, file) in todo {
@@ -493,7 +493,7 @@ fn run_through(cfg: &Cfg, stage: &Path, job: Job) -> Result<(PathBuf, i64)> {
     let account = replay::results(&stream).context("录像里没有结算")?["accountDBID"].as_i64().context("结算里没有本人")?;
     let arena = arena::parse_arena_bytes(&serde_json::to_vec(&arena)?)?;
     // the tables as they are on disk: the program keeps them up to date at every start
-    let (catalog, expected_file) = (ships::Catalog::load(Some(cfg.data.join("ships-extra.json"))), cfg.data.join("expected.json"));
+    let (catalog, expected_file) = (ships::Catalog::load_for(Some(cfg.data.join("ships-extra.json")), job.region), cfg.data.join("expected.json"));
     let expected = expected::cached(&expected_file).unwrap_or_default();
     let mut view = battle::build(&arena, job.region, job.players, &catalog, &expected);
     let logs = cfg.data.join("live-log");

@@ -249,7 +249,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             }
         });
         tokio::spawn(async move {
-            match ships::Catalog::load(Some(file)).fill_all(&wg, region).await {
+            match ships::Catalog::load_for(Some(file), region).fill_all(&wg, region).await {
                 Ok(added) => eprintln!("船表和 WG 对过了，新增 {added} 条"),
                 Err(e) => eprintln!("船表更新失败: {e:#}"),
             }

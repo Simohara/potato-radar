@@ -68,7 +68,7 @@ where
     let opts = opts.of(&arena);
     let expected_file = data.join("expected.json");
     // what is on disk, until the network has completed it
-    let mut tables = (ships::Catalog::load(Some(data.join("ships-extra.json"))), expected::cached(&expected_file).unwrap_or_default());
+    let mut tables = (ships::Catalog::load_for(Some(data.join("ships-extra.json")), region), expected::cached(&expected_file).unwrap_or_default());
     let ids: Vec<String> = arena.vehicles.iter().map(|v| v.ship_id.clone()).collect();
     let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
     let mut cache = cache::PlayerCache::load(Some(data.join("players.json")));
