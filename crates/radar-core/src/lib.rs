@@ -18,6 +18,7 @@ pub mod rating;
 pub mod recent;
 pub mod relay;
 pub mod review;
+pub mod scoring;
 pub mod seal;
 pub mod seen;
 pub mod ships;
