@@ -203,6 +203,7 @@ fn listed() -> Vec<(PathBuf, Source)> {
     found
 }
 
+#[cfg(windows)]
 fn steam_libraries() -> Vec<PathBuf> {
     let Ok(key) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(r"Software\Valve\Steam") else {
         return vec![];
@@ -215,6 +216,12 @@ fn steam_libraries() -> Vec<PathBuf> {
         }
     }
     libraries
+}
+
+/// Off Windows there is no registry to ask for Steam's library folders.
+#[cfg(not(windows))]
+fn steam_libraries() -> Vec<PathBuf> {
+    vec![]
 }
 
 /// Newest tempArenaInfo.json under `replays`, as ApeRadar scans it (depth 7, 600 dirs), or the one in `profile`: a

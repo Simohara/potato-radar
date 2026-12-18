@@ -8,7 +8,7 @@ use radar_core::history::{self, Settler};
 use radar_core::recent::store::{self, Progress, Store};
 use radar_core::recent::{summary, Log, Row};
 use radar_core::{arena, expected, fetch, game, live, relay, seen, ships, upload};
-use std::net::TcpListener;
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -82,7 +82,7 @@ fn split_account_query(path: &str) -> (&str, Option<i64>) {
     (base, account)
 }
 
-pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, data: &Path, opts: fetch::Options, port: u16, personal: bool, use_relay: bool, beat: Option<String>, uploads: Vec<String>) -> Result<()> {
+pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, data: &Path, opts: fetch::Options, addr: SocketAddr, personal: bool, use_relay: bool, beat: Option<String>, uploads: Vec<String>) -> Result<()> {
     let mut region = match forced_region {
         Some(r) => r,
         None => game::detect_region(game_dir)?,
@@ -92,7 +92,9 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     let state = Arc::new(Mutex::new(Served::default()));
     // the shared stats cache (it asks for Asia only)
     let relay = use_relay.then(|| relay::Relay::new(data).map_err(|e| eprintln!("共享缓存不可用: {e:#}")).ok()).flatten().map(Arc::new);
-    let listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| format!("端口 {port} 用不了"))?;
+    let listener = TcpListener::bind(addr).with_context(|| format!("端口 {} 用不了", addr.port()))?;
+    // the macOS window finds a server on the same network by itself (UDP on the same port answers)
+    announce(addr);
     let (log_dir, models, expected) = (data.join("live-log"), models_dir(data), data.join("expected.json"));
     std::fs::create_dir_all(&log_dir)?;
     // a new install reads the battles played from now on; the older replays wait for 导入录像
@@ -217,7 +219,15 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
         };
         std::thread::spawn(move || http::http(listener, &state, history, import, long));
     }
-    eprintln!("http://127.0.0.1:{port}/battle 和 /live；游戏目录 {}；等待对局…", game_dir.display());
+    let port = addr.port();
+    if addr.ip().is_unspecified() {
+        match lan_ip() {
+            Some(ip) => eprintln!("http://{ip}:{port}/battle 和 /live（局域网的其他机器连这个地址，本机 http://127.0.0.1:{port}）；游戏目录 {}；等待对局…", game_dir.display()),
+            None => eprintln!("http://127.0.0.1:{port}/battle 和 /live（没找到局域网地址，已监听 {addr}）；游戏目录 {}；等待对局…", game_dir.display()),
+        }
+    } else {
+        eprintln!("http://{addr}/battle 和 /live；游戏目录 {}；等待对局…", game_dir.display());
+    }
     // At every start and beside everything else (the user, 2026-12-12: "船强弱和船表可以在每次启动的时候自己去拉取更新"):
     // the whole encyclopedia, so that a ship released since this program was built is known before the first battle
     // that has it; and ShipTool's table of how strong each ship is, which changes with every game version. A failure
@@ -480,12 +490,82 @@ pub(crate) fn local_now() -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
 }
 
-/// The same moment as [year, month, day, hour, minute, second].
+/// The same moment as [year, month, day, hour, minute, second], in the machine's local time.
+#[cfg(windows)]
 fn local_time() -> [u16; 6] {
     let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
     // SAFETY: only fills the struct it is given
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
     [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond]
+}
+
+/// The same moment through the C runtime, which knows the machine's zone.
+#[cfg(unix)]
+fn local_time() -> [u16; 6] {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call, which fills `tm` and keeps no reference to it
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return [1970, 1, 1, 0, 0, 0];
+    }
+    [(tm.tm_year + 1900) as u16, (tm.tm_mon + 1) as u16, tm.tm_mday as u16, tm.tm_hour as u16, tm.tm_min as u16, tm.tm_sec as u16]
+}
+
+/// UTC where the platform has neither: stamps stay ordered, only the hour may be off.
+#[cfg(not(any(windows, unix)))]
+fn local_time() -> [u16; 6] {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // days since 1970-01-01 -> (year, month, day), Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = if month <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 };
+    [year as u16, month as u16, day as u16, (rest / 3600) as u16, (rest % 3600 / 60) as u16, (rest % 60) as u16]
+}
+
+/// The address this machine has on its default route: what another machine on the same network reaches it by.
+/// A UDP socket's `connect` sends nothing; it only asks the kernel which local address would be used.
+fn lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("10.255.255.255:1").ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// The datagram a client on the same network sends (UDP, the HTTP port) to find `serve` without typing its address.
+pub const DISCOVER: &[u8] = b"POTATO-RADAR?";
+
+/// Answers discovery pings on UDP at the address the HTTP listens on: one JSON line, `{"app": "potato-radar",
+/// "port": …, "name": …}`. On a thread of its own; it tells only this machine's name and the port. A server open
+/// to the network answers broadcasts, so it binds all addresses; one on loopback answers loopback only (a client
+/// that found it could not reach the HTTP otherwise).
+fn announce(addr: SocketAddr) {
+    let bind = if addr.ip().is_loopback() { SocketAddr::new(addr.ip(), addr.port()) } else { SocketAddr::new(IpAddr::from([0, 0, 0, 0]), addr.port()) };
+    let Ok(socket) = UdpSocket::bind(bind) else { return };
+    let (port, name) = (addr.port(), host_name());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        loop {
+            let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+            if &buf[..n] != DISCOVER {
+                continue;
+            }
+            let reply = serde_json::json!({ "app": "potato-radar", "port": port, "name": name });
+            let _ = socket.send_to(reply.to_string().as_bytes(), from);
+        }
+    });
+}
+
+/// This machine's name, for the list of hosts a client finds.
+fn host_name() -> String {
+    if let Some(name) = ["COMPUTERNAME", "HOSTNAME"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())) {
+        return name;
+    }
+    std::process::Command::new("hostname").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 /// `history::Settler` for every battle in the log, and /live for the one on show.

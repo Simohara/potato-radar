@@ -53,6 +53,9 @@ fn start_server(port: u16, game: Option<&Path>, prefs: view::Prefs) -> Option<Ch
     if prefs.personal {
         cmd.arg("--personal");
     }
+    if prefs.lan {
+        cmd.arg("--lan");
+    }
     // neither till the window about them is answered (`Prefs::share_asked`)
     if prefs.relay && prefs.share_asked {
         cmd.arg("--relay");
