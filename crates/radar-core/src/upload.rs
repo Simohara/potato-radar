@@ -94,9 +94,28 @@ pub fn registration(head: &Value, mode: &str, region: &str) -> Option<relay_prot
 /// Minutes to add to local time for UTC, as Windows has it now (daylight saving included).
 // shortcut: the bias of now, not of the battle's day; a battle uploaded across a daylight-saving change is an hour
 // off and kept as another battle, fine while uploads follow battles by minutes
+#[cfg(windows)]
 fn utc_bias() -> i64 {
     let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation");
     key.and_then(|k| k.get_value::<u32, _>("ActiveTimeBias")).map_or(0, |b| i64::from(b as i32))
+}
+
+/// The same bias through the C runtime (daylight saving included).
+#[cfg(unix)]
+fn utc_bias() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call, which fills `tm` and keeps no reference to it
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return 0;
+    }
+    tm.tm_gmtoff / 60
+}
+
+/// No zone to ask where there is neither.
+#[cfg(not(any(windows, unix)))]
+fn utc_bias() -> i64 {
+    0
 }
 
 impl Uploader {

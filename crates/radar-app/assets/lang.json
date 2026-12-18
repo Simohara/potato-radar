@@ -5138,5 +5138,20 @@
 "Server fetching",
 "サーバー代理取得中",
 "伺服器代查中"
+],
+"局域网": [
+"LAN",
+"LAN",
+"區域網路"
+],
+"允许局域网连接": [
+"Allow LAN connections",
+"LAN 接続を許可",
+"允許區域網路連線"
+],
+"勾上后，后台服务会对局域网开放：同一路由器下的另一台电脑（比如 Mac 上的 radar-mac）能自己找到并连上这台机器，看阵容、实况胜率和历史。第一次可能会弹 Windows 防火墙，要点允许。切换会重启后台。": [
+"When on, the background server opens to the local network: another computer on the same router (such as radar-mac on a Mac) finds this machine by itself and shows the roster, live win odds and history. Windows Firewall may ask the first time; allow it. Toggling restarts the background server.",
+"オンにするとバックエンドが LAN に公開され、同じルーター上の別の PC（Mac の radar-mac など）がこのマシンを自動で見つけて、編成・リアルタイム勝率・履歴を表示できます。初回は Windows ファイアウォールの確認が出るので許可してください。切替時に再起動します。",
+"勾上後，後台服務會對區域網路開放：同一路由器下的另一台電腦（比如 Mac 上的 radar-mac）能自己找到並連上這台機器，看陣容、實況勝率和歷史。第一次可能會跳 Windows 防火牆，要點允許。切換會重啟後台。"
 ]
 }

@@ -122,8 +122,12 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     toggle_row(pen, top, 0, Toggle::Full, "完整版胜率模型", v.prefs.model == Mode::Full, "set_model");
     toggle_row(pen, top, 1, Toggle::Personal, "个人修正", v.prefs.personal, "set_personal");
 
-    // 6. 更新与反馈
-    let top = card(pen, top + pitch * 2.0 - pen.hair, "更新与反馈", 3);
+    // 6. 局域网（主辅机分离）: the server listens on the LAN too, for the macOS window
+    let top = card(pen, top + pitch * 2.0 - pen.hair, "局域网", 1);
+    toggle_row(pen, top, 0, Toggle::Lan, "允许局域网连接", v.prefs.lan, "set_lan");
+
+    // 7. 更新与反馈
+    let top = card(pen, top + pitch - pen.hair, "更新与反馈", 3);
     toggle_row(pen, top, 0, Toggle::Update, "自动更新", v.prefs.update, "set_update");
     // 检查更新: the running version and what the last look found; a click looks again, or opens the window
     let row = slot(pen, top, 1);

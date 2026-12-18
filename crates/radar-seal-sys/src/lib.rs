@@ -1,6 +1,4 @@
 //! everything it gets back, as the types below. The library sees no model and no file, only these.
-use core::ffi::c_void;
-use core::ptr::NonNull;
 use sha2::{Digest, Sha256};
 
 /// Which team a player sailed for, as the battle's first line has it.
@@ -89,6 +87,12 @@ impl SealedPack {
     }
 }
 
+#[cfg(not(radar_seal_stub))]
+mod real {
+use super::*;
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
 const NONE: i64 = i64::MIN;
 
 #[repr(C)]
@@ -165,5 +169,34 @@ impl Stakes {
 impl Drop for Stakes {
     fn drop(&mut self) {
         unsafe { rs_stakes_free(self.0.as_ptr()) }
+    }
+}
+}
+
+#[cfg(not(radar_seal_stub))]
+pub use real::{seal, Stakes};
+
+/// No seal on this target: nothing is sealed and no chain is opened, so the upload stays off.
+#[cfg(radar_seal_stub)]
+pub fn seal(_pack: PackedLog) -> Option<SealedPack> {
+    None
+}
+
+/// No chain on this target either: `open` answers None.
+#[cfg(radar_seal_stub)]
+pub struct Stakes;
+
+#[cfg(radar_seal_stub)]
+impl Stakes {
+    pub fn open(_battle: BattleIdentity, _origin: Origin) -> Option<Self> {
+        None
+    }
+
+    pub fn frame(&mut self, _frame: &LoggedFrame) -> Result<Option<Stake>, Refused> {
+        Ok(None)
+    }
+
+    pub fn close(self) -> Result<ClosingStake, Refused> {
+        Err(Refused)
     }
 }

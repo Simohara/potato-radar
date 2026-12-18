@@ -561,8 +561,8 @@ impl Radar {
         let (was, used) = (self.view.prefs, self.in_use());
         (self.view.prefs, self.saved.prefs, self.saved.game) = (theirs.prefs, theirs.prefs, theirs.game);
         self.word_games();
-        // the server runs one model and follows one install
-        if self.own && ((was.model, was.personal) != (theirs.prefs.model, theirs.prefs.personal) || self.in_use() != used) {
+        // the server runs one model, listens on one address and follows one install
+        if self.own && ((was.model, was.personal, was.lan) != (theirs.prefs.model, theirs.prefs.personal, theirs.prefs.lan) || self.in_use() != used) {
             crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
             self.live = Model::default();
         }
@@ -839,14 +839,15 @@ impl Radar {
                     Toggle::Relay => p.relay = !p.relay,
                     Toggle::Upload(i) => p.uploads[i] = !p.uploads[i],
                     Toggle::Full => p.model = if p.model == Mode::Full { Mode::NoApi } else { Mode::Full },
+                    Toggle::Lan => p.lan = !p.lan,
                 }
                 self.save();
                 if which == Toggle::Streamer {
                     self.friends_mod();
                 }
-                // the server runs one model (and sends the online count or not); the battle on show is followed again
-                // from its start by the new one
-                if matches!(which, Toggle::Full | Toggle::Personal | Toggle::Relay | Toggle::Stats | Toggle::Upload(_)) && self.own {
+                // the server runs one model (and sends the online count or not) and listens on one address; the battle on
+                // show is followed again from its start by the new one
+                if matches!(which, Toggle::Full | Toggle::Personal | Toggle::Relay | Toggle::Stats | Toggle::Upload(_) | Toggle::Lan) && self.own {
                     crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
                     self.live = Model::default();
                 }

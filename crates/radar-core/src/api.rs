@@ -329,8 +329,8 @@ mod tests {
     /// `HEDGE` the other way is asked alongside, answers, and becomes the host's way.
     #[tokio::test]
     async fn a_slow_way_gives_way_to_the_other_after_the_hedge() {
-        // a host of its own, which no other test puts into `PROXIED` or finds there
-        let listener = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        // a host of its own, which no other test puts into `PROXIED` or finds there (macOS has only 127.0.0.1)
+        let Ok(listener) = std::net::TcpListener::bind("127.0.0.2:0") else { return };
         let url = format!("http://127.0.0.2:{}/", listener.local_addr().unwrap().port());
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let server = std::thread::spawn(move || {

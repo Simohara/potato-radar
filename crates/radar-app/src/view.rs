@@ -246,6 +246,8 @@ pub enum Toggle {
     Relay,
     /// Whether the battles of one mode go up (`radar_core::upload::MODES`, the same order as `Prefs::uploads`).
     Upload(usize),
+    /// 允许局域网连接: the server listens on the LAN too, for the macOS window (主辅机分离).
+    Lan,
 }
 
 /// A figure the roster can show beside a player (user, 2026-12-17: "可以把所有的字段都加到可选项目里，反正就五个，让他们自己挑").
@@ -461,6 +463,8 @@ pub struct Prefs {
     pub figs_live: Option<[Option<Fig>; Fig::MOST]>,
     /// 主播模式: every name the streamer mod hides drawn as it shows it, `Player_007` (user, 2026-12-17: "对齐那个mod即可";
     pub streamer: bool,
+    /// 允许局域网连接: the server also answers the local network (another machine, e.g. the macOS window).
+    pub lan: bool,
 }
 impl Prefs {
     /// The six beside each player: once the battle runs, those picked for it (user, 2026-12-17: "不能开打前和开打后显示
@@ -502,6 +506,7 @@ impl Default for Prefs {
             group: None,
             figs_live: None,
             streamer: false,
+            lan: false,
         }
     }
 }

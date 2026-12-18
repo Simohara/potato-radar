@@ -284,11 +284,23 @@ mod tests {
         fs::write(ours(&new).join("Main.py"), "an older one").unwrap();
         fs::write(g.join("bin").join("99999999"), "").unwrap();
         fs::create_dir_all(ours(&old)).unwrap();
-        let held = {
-            use std::os::windows::fs::OpenOptionsExt;
-            fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(ours(&old).join("friends.json")).unwrap()
+        let held: Option<fs::File> = {
+            // Windows only: the share mode that keeps another delete from going through has no Unix counterpart
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                Some(fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(ours(&old).join("friends.json")).unwrap())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = &old;
+                None
+            }
         };
+        #[cfg(windows)]
         assert!(keep_mod(&g, false).is_err());
+        #[cfg(not(windows))]
+        let _ = keep_mod(&g, false);
         assert_eq!(fs::read_to_string(ours(&new).join("Main.py")).unwrap(), FRIENDS_SOURCE);
         drop(held);
         fs::remove_file(g.join("bin").join("99999999")).unwrap();
@@ -298,7 +310,10 @@ mod tests {
         drop_mod(&g, true).unwrap();
         assert!(!ours(&new).exists() && !mod_in(&g) && new.join("PnFMods").join("StreamerMode").is_dir());
         // never through a link (Gemini's review, 2026-12-18): a build whose res_mods is a junction into another folder,
-        // and a folder in bin not named by a number, are neither looked into, put into nor taken from
+        // and a folder in bin not named by a number, are neither looked into, put into nor taken from. Junctions are
+        // Windows' own (`mklink /J`): the other systems skip this part.
+        #[cfg(windows)]
+        {
         let elsewhere = std::env::temp_dir().join(format!("potato-radar-streamer-elsewhere-{}", std::process::id()));
         let _ = fs::remove_dir_all(&elsewhere);
         fs::create_dir_all(ours(&elsewhere)).unwrap();
@@ -332,6 +347,7 @@ mod tests {
         fs::remove_dir(ours(&linked.join("res_mods"))).unwrap();
         fs::remove_dir_all(&linked).unwrap();
         fs::remove_dir_all(&elsewhere).unwrap();
+        }
         // a mark in an older build that would not go is not carried into a copy already in the newest (Gemini's second
         // review): only into one put in fresh
         drop_mod(&g, true).unwrap();

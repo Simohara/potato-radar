@@ -127,7 +127,7 @@ mod tests {
         let Some(dir) = std::env::var_os("LESTA_REPLAYS").map(std::path::PathBuf::from) else {
             return eprintln!("skipped: no LESTA_REPLAYS");
         };
-        let defs_dir = std::path::Path::new(&std::env::var("LOCALAPPDATA").unwrap()).join("potato-radar/model/export/defs");
+        let defs_dir = crate::data::dir().join("model/export/defs");
         let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| replay::is_replay(p)).collect();
         files.sort();
         assert!(!files.is_empty());
@@ -230,7 +230,7 @@ mod tests {
         let mut arena = json!({ "clientVersionFromXml": "26,12,0,8873943" });
         adapt(&mut arena, &mut stream.clone(), None);
         let vehicles = arena["vehicles"].as_array().unwrap().len();
-        let defs_dir = std::path::Path::new(&std::env::var("LOCALAPPDATA").unwrap()).join("potato-radar/model/export/defs");
+        let defs_dir = crate::data::dir().join("model/export/defs");
         let mut follower = super::super::Follower::new(super::super::Decoder::new(super::super::Defs::load(&defs_dir, "26,12,0,8873943").unwrap()));
         follower.lesta = true;
         // as the game writes it: in pieces that cut packets
@@ -256,7 +256,7 @@ mod tests {
         let Some(dir) = std::env::var_os("LESTA_REPLAYS").map(std::path::PathBuf::from) else {
             return eprintln!("skipped: no LESTA_REPLAYS");
         };
-        let defs_dir = std::path::Path::new(&std::env::var("LOCALAPPDATA").unwrap()).join("potato-radar/model/export/defs");
+        let defs_dir = crate::data::dir().join("model/export/defs");
         // Lesta's number of a packet `adapt` renumbered: `renumber` the other way
         let back = |kind: u32| match kind {
             ROSTER => 29,

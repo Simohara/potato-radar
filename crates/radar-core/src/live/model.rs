@@ -326,6 +326,9 @@ mod tests {
 
     #[test]
     fn audit_u18_5_zero_division_battles_not_in_division_record() {
+        if !radar_model_sys::HAS_MODEL {
+            return; // no win module on this target
+        }
         use crate::arena::{parse_arena_bytes, Arena};
         use crate::battle;
         use crate::fetch::{Combat, RawPlayer, Status};

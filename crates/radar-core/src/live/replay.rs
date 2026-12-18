@@ -414,7 +414,7 @@ mod tests {
     #[ignore = "reads the game's replay folder"]
     fn own_spotting_and_potential_damage_match_the_results() {
         let dir = std::env::var("RADAR_REPLAYS").unwrap_or_else(|_| r"D:\World_of_Warships\replays".into());
-        let defs = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join(r"potato-radar\model\export\defs");
+        let defs = crate::data::dir().join("model/export/defs");
         let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wowsreplay")).collect();
         files.sort();
         let (mut checked, mut same) = (0, 0);

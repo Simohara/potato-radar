@@ -719,6 +719,9 @@ mod tests {
 
     #[test]
     fn ranked_numbers_move_the_pre_battle_odds() {
+        if !radar_model_sys::HAS_MODEL {
+            return; // no win module on this target
+        }
         // seven a side, all alike in random battles; ours are strong in ranked
         let vehicles: Vec<String> = (1..=14).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i <= 7 { 1 } else { 2 })).collect();
         let arena = arena::parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"ranked","playersPerTeam":7,"mapName":"spaces/00_CO_ocean"}}"#, vehicles.join(",")).as_bytes()).unwrap();
@@ -744,6 +747,9 @@ mod tests {
     /// (`personal_cap`), and by nothing when it learned from a model that knew nobody (`personal::blind`).
     #[test]
     fn the_personal_correction_moves_the_forecast_by_half_a_logit_at_most() {
+        if !radar_model_sys::HAS_MODEL {
+            return; // no win module on this target
+        }
         use plan_a::personal::{self, Personal};
         // twelve a side, all alike; the user is P1
         let vehicles: Vec<String> = (1..=24).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i == 1 { 0 } else if i <= 12 { 1 } else { 2 })).collect();

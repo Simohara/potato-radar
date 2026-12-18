@@ -2,10 +2,31 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// The `data` folder beside the running exe when there is one (a copy carried around in a folder), else
-/// `%LOCALAPPDATA%\potato-radar`. Asked for afresh on every call: the window and its server are two processes of the
-/// same exe and so agree.
+/// `%LOCALAPPDATA%\potato-radar` on Windows, `~/Library/Application Support/potato-radar` on macOS, and
+/// `$XDG_DATA_HOME/potato-radar` (`~/.local/share/potato-radar`) elsewhere. Asked for afresh on every call: the
+/// window and its server are two processes of the same exe and so agree.
 pub fn dir() -> PathBuf {
-    pick(std::env::current_exe().ok().as_deref(), std::env::var_os("LOCALAPPDATA"))
+    pick(std::env::current_exe().ok().as_deref(), base())
+}
+
+/// The folder the platform keeps an app's data in.
+fn base() -> Option<OsString> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| Path::new(&home).join("Library").join("Application Support").into_os_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_DATA_HOME").or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".local").join("share").into_os_string()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
 }
 
 fn pick(exe: Option<&Path>, local: Option<OsString>) -> PathBuf {
@@ -30,14 +51,15 @@ mod tests {
         std::fs::create_dir(dir.join("data")).unwrap();
         let with = pick(Some(&exe), local.clone());
         std::fs::remove_dir_all(&dir).unwrap();
-        let usual = PathBuf::from(r"C:\Users\x\AppData\Local\potato-radar");
+        let usual = PathBuf::from(r"C:\Users\x\AppData\Local").join("potato-radar");
         assert_eq!((without, file, with), (usual.clone(), usual.clone(), dir.join("data")));
         assert_eq!(pick(None, local), usual);
     }
 
     #[test]
-    fn tests_that_move_localappdata_are_followed() {
-        // no test exe has a `data` folder beside it, so the environment decides, as before this function
-        assert_eq!(dir(), PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("potato-radar"));
+    fn the_default_folder_sits_in_the_platform_data_dir() {
+        // no test exe has a `data` folder beside it, so the platform's data folder decides
+        let usual = base().unwrap_or_default();
+        assert_eq!(dir(), PathBuf::from(usual).join("potato-radar"));
     }
 }
