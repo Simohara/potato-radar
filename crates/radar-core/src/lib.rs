@@ -22,6 +22,7 @@ pub mod relay;
 pub mod research;
 mod relay_calls;
 pub mod review;
+pub mod scoring;
 pub mod seal;
 pub mod seen;
 pub mod ships;
