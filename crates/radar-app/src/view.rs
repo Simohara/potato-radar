@@ -733,6 +733,7 @@ pub enum Hit {
     /// Overflow `···` menu in the nav bar, and its full-window dismiss backdrop.
     NavMore,
     NavDismiss,
+    QuickTag(&'static str),
     /// A player: enemy or not, and the row.
     Player(bool, usize),
     Retry,
@@ -899,6 +900,7 @@ pub struct View {
     pub list: Scroll,
     pub side: Scroll,
     pub nav_menu: bool,
+    pub quick_menu: Option<(f32, f32, [bool; 2])>,
     pub ui_scale: f32,
     pub capturing_hotkey: Option<usize>,
     pub hotkeys: [Option<HotkeyBind>; 2],
@@ -1017,6 +1019,12 @@ pub struct Page {
     pub nav_bar: Option<(f32, f32)>,
 }
 
+pub const QUICK_TAGS: [&str; 2] = ["好队友", "坑"];
+
+fn tag_colour(tag: &str) -> Color {
+    if tag == QUICK_TAGS[0] { Color::hex(0x1a7f37, 1.0) } else { Color::hex(0xbf3030, 1.0) }
+}
+
 pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     crate::battle::streamer(m, v.prefs.streamer);
     // a replayed battle has its strip under all of it
@@ -1106,12 +1114,42 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
         pen.clip = Rect::new(0.0, 0.0, w, v.size.1);
         playback::strip(&mut pen, p, v, h);
     }
+    if v.tab == Tab::Roster && let Some((x, y, checked)) = v.quick_menu {
+        pen.clip = Rect::new(0.0, 0.0, w, v.size.1);
+        let labels = QUICK_TAGS.map(notebook::tag_text);
+        let width = labels.iter().map(|s| pen.wide(s, (14.0, 500, INK))).fold(68.0f32, f32::max) + 60.0;
+        let x = x.min(w - width - 8.0).max(8.0);
+        let y = (if y + 88.0 > v.size.1 { y - 80.0 } else { y }).max(8.0);
+        pen.section("quick-tags");
+        pen.hits.clear();
+        pen.tips.clear();
+        pen.fill(x, y, width, 80.0, 8.0, WHITE);
+        pen.item(Kind::Border { rect: Rect::new(x, y, width, 80.0), radius: 8.0, color: Color::hex(0xd0d5dc, 1.0), width: 1.0 });
+        for (i, tag) in QUICK_TAGS.into_iter().enumerate() {
+            let hit = Hit::QuickTag(tag);
+            let row = Rect::new(x + 4.0, y + 4.0 + i as f32 * 36.0, width - 8.0, 36.0);
+            let color = tag_colour(tag);
+            if v.hover == Some(hit) {
+                pen.fill(row.x, row.y, row.w, row.h, 5.0, HOVER);
+            }
+            pen.fill(x + 14.0, row.y + 14.0, 8.0, 8.0, 4.0, color);
+            let baseline = row.y + base(36.0, 14.0);
+            pen.put(&labels[i], x + 31.0, baseline, Align::Left, choice(14.0, checked[i], v.hover == Some(hit)));
+            if checked[i] {
+                pen.text("✓", row.right() - 10.0, baseline, Align::Right, (14.0, 600, color));
+            }
+            pen.hit(row, hit);
+        }
+        pen.hits.push((pen.clip, Hit::NavDismiss));
+    }
     update::window(&mut pen, d, v);
     update::news(&mut pen, d, v);
     update::told(&mut pen, v);
     update::share(&mut pen, v);
     notebook::ask_mod(&mut pen, d, v);
-    pen.bubble(v);
+    if v.quick_menu.is_none() {
+        pen.bubble(v);
+    }
     let wanted = PAGE_H + strip;
     let has_bar = pane.is_some();
     Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, has_bar, list: pen.list, rows: pen.rows, ships: pen.ships, log: pen.log, side: side_bar, heights: pen.heights, nav_bar }

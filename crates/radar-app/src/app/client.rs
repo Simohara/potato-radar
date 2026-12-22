@@ -491,6 +491,7 @@ pub(super) fn get_recent(port: u16, account: Option<i64>) -> News {
 
 /// What the threads that talk to the server bring back.
 pub(super) enum News {
+    RightClick(i16, i16),
     /// A battle and its frames so far: a new one, or the window opened in the middle of it.
     Battle(u64, Battle, Vec<Frame>),
     /// The same battle as more players' data landed.

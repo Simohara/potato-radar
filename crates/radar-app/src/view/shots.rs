@@ -57,6 +57,14 @@ pub(super) fn say(dir: &std::path::Path, name: &str, p: &Page) {
     std::fs::write(dir.join(format!("{name}.txt")), said.join("\n")).unwrap();
 }
 
+#[test]
+#[ignore = "writes a roster quick-tag preview"]
+fn quick_tag_preview() {
+    let model = Model { battle: Some(super::tests::fixture()), ..Default::default() };
+    let v = View { tab: Tab::Roster, scale: 1.0, size: (1060.0, 720.0), quick_menu: Some((374.0, 342.0, [true, false])), hover: Some(Hit::QuickTag("好队友")), ..Default::default() };
+    shoot(&shots_dir(), "quick-tag", &model, &Lists::default(), v, Some(720.0));
+}
+
 /// `RADAR_SHOTS`, or target/shots; made if missing.
 fn shots_dir() -> std::path::PathBuf {
     let dir = std::env::var_os("RADAR_SHOTS").map_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shots"), std::path::PathBuf::from);

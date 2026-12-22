@@ -2,6 +2,7 @@
 mod client;
 mod dialog;
 mod input;
+mod quick_tag;
 #[cfg(test)]
 mod tests;
 use crate::battle::{Battle, Model, Past, Playback};
@@ -348,6 +349,7 @@ pub struct Radar {
     now: f64,
     pointer: Option<(f32, f32)>,
     pressed: Option<Hit>,
+    quick_player: Option<(String, String)>,
     held: Option<Held>,
     /// What the pointer is on that has a tip, and since when. Infinite after a press: no more tips of this kind until the
     /// pointer has been elsewhere.
@@ -801,6 +803,7 @@ impl Radar {
             now: 0.0,
             pointer: None,
             pressed: None,
+            quick_player: None,
             held: None,
             rest: None,
             ops: {
@@ -1543,6 +1546,7 @@ impl Radar {
 
     fn click(&mut self, hit: Hit) {
         self.bump_scene();
+        let target = self.close_quick();
         if hit != Hit::NavMore {
             self.view.nav_menu = false;
         }
@@ -1552,6 +1556,11 @@ impl Radar {
         match hit {
             Hit::NavMore => {
                 self.view.nav_menu = !self.view.nav_menu;
+            }
+            Hit::QuickTag(tag) => {
+                if let Some((account, name)) = target {
+                    self.note(&account, &name, |n, now| quick_tag::toggle(n, &account, &name, tag, now));
+                }
             }
             Hit::NavDismiss => {
                 self.view.nav_menu = false;
@@ -1802,7 +1811,9 @@ impl Radar {
             Hit::NoteTag(i) => {
                 if let Some((account, name, _)) = self.noted() {
                     let tag = self.notes.choices(&account).get(i).map(|t| t.to_string());
-                    self.note(&account, &name, |n, now| tag.into_iter().for_each(|t| n.toggle(&account, &name, &t, now)));
+                    if let Some(tag) = tag {
+                        self.note(&account, &name, |n, now| quick_tag::toggle(n, &account, &name, &tag, now));
+                    }
                 }
             }
             // not while a line's box is open: its edit comes back by index, which a delete would shift onto the next line
@@ -2530,6 +2541,9 @@ impl App for Radar {
 
     fn tick(&mut self, now: f64, size: (f32, f32), scale: f32) {
         let moved = size != self.view.size || scale != self.view.scale;
+        if moved || self.view.tab != Tab::Roster {
+            self.close_quick();
+        }
         self.now = now;
         self.open_layout_if_ready();
         (self.view.size, self.view.scale) = (size, scale);
@@ -2642,6 +2656,9 @@ impl App for Radar {
         let has_spinner = page.spinning
             && page.scene.items.iter().any(|item| matches!(item.kind, kit::scene::Kind::Icon { icon: view::Icon::Spin, .. }));
         self.hits.replace(page.hits);
+        if let Some(post) = &self.post {
+            quick_tag::install(post);
+        }
         self.tips.replace(page.tips);
         self.bars.set([page.pane, page.list, page.rows, page.ships, page.log, page.side]);
         self.heights.set(page.heights);
@@ -2883,6 +2900,7 @@ impl App for Radar {
                     self.bump_scene();
                 }
                 News::GameDir(dir) => self.take_game(dir),
+                News::RightClick(x, y) => self.right_click(x, y),
                 News::Noted(account, name, what, typed) => {
                     self.noting.store(false, Ordering::Release);
                     self.pressed = None;
@@ -3062,6 +3080,7 @@ impl App for Radar {
     }
 
     fn wheel(&mut self, x: f32, y: f32, notches: f32) {
+        self.close_quick();
         let [pane, list, rows, ships, log, side] = self.bars.get();
         let h = self.view.size.1;
         let on = |b: Option<Bar>| b.is_some_and(|b| b.area.contains(x, y));
@@ -3144,10 +3163,14 @@ impl App for Radar {
     }
 
     fn focus_lost(&mut self) {
+        self.close_quick();
         self.set_capturing_hotkey(None);
     }
 
     fn key_down(&mut self, vk: u32, modifiers: u32) -> bool {
+        if vk == 27 && self.close_quick().is_some() {
+            return true;
+        }
         let Some(slot) = self.view.capturing_hotkey else {
             return false;
         };

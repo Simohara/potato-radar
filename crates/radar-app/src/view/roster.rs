@@ -1282,14 +1282,17 @@ fn note_of<'a>(notes: Option<&'a Notes>, p: &Player) -> Option<&'a Note> {
 /// shortcut: the tip goes through `lang::t` as every tip does, so outside Chinese a note can lose a phrase to the
 /// table; give `Words` a kind that is drawn as it is if that is seen.
 fn sticker(pen: &mut Pen, n: &Note, slot: Rect, enemy: bool) {
-    let mut text = n.tags.first().map_or_else(|| format!("{} {}", crate::lang::t("本本"), n.lines.len()), |t| notebook::tag_text(t));
+    let quick = n.tags.iter().find(|t| QUICK_TAGS.contains(&t.as_str()));
+    let colour = quick.map_or(NOTE, |t| tag_colour(t));
+    let first = quick.or_else(|| n.tags.first());
+    let mut text = first.map_or_else(|| format!("{} {}", crate::lang::t("本本"), n.lines.len()), |t| notebook::tag_text(t));
     if n.tags.len() > 1 {
         text += &format!("+{}", n.tags.len() - 1);
     }
     let ink = (10.0, 700, WHITE);
     let (w, h) = (pen.wide(&text, ink) + 8.0, 14.0);
     let r = Rect::new(if enemy { slot.right() + 3.0 - w } else { slot.x - 3.0 }, slot.y - 11.0, w, h);
-    pen.fill(r.x, r.y, r.w, r.h, 3.0, NOTE);
+    pen.fill(r.x, r.y, r.w, r.h, 3.0, colour);
     pen.put(&text, r.x + w / 2.0, r.y + base(h, 10.0), Align::Center, ink);
     let tags: Vec<String> = n.tags.iter().map(|t| notebook::tag_text(t)).collect();
     let lines = n.lines.iter().take(3).map(|l| format!("{} {}", &crate::recent::local_date(l.at)[5..], l.text));
