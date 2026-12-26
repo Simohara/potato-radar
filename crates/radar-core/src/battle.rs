@@ -358,8 +358,78 @@ fn class_order(kind: &str) -> u8 {
     }
 }
 
-fn team(mut players: Vec<PlayerView>) -> TeamView {
-    players.sort_by(|a, b| class_order(&a.ship.kind).cmp(&class_order(&b.ship.kind)).then(b.ship.tier.cmp(&a.ship.tier)).then(a.name.cmp(&b.name)));
+/// 返回客户端 `common.xml` 中 `NATION.SORT_ORDER` 的字符串索引（未补零，保留原版字典序行为）。
+/// WG 端：`JAPAN(0), USA(1), RUSSIA(2), ...`（对照 `wgmods/ModSDK` `15.11.0/gui/data/constants/common.xml`）。
+/// Lesta 端：`RUSSIA(0), JAPAN(1), USA(2), ...`（对照 Lesta `26.12.0` `common.xml`）。
+fn nation_sort_key(nation: &str, lesta: bool) -> &'static str {
+    match nation {
+        "ussr" | "russia" => {
+            if lesta {
+                "0"
+            } else {
+                "2"
+            }
+        }
+        "japan" => {
+            if lesta {
+                "1"
+            } else {
+                "0"
+            }
+        }
+        "usa" => {
+            if lesta {
+                "2"
+            } else {
+                "1"
+            }
+        }
+        "germany" => "3",
+        "uk" | "united_kingdom" => "4",
+        "france" => "5",
+        "italy" => "6",
+        "pan_asia" | "panasia" => "7",
+        "europe" => "8",
+        "netherlands" => "9",
+        "commonwealth" => "10",
+        "pan_america" | "panamerica" => "11",
+        "spain" => "12",
+        "events" => "13",
+        "common" => "14",
+        _ => "99",
+    }
+}
+
+/// 从 32 位 `shipParamsId` 高 12 位还原客户端 `shortName` 数字部分：`4095 - (id >> 20)`。
+fn ship_short_num(ship_id: &str) -> u32 {
+    let Ok(id) = ship_id.parse::<u64>() else {
+        return 9999;
+    };
+    let hi12 = (id >> 20) as u32;
+    if (1..=4095).contains(&hi12) {
+        4095 - hi12
+    } else {
+        id.min(9999) as u32
+    }
+}
+
+/// 复刻客户端 `ShipSystem.add` + `AvatarSystem.__sortKeyGeneral` 的队列表排序键：
+/// `str(class) + str(100 - level) + str(NATION.SORT_ORDER.index(nation)) + 'P' + shortNum + avatar.name`。
+/// 客户端未对 `NATION.SORT_ORDER` 索引补零，因此英联邦(10)/泛美(11)/西班牙(12)字典序排在日本~荷兰之前。
+fn ingame_sort_key(p: &PlayerView, lesta: bool) -> String {
+    let cls = class_order(&p.ship.kind);
+    let lvl = if p.ship.tier == 0 {
+        99
+    } else {
+        100u8.saturating_sub(p.ship.tier)
+    };
+    let nat = nation_sort_key(&p.ship.nation, lesta);
+    let snum = ship_short_num(&p.ship.id);
+    format!("{cls}{lvl}{nat}P{snum:04}{}", p.name)
+}
+
+fn team(mut players: Vec<PlayerView>, lesta: bool) -> TeamView {
+    players.sort_by_cached_key(|p| ingame_sort_key(p, lesta));
     TeamView {
         avg_score: mean(players.iter().filter_map(|p| p.score)),
         avg_win_rate: mean(players.iter().filter_map(|p| p.overall.as_ref().map(|o| o.win_rate))),
@@ -417,8 +487,8 @@ pub fn build(arena: &Arena, region: Region, raws: Vec<RawPlayer>, catalog: &Cata
         map: arena.map_display_name.clone().or(arena.map_name.clone()).unwrap_or_default(),
         mode: arena.match_group.clone().unwrap_or_else(|| "pvp".into()),
         date_time: arena.date_time.clone().unwrap_or_default(),
-        allies: team(allies),
-        enemies: team(enemies),
+        allies: team(allies, region == Region::Ru),
+        enemies: team(enemies, region == Region::Ru),
         win: Default::default(),
         pending,
     }
@@ -686,5 +756,79 @@ mod tests {
         )]);
         let v = player_view(raw, catalog.get(ship_id), false, &catalog, &expected);
         assert!(v.flags.reroll, "near-u64::MAX ship counts must neither panic nor wrap to false");
+    }
+
+    #[test]
+    fn team_sort_matches_client_sort_key() {
+        let mk = |name: &str, id: &str, tier: u8, kind: &str, nation: &str, lesta: bool| {
+            let ship = Ship {
+                id: id.into(),
+                name: name.into(),
+                tier,
+                kind: kind.into(),
+                nation: nation.into(),
+                stand_in: None,
+                lesta,
+            };
+            let raw = RawPlayer::new(name);
+            player_view(raw, ship, false, &Catalog::load(None), &ExpectedMap::new())
+        };
+
+        // Lesta 端：未补零的 pan_america(11) / spain(12) 排在 uk(4) 之前，同国籍按 shortName 编号与玩家名排序
+        let lesta_ca = team(
+            vec![
+                mk("Napoli", "3760109296", 10, "Cruiser", "italy", true),
+                mk("Duguesclin", "3749623632", 10, "Cruiser", "france", true),
+                mk("Hansa", "4074682160", 10, "Cruiser", "germany", true),
+                mk("Hindenburg", "4179539760", 10, "Cruiser", "germany", true),
+                mk("Henri IV", "4179539792", 10, "Cruiser", "france", true),
+                mk("Minotaur", "4179539920", 10, "Cruiser", "uk", true),
+                mk("Madrid", "3760108976", 10, "Cruiser", "spain", true),
+                mk("San Martín", "4179539280", 10, "Cruiser", "pan_america", true),
+                mk("Z_Player", "4179506384", 10, "Destroyer", "pan_asia", true),
+                mk("A_Player", "4179506384", 10, "Destroyer", "pan_asia", true),
+            ],
+            true,
+        );
+        let lesta_names: Vec<&str> = lesta_ca.players.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            lesta_names,
+            vec![
+                "San Martín",
+                "Madrid",
+                "Hindenburg",
+                "Hansa",
+                "Minotaur",
+                "Henri IV",
+                "Duguesclin",
+                "Napoli",
+                "A_Player",
+                "Z_Player",
+            ]
+        );
+
+        // Lesta 端：同级同舰种下 ussr(0) < japan(1) < usa(2)
+        let lesta_bb = team(
+            vec![
+                mk("Vermont", "4179572720", 10, "Battleship", "usa", true),
+                mk("Yamato", "4276041424", 10, "Battleship", "japan", true),
+                mk("Severomorsk", "3749656016", 10, "Battleship", "ussr", true),
+            ],
+            true,
+        );
+        let lesta_bb_names: Vec<&str> = lesta_bb.players.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(lesta_bb_names, vec!["Severomorsk", "Yamato", "Vermont"]);
+
+        // WG 端：同级同舰种下 japan(0) < usa(1) < ussr(2)
+        let wg_bb = team(
+            vec![
+                mk("Severomorsk", "3749656016", 10, "Battleship", "ussr", false),
+                mk("Vermont", "4179572720", 10, "Battleship", "usa", false),
+                mk("Yamato", "4276041424", 10, "Battleship", "japan", false),
+            ],
+            false,
+        );
+        let wg_bb_names: Vec<&str> = wg_bb.players.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(wg_bb_names, vec!["Yamato", "Vermont", "Severomorsk"]);
     }
 }
