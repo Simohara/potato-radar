@@ -58,6 +58,7 @@ impl Fires {
     }
 }
 
+/// What the alerts know of everyone in the battle, by account. Unlike `due::seats`, a player whose ship has no server
 /// average is in it, without a `whole`: what is counted of him still stands.
 pub fn seats(view: &BattleView, expected: &ExpectedMap) -> HashMap<i64, Who> {
     let side = |ally: bool| if ally { &view.allies.players } else { &view.enemies.players };

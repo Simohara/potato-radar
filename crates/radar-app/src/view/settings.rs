@@ -113,64 +113,80 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     // 3. 游戏目录
     let y = games(pen, d, v, top + pitch * 3.0 - pen.hair);
 
-    // 4. 上传与统计: the mode boxes wrap to more strips of 40 in narrow windows or longer languages
-    let modes_room = right - left - 64.0;
-    let modes_h = 40.0 * mode_strips(pen, 16.0, modes_room) as f32 + 8.0;
-    let upload_h = pitch * 2.0 + modes_h;
-    let top = pen.heading(y, "上传与统计", "");
-    pen.fill(left, top, right - left, upload_h, 8.0, WHITE);
-    toggle_row(pen, top, 0, Toggle::Relay, "收集对局信息帮助进行改进", v.prefs.relay, "set_relay");
-    // the modes whose battles go up, a box each, on the row under it and indented as belonging to it
-    let row = slot(pen, top, 1);
-    pen.tip(Rect::new(left, row, right - left, modes_h), "set_upload");
-    modes(pen, left + 48.0, row + 4.0, 16.0, modes_room, 40.0, v);
-    let stats_row = row + modes_h + pen.hair;
-    pen.hairline(left, stats_row - pen.hair, right - left);
-    toggle(pen, stats_row, Toggle::Stats, "匿名统计", v.prefs.stats, "set_stats");
+    let y = if v.store {
+        let top = card(pen, y, "代查与统计", 2);
+        toggle_row(pen, top, 0, Toggle::Relay, "服务器代查", v.prefs.relay, "set_relay_store");
+        toggle_row(pen, top, 1, Toggle::Stats, "匿名统计", v.prefs.stats, "set_stats_store");
+        top + pitch * 2.0 - pen.hair
+    } else {
+        // the mode boxes wrap to more strips of 40 in narrow windows or longer languages
+        let modes_room = right - left - 64.0;
+        let modes_h = 40.0 * mode_strips(pen, 16.0, modes_room) as f32 + 8.0;
+        let upload_h = pitch * 2.0 + modes_h;
+        let top = pen.heading(y, "上传与统计", "");
+        pen.fill(left, top, right - left, upload_h, 8.0, WHITE);
+        toggle_row(pen, top, 0, Toggle::Relay, "收集对局信息帮助进行改进", v.prefs.relay, "set_relay");
+        // the modes whose battles go up, a box each, on the row under it and indented as belonging to it
+        let row = slot(pen, top, 1);
+        pen.tip(Rect::new(left, row, right - left, modes_h), "set_upload");
+        modes(pen, left + 48.0, row + 4.0, 16.0, modes_room, 40.0, v);
+        let stats_row = row + modes_h + pen.hair;
+        pen.hairline(left, stats_row - pen.hair, right - left);
+        toggle(pen, stats_row, Toggle::Stats, "匿名统计", v.prefs.stats, "set_stats");
+        top + upload_h
+    };
 
     // 5. 胜率模型
-    let external = radar_cli::linked_external();
-    let model_note = if external { "" } else { "开源版（旧模型）" };
-    let model_rows = if external { 3 } else { 2 };
-    let top = pen.heading(top + upload_h, "胜率模型", model_note);
-    pen.fill(left, top, right - left, pitch * model_rows as f32 - pen.hair, 8.0, WHITE);
-    let mut row_i = 0;
-    if external {
-        toggle_row(pen, top, row_i, Toggle::NewModel, "新版胜率模型", v.prefs.new_win_model, "set_new_model");
-        row_i += 1;
-    }
-    toggle_row(pen, top, row_i, Toggle::Full, "完整版胜率模型", v.prefs.model == Mode::Full, "set_model");
-    toggle_row(pen, top, row_i + 1, Toggle::Personal, "个人修正", v.prefs.personal, "set_personal");
+    let top = card(pen, y, "胜率模型", 3);
+    toggle_row(pen, top, 0, Toggle::Full, "完整版胜率模型", v.prefs.model == Mode::Full, "set_model");
+    toggle_row(pen, top, 1, Toggle::Personal, "个人修正", v.prefs.personal, "set_personal");
+    toggle_row(pen, top, 2, Toggle::PersonalOperator, "共享个人修正", v.prefs.personal_operator, "set_personal_operator");
 
-    // 6. 更新与反馈
-    let top = card(pen, top + pitch * model_rows as f32 - pen.hair, "更新与反馈", 3);
-    toggle_row(pen, top, 0, Toggle::Update, "自动更新", v.prefs.update, "set_update");
-    // 检查更新: the running version and what the last look found; a click looks again, or opens the window
-    let row = slot(pen, top, 1);
-    let stuck = matches!(v.update, Update::Failed(crate::update::STUCK) | Update::Broken(crate::update::STUCK) | Update::Waiting(_));
-    if !stuck {
-        pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Check);
-    }
-    pen.tip(Rect::new(left, row, right - left, 48.0), "set_check");
-    label(pen, "检查更新", row);
-    let found = d.release.map(|r| format!("有新版 v{}", r.version));
-    let (stands, new) = match v.update {
-        Update::Idle => ("点一下检查", false),
-        Update::Checking => ("正在检查", false),
-        Update::Latest => ("已是最新", false),
-        Update::Failed(why) => (why, false),
-        Update::Loading(_) => ("正在更新", true),
-        Update::Waiting(_) => ("这局打完后自动重启", false),
-        Update::Found | Update::Asking | Update::Broken(_) => (found.as_deref().unwrap_or_default(), true),
-    };
-    let stands = if stuck {
-        format!("v{} · {stands}", crate::update::running())
+    // 6. 更新与反馈; the Store version has the running version alone, nothing to switch or click
+    let rows = if v.store { 3 } else { 4 };
+    let top = card(pen, top + pitch * 3.0 - pen.hair, "更新与反馈", rows);
+    if v.store {
+        let row = slot(pen, top, 0);
+        pen.tip(Rect::new(left, row, right - left, 48.0), "set_version");
+        label(pen, "当前版本", row);
+        pen.text(&format!("v{} · 由微软商店更新", crate::update::running()), right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, (16.0, 400, MUTE));
     } else {
-        format!("v{} · {stands} ›", crate::update::running())
-    };
-    pen.text(&stands, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, new, !stuck && v.hover == Some(Hit::Check)));
+        toggle_row(pen, top, 0, Toggle::Update, "自动更新", v.prefs.update, "set_update");
+        // 检查更新: the running version and what the last look found; a click looks again, or opens the window
+        let row = slot(pen, top, 1);
+        let stuck = matches!(v.update, Update::Failed(crate::update::STUCK) | Update::Broken(crate::update::STUCK) | Update::Waiting(_));
+        if !stuck {
+            pen.hit(Rect::new(left, row, right - left, 48.0), Hit::Check);
+        }
+        pen.tip(Rect::new(left, row, right - left, 48.0), "set_check");
+        label(pen, "检查更新", row);
+        let found = d.release.map(|r| format!("有新版 v{}", r.version));
+        let (stands, new) = match v.update {
+            Update::Idle => ("点一下检查", false),
+            Update::Checking => ("正在检查", false),
+            Update::Latest => ("已是最新", false),
+            Update::Failed(why) => (why, false),
+            Update::Loading(_) => ("正在更新", true),
+            Update::Waiting(_) => ("这局打完后自动重启", false),
+            Update::Found | Update::Asking | Update::Broken(_) => (found.as_deref().unwrap_or_default(), true),
+        };
+        let stands = if stuck {
+            format!("v{} · {stands}", crate::update::running())
+        } else {
+            format!("v{} · {stands} ›", crate::update::running())
+        };
+        pen.text(&stands, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, new, !stuck && v.hover == Some(Hit::Check)));
+    }
+    // 导出诊断日志: the log as a text file, to send along with a report
+    let row = slot(pen, top, rows - 2);
+    pen.hit(Rect::new(left, row, right - left, 48.0), Hit::ExportLog);
+    pen.tip(Rect::new(left, row, right - left, 48.0), "set_export_log");
+    label(pen, "导出诊断日志", row);
+    let note = if d.log_note.is_empty() { "存成一个 txt ›" } else { d.log_note };
+    let note_room = (right - left - 48.0 - pen.width("导出诊断日志", (18.0, 400, INK))).max(0.0);
+    pen.ell(note, right - 16.0, row + 12.0 + base(24.0, 16.0), note_room, Align::Right, choice(16.0, false, v.hover == Some(Hit::ExportLog)));
     // GitHub: the project's page, in the browser; after an update failed, the newest exe over a mirror beside it
-    let row = slot(pen, top, 2);
+    let row = slot(pen, top, rows - 1);
     let link = "Simohara/potato-radar ›";
     // the first hit and the last tip that hold the pointer win
     let manual = matches!(v.update, Update::Failed(why) | Update::Broken(why) if why != crate::update::STUCK).then(|| {
@@ -182,16 +198,16 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         rect
     });
     pen.hit(Rect::new(left, row, right - left, 48.0), Hit::GitHub);
-    pen.tip(Rect::new(left, row, right - left, 48.0), "set_github");
+    pen.tip(Rect::new(left, row, right - left, 48.0), if v.store { "set_github_store" } else { "set_github" });
     if let Some(rect) = manual {
         pen.tip(rect, "set_manual");
     }
     // the QQ group for feedback, to Chinese readers only (user, 2026-12-16: "英文和日语不写qq群只有github")
-    label(pen, if matches!(lang, Lang::Zh | Lang::Tw) { "加群反馈 274187814" } else { "GitHub" }, row);
+    label(pen, if matches!(lang, Lang::Zh | Lang::Tw) { "反馈二群 1104118837" } else { "GitHub" }, row);
     pen.text(link, right - 16.0, row + 12.0 + base(24.0, 16.0), Align::Right, choice(16.0, false, v.hover == Some(Hit::GitHub)));
     // 7. 快捷键
-    let top = card(pen, top + pitch * 3.0 - pen.hair, "快捷键", 2);
-    for (slot_idx, name) in [(0usize, "展开/收起浮窗"), (1usize, "切换重点/阵容")] {
+    let top = card(pen, top + pitch * rows as f32 - pen.hair, "快捷键", 2);
+    for (slot_idx, name) in [(0usize, "呼出/收起大窗"), (1usize, "切换重点/阵容")] {
         let row = slot(pen, top, slot_idx);
         label(pen, name, row);
         let mut rx = right - 16.0;
@@ -205,7 +221,7 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         }
         let capturing = v.capturing_hotkey == Some(slot_idx);
         let bound_text = if capturing {
-            "请按键...".to_string()
+            "请按键（字母、数字要配 Ctrl 或 Alt）".to_string()
         } else if let Some(b) = v.hotkeys[slot_idx] {
             b.format()
         } else {
@@ -235,6 +251,15 @@ pub(super) fn settings(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     label(pen, "录像回放（实验）", row);
     let note = if d.replay.is_empty() { "选一份录像 ›" } else { d.replay };
     pen.ell(note, right - 16.0, row + 12.0 + base(24.0, 16.0), room, Align::Right, choice(16.0, false, v.hover == Some(Hit::Replay)));
+    if let Some(done) = d.replay_at {
+        // the words' room is the widest they get: the bar stays where it is
+        let w = pen.width("补算中 100%", (16.0, 400, INK));
+        let to = right - 16.0 - w - 12.0;
+        let wide = (to - left - 28.0 - pen.width("录像回放（实验）", (18.0, 400, INK))).clamp(0.0, 120.0);
+        let x = to - wide;
+        pen.fill(x, row + 21.0, wide, 6.0, 3.0, LINE);
+        pen.fill(x, row + 21.0, wide * f32::from(done.min(100)) / 100.0, 6.0, 3.0, INK);
+    }
     top + 48.0
 }
 

@@ -2,12 +2,14 @@
 mod client;
 mod dialog;
 mod input;
+mod mini_win;
+mod summon;
 #[cfg(test)]
 mod tests;
 use crate::battle::{Battle, Model, Past, Playback};
 use crate::recent::{self, Table};
 use crate::update::{self, Release};
-use crate::view::{self, Ask, Bar, BookSec, Day, FeedbackStatus, FeedbackView, Fx, GameRow, Got, Hit, HotkeyBind, Id, Lang, Layout, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
+use crate::view::{self, Ask, AuthorReplyView, Band, Bar, BookSec, Day, FeedbackStatus, FeedbackView, Fx, GameRow, Got, Hit, HotkeyBind, Id, Lang, Layout, Lists, MINI, Mode, Prefs, Style, Tab, Toggle, Update, View};
 use radar_core::game::{self, Found, Source};
 use radar_core::contacts;
 use radar_core::notes::{self, Notes, Place};
@@ -15,6 +17,7 @@ use kit::scene::{Rect, Scene, TextMeasure};
 use kit::scroll::Scroll;
 use kit::window::{App, Op, Pointer, Start, Waker};
 use client::*;
+use mini_win::{MiniEvent, MiniWin, clamp_mini_scale, clamp_mini_width};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -59,9 +62,16 @@ struct Saved {
     prefs: Prefs,
     /// The install chosen in 设置; None: the one played last.
     game: Option<PathBuf>,
+    /// The mini window is open; it opens again with the program.
     mini: bool,
-    /// The mini panel lets the mouse through.
+    /// The mini window lets the mouse through; never the big one (user, 2026-12-23: "小窗锁定了直接穿透就行").
     locked: bool,
+    /// The mini window's top left corner, in screen pixels.
+    mini_pos: Option<(i32, i32)>,
+    /// Its width before `mini_scale`, set by its left and right edges; None: `MINI.0`.
+    mini_width: Option<f32>,
+    /// How much larger than the rest of the program it is, set by its other edges and its corners; None: 1.
+    mini_scale: Option<f32>,
     /// Of the full window.
     width: f32,
     /// User-resized height of the full window; None on first launch (uses `SIZE.1` clamped to work area).
@@ -70,7 +80,7 @@ struct Saved {
     /// Global UI scale multiplier (0.8 / 0.9 / 1.0 / 1.1).
     #[serde(default = "default_ui_scale")]
     ui_scale: f32,
-    /// Global hotkey to expand/collapse the click-through overlay (unbound by default).
+    /// Global hotkey that brings the big window over the game and puts it away (unbound by default).
     #[serde(default)]
     hotkey_toggle: Option<HotkeyBind>,
     /// Global hotkey to switch between Focus and Roster tabs (unbound by default).
@@ -99,13 +109,24 @@ struct Saved {
     /// 海猴式 has been made the default once for a file from before it was on by default; false in files from before.
     #[serde(default)]
     ape_default_v1: bool,
+    /// 沉没风险 has been added once to the mini panel of a file from before it; false in files from before.
+    #[serde(default)]
+    sink_band_v1: bool,
 }
 impl Default for Saved {
     fn default() -> Self {
-        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, width: SIZE.0, height: None, ui_scale: 1.0, hotkey_toggle: None, hotkey_switch: None, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false, seen: String::new(), ape_default_v1: true }
+        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, mini_pos: None, mini_width: None, mini_scale: None, width: SIZE.0, height: None, ui_scale: 1.0, hotkey_toggle: None, hotkey_switch: None, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false, seen: String::new(), ape_default_v1: true, sink_band_v1: true }
     }
 }
 impl Saved {
+    fn mini_width(&self) -> f32 {
+        self.mini_width.map_or(MINI.0, clamp_mini_width)
+    }
+
+    fn mini_scale(&self) -> f32 {
+        self.mini_scale.map_or(1.0, clamp_mini_scale)
+    }
+
     /// A window kept narrower than the roster's centre line needs gets its width once; narrowed again, it stays.
     /// 个人修正 likewise is ticked once; unticked again, it stays.
     fn upgraded(mut self) -> Self {
@@ -115,6 +136,16 @@ impl Saved {
         if !self.personal_on {
             (self.prefs.personal, self.personal_on) = (true, true);
         }
+        // v0.1.16 let a bare letter be bound, which then could not be typed anywhere
+        self.hotkey_toggle = self.hotkey_toggle.filter(|b| b.is_valid());
+        self.hotkey_switch = self.hotkey_switch.filter(|b| b.is_valid());
+        self
+    }
+
+    /// "代查默认勾上"). It never put v0.1.12's friends mod in: a mod found is the ordinary version's, and stays.
+    fn for_store(mut self) -> Self {
+        self.prefs.stats &= self.prefs.share_asked;
+        self.mod_purged = true;
         self
     }
 }
@@ -155,10 +186,28 @@ struct Marks {
     alert: Option<f64>,
     /// The mini panel's alert, by player and kind: a new one makes its band pulse.
     alerted: Option<(i64, String)>,
+    /// The same of its 沉没风险 row, by player.
+    sinker: Option<f64>,
+    sinks: Option<i64>,
+    /// 沉没风险's newest first warning of this battle, and when it came.
+    sink: (u64, Option<f64>),
+    /// When 局势易变 turned high; None while it is not, or is out of date.
+    volatile: Option<f64>,
+    /// Whose first warnings these are: the battle, and whose view. They outlive a reconnection.
+    heard: Option<(Option<String>, Option<String>)>,
+    /// What of 胜率解读 lit up, newest first: its line, the second of the warning, and when it came.
+    why: Vec<(u8, i32, f64)>,
+    why_turn: Option<f64>,
+    podium: Option<f64>,
 }
+
+/// No frame for this long in a running battle: the stream stands still. The game writes every second.
+const STALL: f64 = 10.0;
 
 /// The id `opened` has while a replayed battle is on show: no battle of the history has it.
 const REPLAY: &str = "replay";
+/// A line of 胜率解读 lights up again this long after, unless a ship sank or a zone changed hands.
+const WHY_AGAIN: f64 = 10.0;
 /// At least this long between two looks for an update the server's word starts.
 const HINT_GAP: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -186,13 +235,23 @@ enum ImportFrom {
     WatchList,
 }
 
+/// A list to import from while it is not on show, as it was last: `Radar::found` and the fields with it.
+struct Listed {
+    groups: Vec<radar_core::notes::Group>,
+    targets: Vec<String>,
+    from: ImportFrom,
+    rev: u64,
+    pick: u32,
+    map_open: Option<usize>,
+}
+
 /// Lightweight snapshot of every input that can change the drawn `Scene` without `fx` moving.
 #[derive(Clone, PartialEq)]
 struct SceneKey {
     scene_gen: u64,
     size: (u32, u32),
     scale: u32,
-    mini_only: bool,
+    mini_open: bool,
     tab: Tab,
     from: Tab,
     mode: recent::BattleMode,
@@ -207,15 +266,20 @@ struct SceneKey {
     hover: Option<Hit>,
     tip: Option<(u32, u32)>,
     nav_menu: bool,
+    tag_drag: Option<(usize, u32)>,
     ui_scale: u32,
     capturing_hotkey: Option<usize>,
     hotkeys: [Option<HotkeyBind>; 2],
     hotkey_conflict: [bool; 2],
-    locked: bool,
     update: Update,
     told: bool,
     purged: bool,
     share_ask: bool,
+    foot: Option<view::Foot>,
+    why: Option<view::WhyTab>,
+    pin: Option<u8>,
+    /// The lines of 胜率解读 on yellow, and how yellow.
+    lit: [(u8, u8); 4],
     fold: u64,
     news: Option<&'static str>,
     prefs: Prefs,
@@ -228,11 +292,99 @@ struct SceneKey {
     stats_flash: Option<Id>,
     turn: Option<u32>,
     breath: Option<u32>,
+    envelope: Option<u32>,
+    replies_open: bool,
+    replies_unread: usize,
+    blink: bool,
     hist_ptr: (usize, usize),
     recent_sig: (usize, usize, bool, bool, Option<i64>),
     live_sig: (bool, bool, bool, u64, bool, usize, usize, usize, Option<u64>),
     opened_sig: (Option<Id>, Option<u64>),
-    misc_sig: ((usize, usize, usize, usize, usize, usize, usize, usize, usize), (bool, usize, usize, Option<radar_core::streamer::Link>, bool, bool, Option<i64>)),
+    misc_sig: ((usize, usize, usize, usize, usize, usize, usize, usize, usize, usize), (bool, usize, usize, Option<radar_core::streamer::Link>, bool, bool, Option<i64>)),
+}
+
+/// Serialized background writer for `notes.json` so bulk imports and edits never block the UI thread on file locks,
+/// full-file reads, or disk writes. Drains pending jobs on `Drop` so no edit is lost at exit.
+struct NoteJob {
+    seq: u64,
+    account: String,
+    name: String,
+    now: u64,
+    edit: Box<dyn FnOnce(&mut Notes, u64) + Send>,
+}
+
+enum NoteMsg {
+    Edit(NoteJob),
+    /// Answered in its turn: whether every change after `since` is in the file.
+    Saved { since: u64, tell: Sender<bool> },
+}
+
+struct NoteWriter {
+    tx: Option<Sender<NoteMsg>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NoteWriter {
+    fn new(dir: PathBuf, post: Sender<News>, wake: Box<dyn Fn() + Send>) -> Self {
+        let (tx, rx) = channel::<NoteMsg>();
+        let handle = std::thread::spawn(move || {
+            let mut failed = 0;
+            while let Ok(msg) = rx.recv() {
+                let job = match msg {
+                    NoteMsg::Edit(job) => job,
+                    NoteMsg::Saved { since, tell } => {
+                        let _ = tell.send(failed <= since);
+                        continue;
+                    }
+                };
+                let NoteJob { seq, account, name, now, edit } = job;
+                // saved only when all three went through; without the lock another writer's change would be lost
+                let saved = (|| {
+                    let _lock = Notes::lock(&dir)?;
+                    let mut notes = Notes::read(&dir)?;
+                    edit(&mut notes, now);
+                    notes.write(&dir)?;
+                    std::io::Result::Ok(notes)
+                })();
+                let _ = post.send(match saved {
+                    Ok(notes) => News::NotesSynced { seq, notes },
+                    Err(e) => {
+                        eprintln!("player notes not saved, left unchanged ({account} {name}): {e}");
+                        failed = seq;
+                        News::NotesFailed { seq, notes: Notes::read(&dir).ok() }
+                    }
+                });
+                wake();
+            }
+        });
+        Self { tx: Some(tx), handle: Some(handle) }
+    }
+
+    fn send(&self, msg: NoteMsg) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(msg);
+        }
+    }
+}
+
+impl Drop for NoteWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// How long 导出数据 waits for the notes changed before it.
+const NOTES_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `go`, once the notes `saved` answers for (`Radar::notes_saved`) are in the file; a backup without them is not made.
+fn run_backup(import: bool, saved: Option<Receiver<bool>>, wait: std::time::Duration, go: impl FnOnce() -> News) -> News {
+    if saved.is_none_or(|s| s.recv_timeout(wait) == Ok(true)) {
+        return go();
+    }
+    News::Backup(import, "没导出成：小本本有改动没存上，备份会不全".into(), false)
 }
 
 pub struct Radar {
@@ -240,9 +392,13 @@ pub struct Radar {
     news: Receiver<News>,
     /// For the threads that ask something once; None in the tests, which ask nothing.
     post: Option<(Sender<News>, Waker)>,
-    /// The follow thread asks for /recent while this is set, for `chosen_account` (>0) or the default (0).
+    /// The follow thread asks for /recent while this is set, for `chosen_account` (as `account`; 0 = None).
     want_recent: Arc<AtomicBool>,
+    /// Until when 重点 of the battle that has just ended waits for its line in /recent.
+    brief_until: f64,
     chosen_account: Arc<AtomicI64>,
+    /// Whose battles 战绩 and 历史 show: None the account last played (user, 2026-12-25: "最近打过的号"), or one picked, or
+    /// `ALL` of them together in time order, which alone is remembered (`Prefs::all_accounts`).
     account: Option<i64>,
     measure: Box<dyn TextMeasure>,
     live: Model,
@@ -256,22 +412,32 @@ pub struct Radar {
     /// whether one is being prepared (its dialog included), and whether its curve is being dragged.
     playback: Option<Playback>,
     replay: String,
+    /// How much of it is prepared, in percent, while one is.
+    replay_at: Option<u8>,
     replaying: Arc<AtomicBool>,
     scrubbing: bool,
     /// The newer release found, and the lines to fetch it from.
     release: Option<(Vec<usize>, Release)>,
     /// Its window is still owed: it opens once no battle is on.
     owed: bool,
-    /// The highest release the shared cache told of and was looked for (`News::Hint`), and when (monotonic `Instant`).
+    /// The highest hinted release that has been confirmed by a signed check (`>= hinted`), and when the last hint
+    /// check started (monotonic `Instant`, enforcing `HINT_GAP` even on failed/stale retries).
     hinted: Option<String>,
     hint_at: Option<std::time::Instant>,
     /// The look under way was started by the server's word, and where things stood before it: what it finds does not
     /// undo a 稍后, and if it fails or finds nothing that state comes back (Gemini review).
     hint_from: Option<Update>,
+    /// The version the in-flight hint-triggered check is aiming for (`None` for startup/manual checks).
+    hint_want: Option<String>,
+    #[cfg(test)]
+    last_check_want: Option<String>,
     #[cfg(test)]
     checks: usize,
     #[cfg(test)]
     check_hook: bool,
+    /// Where 导出数据 and 导入数据 post in the tests, and the zip "picked".
+    #[cfg(test)]
+    backup_hook: Option<(Sender<News>, PathBuf)>,
     #[cfg(test)]
     restarts: usize,
     #[cfg(test)]
@@ -280,6 +446,11 @@ pub struct Radar {
     zoomed_override: Option<bool>,
     #[cfg(test)]
     starts_override: Option<u64>,
+    /// What `fetch_of` was asked for in the tests, as `id/what`.
+    #[cfg(test)]
+    asked: std::cell::RefCell<Vec<String>>,
+    /// What the server was last asked of 胜率解读: 0 nothing, 1 the lines, 2 the deep pages of its details too.
+    explained: Option<u8>,
     /// 匿名统计: the account tried this run, counted or not; one that failed is tried at the next start.
     counting: Vec<String>,
     /// by account, and the accounts still being asked for.
@@ -315,11 +486,28 @@ pub struct Radar {
     /// What 导出数据 and 导入数据 say on their right, and whether one of them is at work (its dialog included).
     backup: [String; 2],
     backing: Arc<AtomicBool>,
-    /// whether its box is open; what 导入好友分组 said last.
+    /// How the last 导出诊断日志 went.
+    log_note: String,
+    /// person / pending drop tag; whether its box is open; what 导入好友分组 said last.
     notes: Notes,
+    book_index: RefCell<Option<(u64, view::BookIndex)>>,
+    note_writer: Option<NoteWriter>,
+    note_seq: u64,
+    note_acked: u64,
+    /// The time the last change was given.
+    note_at: u64,
+    /// What `notes.json` had when last heard of, to go back to when a write fails; None: `notes` itself, nothing
+    /// having been changed since it was read.
+    note_saved: Option<Notes>,
+    /// The change each import row last made, by `ImportFrom`: the row says so if that one fails.
+    note_import: [u64; 2],
     book_open: Vec<Option<String>>,
     book: Option<(BookSec, u64)>,
     drop_tag: Option<String>,
+    /// The right-click menu over 阵容, while it is open.
+    quick: Option<view::Quick>,
+    /// The tag dragged in 标签, and where it was taken, down the page (`View::tag_drag` has how far it is from there).
+    tag_drag: Option<(String, f32)>,
     noting: Arc<AtomicBool>,
     contacts: String,
     watchlist: String,
@@ -328,6 +516,17 @@ pub struct Radar {
     found: Vec<radar_core::notes::Group>,
     found_targets: Vec<String>,
     found_from: ImportFrom,
+    /// The list's own number, kept while it is off show: a tag typed for another is not this one's. And the last given.
+    found_rev: u64,
+    found_revs: u64,
+    /// What the row of `found_from` said when the list came: it says the list waits for as long as it still says this.
+    found_said: String,
+    /// The list on show was clicked and not saved: a new one goes before it, not in its place.
+    found_failed: bool,
+    /// The lists 导入选中的 was clicked on, by the change that saves each; and those that failed while another was on
+    /// show, each to be shown in its turn.
+    saving: Vec<(u64, Listed)>,
+    failed: Vec<Listed>,
     mod_at: String,
     /// 帮助和反馈: feedback card state, draft text, remaining today quota, live edit sync, sequence guard.
     feedback_open: bool,
@@ -342,6 +541,9 @@ pub struct Radar {
     note_hwnd: Arc<AtomicIsize>,
     feedback_seq: u64,
     feedback_edit_seq: Option<u64>,
+    replies: Vec<AuthorReplyView>,
+    replies_read_floor: std::collections::HashMap<String, u32>,
+    replies_receipt_at: Option<std::time::Instant>,
     marks: Marks,
     pending: Option<Go>,
     kept: Option<Kept>,
@@ -353,16 +555,23 @@ pub struct Radar {
     /// pointer has been elsewhere.
     rest: Option<((Rect, &'static str), f64)>,
     ops: Vec<Op>,
-    overlay_open: bool,
-    pending_mini_resize: bool,
+    /// The mini window while `saved.mini` (none under test), and what the pointer is on in it.
+    mini_win: Option<MiniWin>,
+    mini_hover: Option<Hit>,
+    /// The big window has been called up over the game (`summon`), and not clicked into since.
+    raised: bool,
+    /// The kit's clock at the last tick: a minimized window has none, and the mini window goes on.
+    clock_sync: Option<(f64, std::time::Instant)>,
     dirty_save_at: Option<f64>,
     last_battle_tab: Tab,
     last_framed_size: (f32, f32),
+    /// When the live stream last brought a frame, as `tick` first saw it; None = since the last tick.
+    fed: Option<f64>,
     // what the last scene came out as
     hits: RefCell<Vec<(Rect, Hit)>>,
     tips: RefCell<Vec<(Rect, &'static str)>>,
     bars: Cell<[Option<Bar>; 6]>,
-    heights: Cell<[f32; 2]>,
+    heights: Cell<[f32; 3]>,
     spinning: Cell<bool>,
     bar_hint: Cell<bool>,
     nav_bar: Cell<Option<(f32, f32)>>,
@@ -418,9 +627,13 @@ impl Radar {
                 fresh
             })
             .upgraded();
+        let store = radar_core::data::store();
+        let saved = if store { saved.for_store() } else { saved };
         crate::lang::set(saved.prefs.lang);
         let mut radar = Self::bare(port, start.measure, news, Some((sender, start.waker)), saved);
+        radar.view.store = store;
         radar.want_recent = want;
+        chosen_account.store(radar.account.unwrap_or(0), Ordering::Relaxed);
         radar.chosen_account = chosen_account;
         radar.own = own;
         radar.notes = Notes::read(&radar_core::data::dir()).unwrap_or_default();
@@ -430,6 +643,7 @@ impl Radar {
         }
         radar.reread_layout();
         radar.migrate_ape_default();
+        radar.migrate_sink_band();
         if told {
             radar.view.told = true;
             radar.save();
@@ -447,6 +661,9 @@ impl Radar {
         if radar.view.prefs.update {
             radar.check();
         }
+        if radar.saved.mini {
+            radar.open_mini();
+        }
         radar
     }
 
@@ -460,15 +677,16 @@ impl Radar {
         self.bump_scene();
     }
 
-    fn scene_key(&self, mini_only: bool) -> SceneKey {
+    fn scene_key(&self) -> SceneKey {
         let v = &self.view;
         let s = &v.stats;
-        let pulsing = !mini_only && matches!(v.update, Update::Found | Update::Asking) && v.hover != Some(Hit::Check);
+        let pulsing = matches!(v.update, Update::Found | Update::Asking) && v.hover != Some(Hit::Check);
+        let bouncing = v.replies_unread > 0 && v.hover != Some(Hit::FeedbackReplies);
         SceneKey {
             scene_gen: self.scene_gen,
             size: (v.size.0.to_bits(), v.size.1.to_bits()),
             scale: v.scale.to_bits(),
-            mini_only,
+            mini_open: v.mini_open,
             tab: v.tab,
             from: v.from,
             mode: v.mode,
@@ -483,15 +701,19 @@ impl Radar {
             hover: v.hover,
             tip: v.tip.map(|(x, y)| (x.to_bits(), y.to_bits())),
             nav_menu: v.nav_menu,
+            tag_drag: v.tag_drag.map(|(i, dy)| (i, dy.to_bits())),
             ui_scale: v.ui_scale.to_bits(),
             capturing_hotkey: v.capturing_hotkey,
             hotkeys: v.hotkeys,
             hotkey_conflict: v.hotkey_conflict,
-            locked: v.locked,
             update: v.update,
             told: v.told,
             purged: v.purged,
             share_ask: v.share_ask,
+            foot: v.foot,
+            why: v.why,
+            pin: v.pin,
+            lit: v.fx.why.map(|w| (w.0, view::why_fade(w.1))),
             fold: v.fold,
             news: v.news,
             prefs: v.prefs,
@@ -511,6 +733,10 @@ impl Radar {
             stats_flash: s.flash,
             turn: self.spinning.get().then(|| v.turn.to_bits()),
             breath: pulsing.then(|| v.breath.to_bits()),
+            envelope: bouncing.then(|| view::envelope_dy(v.envelope, false).to_bits()),
+            replies_open: v.replies_open,
+            replies_unread: v.replies_unread,
+            blink: v.fx.blink(),
             hist_ptr: self.history.as_deref().map_or((0, 0), |h| (h.as_ptr() as usize, h.len())),
             recent_sig: self
                 .recent
@@ -539,6 +765,7 @@ impl Radar {
                     self.backup[0].len(),
                     self.backup[1].len(),
                     self.game_pick.len(),
+                    self.log_note.len(),
                 ),
                 (
                     self.feedback_open,
@@ -711,8 +938,9 @@ impl Radar {
             news,
             post,
             want_recent: Arc::default(),
+            brief_until: 0.0,
             chosen_account: Arc::default(),
-            account: None,
+            account: saved.prefs.all_accounts.then_some(ALL),
             measure,
             live: Model::default(),
             history: None,
@@ -721,6 +949,7 @@ impl Radar {
             opened: None,
             playback: None,
             replay: String::new(),
+            replay_at: None,
             replaying: Arc::default(),
             scrubbing: false,
             release: None,
@@ -728,10 +957,15 @@ impl Radar {
             hinted: None,
             hint_at: None,
             hint_from: None,
+            hint_want: None,
+            #[cfg(test)]
+            last_check_want: None,
             #[cfg(test)]
             checks: 0,
             #[cfg(test)]
             check_hook: false,
+            #[cfg(test)]
+            backup_hook: None,
             #[cfg(test)]
             restarts: 0,
             #[cfg(test)]
@@ -740,6 +974,8 @@ impl Radar {
             zoomed_override: None,
             #[cfg(test)]
             starts_override: None,
+            #[cfg(test)]
+            asked: Default::default(),
             counting: Vec::new(),
             sevens: Default::default(),
             asking: Default::default(),
@@ -747,7 +983,7 @@ impl Radar {
             asking_modes: Default::default(),
             view: View {
                 prefs: saved.prefs,
-                locked: saved.locked,
+                mini_open: saved.mini,
                 size: (saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1)),
                 scale: 1.0,
                 ui_scale: if saved.ui_scale > 0.0 { saved.ui_scale } else { 1.0 },
@@ -771,10 +1007,20 @@ impl Radar {
             drop_failed: false,
             backup: Default::default(),
             backing: Arc::default(),
+            log_note: String::new(),
             notes: Notes::default(),
+            book_index: RefCell::default(),
+            note_writer: None,
+            note_seq: 0,
+            note_acked: 0,
+            note_at: 0,
+            note_saved: None,
+            note_import: [0; 2],
             book_open: Vec::new(),
             book: None,
             drop_tag: None,
+            quick: None,
+            tag_drag: None,
             noting: Arc::default(),
             contacts: String::new(),
             watchlist: String::new(),
@@ -782,6 +1028,12 @@ impl Radar {
             found: Vec::new(),
             found_targets: Vec::new(),
             found_from: ImportFrom::Contacts,
+            found_rev: 0,
+            found_revs: 0,
+            found_said: String::new(),
+            found_failed: false,
+            saving: Vec::new(),
+            failed: Vec::new(),
             mod_at: String::new(),
             feedback_open: false,
             feedback_draft: String::new(),
@@ -795,7 +1047,11 @@ impl Radar {
             note_hwnd: Arc::default(),
             feedback_seq: 0,
             feedback_edit_seq: None,
+            replies: Vec::new(),
+            replies_read_floor: std::collections::HashMap::new(),
+            replies_receipt_at: None,
             marks: Marks::default(),
+            explained: None,
             pending: None,
             kept: None,
             now: 0.0,
@@ -805,13 +1061,7 @@ impl Radar {
             rest: None,
             ops: {
                 let scale = if saved.ui_scale > 0.0 { saved.ui_scale } else { 1.0 };
-                let mut ops = vec![Op::Scale(scale)];
-                if saved.mini {
-                    ops.push(Op::Panel(MINI.0, view::mini_size(&saved.prefs.mini).1));
-                    ops.push(Op::Through(saved.locked));
-                } else {
-                    ops.push(Op::Framed(saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1)));
-                }
+                let mut ops = vec![Op::Scale(scale), Op::Framed(saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1))];
                 if let Some(b) = saved.hotkey_toggle {
                     ops.push(Op::RegisterHotKey { id: HK_TOGGLE, modifiers: b.modifiers, vk: b.vk });
                 }
@@ -820,11 +1070,14 @@ impl Radar {
                 }
                 ops
             },
-            overlay_open: false,
-            pending_mini_resize: false,
+            mini_win: None,
+            mini_hover: None,
+            raised: false,
+            clock_sync: None,
             dirty_save_at: None,
             last_battle_tab: Tab::Focus,
             last_framed_size: (saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1)),
+            fed: None,
             hits: RefCell::default(),
             tips: RefCell::default(),
             bars: Cell::default(),
@@ -836,6 +1089,21 @@ impl Radar {
             scene_cache: RefCell::new(None),
             saved,
         }
+    }
+
+    /// Reconcile optimistic reads only against a fresh poll, never a late POST snapshot.
+    fn receipts_due(&mut self, items: &[radar_core::feedback::ReplyEntry], now: std::time::Instant) -> Vec<(String, u32)> {
+        if self.replies_receipt_at.is_some_and(|at| now.duration_since(at).as_secs() < 60) {
+            return Vec::new();
+        }
+        let due: Vec<_> = items.iter()
+            .filter(|it| it.unread && self.replies_read_floor.get(&it.id) == Some(&it.rev))
+            .map(|it| (it.id.clone(), it.rev))
+            .collect();
+        if !due.is_empty() {
+            self.replies_receipt_at = Some(now);
+        }
+        due
     }
 
     /// Asks the server for something once, on a thread of its own.
@@ -850,10 +1118,21 @@ impl Radar {
         });
     }
 
+    /// Has the server work out of 胜率解读 what is on show and no more, once a battle is on.
+    fn explain(&mut self) {
+        let deep = self.view.tab == Tab::Focus && self.opened.is_none() && self.view.why.is_some_and(view::WhyTab::deep);
+        let level = if self.view.prefs.why { 1 + u8::from(deep) } else { 0 };
+        if self.live.battle.is_some() && self.explained != Some(level) {
+            self.explained = Some(level);
+            self.fetch(move |port| explain(port, level));
+        }
+    }
+
     /// 近7天 and on-demand per-ship division modes of the live battle's opened player; bots have no account.
     fn ask_seven(&mut self, enemy: bool, row: usize) {
         let team = self.live.battle.as_ref().map(|b| if enemy { &b.enemies } else { &b.allies });
         let Some(p) = team.and_then(|t| t.players.get(row)) else { return };
+        if p.status == "hidden" { return; }
         let Some(id) = p.account_id.clone() else { return };
         let ship_id = (!p.ship.id.is_empty()).then(|| p.ship.id.clone());
         let want_seven = self.view.prefs.yuyuko && !self.sevens.contains_key(&id) && self.asking.insert(id.clone());
@@ -873,6 +1152,7 @@ impl Radar {
         let Some(b) = self.live.battle.as_mut() else { return };
         for p in b.allies.players.iter_mut().chain(&mut b.enemies.players) {
             let Some(id) = p.account_id.as_deref() else { continue };
+            if p.status == "hidden" { continue; }
             p.recent = self.sevens.get(id).cloned().flatten();
             p.ship_modes = self.ship_modes.get(&(id.to_string(), p.ship.id.clone())).cloned();
             p.pending.retain(|w| w != "seven" && w != "ship_modes");
@@ -887,34 +1167,55 @@ impl Radar {
     }
 
     /// Opens the after-update window when upgrading to a version with release notes to show; otherwise marks this
-    /// version seen so the check does not stay pending when there is nothing to show.
+    /// version seen so the check does not stay pending when there is nothing to show. The pictures stay for 更新日志 till
+    /// the next version's first start, which is here (user, 2026-12-24: "下个版本更新的时候再清掉那些图").
     fn init_news(&mut self, had: bool, running: &str) {
         if let Some(prev) = after_update(had, &self.saved.seen, running) {
             self.view.news = Some(prev);
             self.view.fold = u64::MAX;
             self.view.log = Scroll::default();
             let entries = view::news_entries(prev, running);
-            self.fetch(move |_| crate::news::fetch(&entries, &crate::news::dir()).then_some(News::Pictures));
-        } else {
-            // left by a window that was not closed with 知道了
-            crate::news::clean(&crate::changelog::parse(crate::changelog::OWN), &crate::news::dir());
-            if self.saved.seen != running {
-                self.saved.seen = running.into();
-                self.save();
-            }
+            self.fetch(move |_| {
+                let dir = crate::news::dir();
+                crate::news::clean(&view::OWN_LOG, &entries, &dir);
+                crate::news::fetch(&entries, &dir).then_some(News::Pictures)
+            });
+        } else if self.saved.seen != running {
+            // this version's own may be there all the same: the settings lost, or an older exe run on a newer one's data
+            let entries = view::news_entries("", running);
+            self.fetch(move |_| {
+                crate::news::clean(&view::OWN_LOG, &entries, &crate::news::dir());
+                None
+            });
+            self.saved.seen = running.into();
+            self.save();
         }
+    }
+
+    /// 更新日志 at the foot of the left column: every release's notes, the newest open. An older release's pictures are
+    /// there only if they still are in the folder; this version's are fetched again if any is missing.
+    fn look_back(&mut self) {
+        self.view.fold = 1;
+        self.fetch(|_| {
+            let dir = crate::news::dir();
+            let kept = crate::news::fetch_over(&view::OWN_LOG.iter().collect::<Vec<_>>(), &dir, &[]);
+            let own = crate::news::fetch(&view::news_entries("", update::running()), &dir);
+            (kept || own).then_some(News::Pictures)
+        });
     }
 
     /// Opens the before-update window with only the newest release expanded and the list at top.
     fn ask_update(&mut self) {
         self.owed = false;
+        self.view.foot = None; // both scroll by `log`
         self.view.update = Update::Asking;
         self.view.fold = 1;
         self.view.log = Scroll::default();
     }
 
+    /// Never in the Store version, whoever asks: a start, the server's hint or a click.
     fn can_check(&self) -> bool {
-        !matches!(self.view.update, Update::Checking | Update::Asking | Update::Loading(_) | Update::Waiting(_) | Update::Broken(update::STUCK) | Update::Failed(update::STUCK))
+        !self.view.store && !matches!(self.view.update, Update::Checking | Update::Asking | Update::Loading(_) | Update::Waiting(_) | Update::Broken(update::STUCK) | Update::Failed(update::STUCK))
     }
 
     /// Whether the server's word that `v` is out (`News::Hint`) is looked into: as at a start (the signature decides),
@@ -938,13 +1239,19 @@ impl Radar {
 
     /// Looks for a newer release, unless that or an update is under way.
     fn check(&mut self) {
+        self.check_for(None);
+    }
+
+    fn check_for(&mut self, want: Option<String>) {
         if !self.can_check() {
             return;
         }
         #[cfg(test)]
         if self.check_hook {
             self.checks += 1;
+            self.last_check_want = want;
             self.hint_from = None;
+            self.hint_want = None;
             self.view.update = Update::Checking;
             return;
         }
@@ -952,8 +1259,9 @@ impl Radar {
             return;
         }
         self.hint_from = None;
+        self.hint_want = None;
         self.view.update = Update::Checking;
-        self.fetch(|_| Some(News::Checked(update::check())));
+        self.fetch(move |_| Some(News::Checked(update::check(want.as_deref()))));
     }
 
     /// to the stats release's downloads; it is kept as counted once a line took it.
@@ -1030,20 +1338,57 @@ impl Radar {
     /// 导出数据 or 导入数据: the user picks the zip, the server writes it or takes it in, and the row says how it went.
     /// One at a time, on a thread of its own from the dialog on (`dialog::pick`).
     fn back_up(&mut self, import: bool) {
+        #[cfg(test)]
+        if let Some((post, zip)) = self.backup_hook.clone() {
+            return self.back_up_to(import, post, || {}, move |_, _| Some(zip));
+        }
         let Some((post, waker)) = self.post.clone() else { return };
+        self.back_up_to(import, post, move || waker.wake(), dialog::pick);
+    }
+
+    fn back_up_to(&mut self, import: bool, post: Sender<News>, wake: impl Fn() + Send + 'static, pick: impl FnOnce(bool, isize) -> Option<PathBuf> + Send + 'static) {
         if self.backing.swap(true, Ordering::AcqRel) {
             return;
         }
         let (port, owner, backing, lang) = (self.port, dialog::owner(), self.backing.clone(), self.view.prefs.lang);
+        let saved = if import { None } else { self.notes_saved() };
         std::thread::spawn(move || {
             crate::lang::set(lang);
             let tell = |news: News| {
                 let _ = post.send(news);
-                waker.wake();
+                wake();
             };
-            if let Some(zip) = dialog::pick(import, owner) {
+            if let Some(zip) = pick(import, owner) {
                 tell(News::Backup(import, if import { "正在导入…" } else { "正在导出…" }.into(), false));
-                tell(backup(port, import, &zip));
+                tell(run_backup(import, saved, NOTES_WAIT, || backup(port, import, &zip)));
+            }
+            backing.store(false, Ordering::Release);
+        });
+    }
+
+    /// Answers once the notes changed so far are in `notes.json`, false when one the window has not heard of failed.
+    /// None: none were changed since the start.
+    fn notes_saved(&self) -> Option<Receiver<bool>> {
+        let writer = self.note_writer.as_ref()?;
+        let (tell, saved) = channel();
+        writer.send(NoteMsg::Saved { since: self.note_acked, tell });
+        Some(saved)
+    }
+
+    /// 导出诊断日志: the user picks the text file, and the row says how it went. Shares 导出数据's one-at-a-time.
+    fn export_log(&mut self) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        if self.backing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (owner, backing, lang) = (dialog::owner(), self.backing.clone(), self.view.prefs.lang);
+        std::thread::spawn(move || {
+            crate::lang::set(lang);
+            if let Some(file) = dialog::pick_log(owner) {
+                let profile = std::env::var("USERPROFILE").ok();
+                let saved = radar_core::runtime_log::export(&radar_core::data::dir(), &file, profile.as_deref());
+                let _ = post.send(News::LogExported(log_note(&saved).into()));
+                waker.wake();
             }
             backing.store(false, Ordering::Release);
         });
@@ -1057,7 +1402,7 @@ impl Radar {
         (self.view.prefs, self.saved.prefs, self.saved.game) = (theirs.prefs, theirs.prefs, theirs.game);
         self.word_games();
         // the server runs one model and follows one install
-        if self.own && ((was.model, was.personal) != (theirs.prefs.model, theirs.prefs.personal) || self.in_use() != used) {
+        if self.own && ((was.model, crate::correcting(was)) != (theirs.prefs.model, crate::correcting(theirs.prefs)) || self.in_use() != used) {
             crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
             self.live = Model::default();
         }
@@ -1069,7 +1414,14 @@ impl Radar {
         self.opened.as_ref().map_or(&self.live, |o| &o.1)
     }
 
+    /// True if the right-click menu was open.
+    fn close_quick(&mut self) -> bool {
+        self.bump_scene();
+        self.quick.take().is_some()
+    }
+
     fn clear_nav(&mut self) {
+        self.quick = None;
         self.marks.nav = None;
         self.view.fx.nav = f32::INFINITY;
         self.view.fx.nav_from = None;
@@ -1175,14 +1527,15 @@ impl Radar {
             let acc = self.account;
             self.fetch(move |port| Some(get_recent(port, acc)));
         }
-        self.want_recent.store(matches!(tab, Tab::Stats | Tab::History | Tab::Settings), Ordering::Relaxed);
         let stats = view::Stats { rows: Scroll::default(), ships: Scroll::default(), flash: None, ..self.view.stats };
         self.book_open.clear();
         self.book = None;
         self.drop_tag = None;
+        (self.quick, self.tag_drag) = (None, None);
         (self.marks.roster_open, self.marks.help_open, self.marks.book_fold, self.marks.book_open) = (None, None, (None, None), None);
         let mod_ask = self.view.mod_ask.filter(|a| !matches!(a, Ask::DropTag | Ask::DropPerson(_)));
-        self.view = View { tab, open: None, note_all: false, help: None, help_cat: 0, help_tab: view::HelpTab::Help, mod_ask, pane: Scroll::default(), list: Scroll::default(), stats, bar_hint: false, ..self.view };
+        self.view = View { tab, open: None, note_all: false, book_tags: false, tag_drag: None, help: None, help_cat: 0, help_tab: view::HelpTab::Help, mod_ask, pane: Scroll::default(), list: Scroll::default(), stats, bar_hint: false, ..self.view };
+        self.brief_live();
         self.bump_scene();
     }
 
@@ -1198,7 +1551,7 @@ impl Radar {
         } else {
             -1.0
         };
-        let side = view::side_color(self.model(), self.view.prefs.new_win_model);
+        let side = view::side_color(self.model());
         let nav_from = (tab != self.view.tab && matches!(tab, Tab::Focus | Tab::Roster | Tab::Numbers))
             .then(|| self.nav_bar.get())
             .flatten();
@@ -1209,7 +1562,7 @@ impl Radar {
             self.marks.nav = Some(self.now);
         }
         self.view.fx.dir = dir;
-        if view::side_color(self.model(), self.view.prefs.new_win_model) != side {
+        if view::side_color(self.model()) != side {
             (self.view.fx.side_from, self.marks.side) = (side, Some(self.now));
         }
         self.marks.arrive = Some(self.now);
@@ -1224,13 +1577,13 @@ impl Radar {
         self.pending = Some(go);
     }
     fn arrive(&mut self, go: Go) {
-        let side = view::side_color(self.model(), self.view.prefs.new_win_model);
+        let side = view::side_color(self.model());
         match go {
             Go::Tab(tab) => self.go(tab),
             Go::Open(id) => self.open(id),
             Go::Back => self.back(),
         }
-        if view::side_color(self.model(), self.view.prefs.new_win_model) != side {
+        if view::side_color(self.model()) != side {
             (self.view.fx.side_from, self.marks.side) = (side, Some(self.now));
         }
         self.marks.arrive = Some(self.now);
@@ -1253,7 +1606,21 @@ impl Radar {
         self.fetch_of(&id, "swings", |id, s| News::Swings(Some(id), 0, s));
         self.fetch_of(&id, "review", News::Review);
         self.opened = Some((id, m));
+        self.mark_playing();
         self.bump_scene();
+    }
+
+    /// Whether the battle opened from the history is the live one, still running. A log with its result in is over;
+    /// so is any other than the live one's, left early or cut off as it may be.
+    fn mark_playing(&mut self) {
+        let live = self.live.battle.as_ref().filter(|_| !self.live.ended).and_then(Battle::id);
+        let Some((id, m)) = self.opened.as_mut() else { return };
+        // the list may have the result before the live end frame comes, or without one (the server started again)
+        let told = self.history.iter().flatten().any(|p| p.id == *id && (p.result.is_some() || p.duration.is_some()));
+        let playing = matches!(m.past, Some((None, None))) && !told && live.as_ref() == Some(id);
+        if std::mem::replace(&mut m.playing, playing) != playing {
+            self.bump_scene();
+        }
     }
 
     /// 录像回放: the user picks a replay, the server finds or makes its log, and it opens at its first swing. One at a
@@ -1272,8 +1639,22 @@ impl Radar {
                 waker.wake();
             };
             if let Some(file) = dialog::pick_replay(owner, folder) {
-                tell(News::Replay(Err("正在准备，没记录过的要重跑几十秒…".into())));
-                tell(replay(port, &file));
+                tell(News::Replaying(0));
+                let (over, at) = std::sync::mpsc::channel::<()>();
+                let opened = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let at = at;
+                        while at.recv_timeout(std::time::Duration::from_millis(300)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                            if let Some(done) = client::replay_at(port) {
+                                tell(News::Replaying(done));
+                            }
+                        }
+                    });
+                    let opened = replay(port, &file);
+                    drop(over);
+                    opened
+                });
+                tell(opened);
             }
             replaying.store(false, Ordering::Release);
         });
@@ -1311,6 +1692,8 @@ impl Radar {
 
     /// Asks for `/history/{id}/{what}` once; `news` says what it is when it comes.
     fn fetch_of<T: DeserializeOwned + 'static>(&self, id: &str, what: &'static str, news: fn(String, T) -> News) {
+        #[cfg(test)]
+        self.asked.borrow_mut().push(format!("{id}/{what}"));
         let id = id.to_string();
         self.fetch(move |port| get(port, &format!("/history/{id}/{what}")).map(|t| news(id, t)));
     }
@@ -1320,6 +1703,20 @@ impl Radar {
         if let Some(id) = self.live.battle.as_ref().filter(|_| news && self.live.ended).and_then(Battle::id) {
             self.fetch_of(&id, "review", News::Review);
         }
+    }
+
+    /// Takes the ended live battle's line in /recent once it is there, and has /recent asked for as long as it or the
+    /// page on show waits for something from it.
+    fn brief_live(&mut self) {
+        let id = self.live.battle.as_ref().filter(|b| self.live.ended && self.live.brief.is_none() && b.mode != "clan").and_then(Battle::id);
+        if let (Some(id), Some(g)) = (&id, &self.recent) {
+            self.live.brief = g.answer.battles.get(id).cloned();
+            // the review so far may have been told without that line: 命中 and 存活 have no 平时 then
+            self.review_live(self.live.brief.is_some());
+        }
+        let waits = id.is_some() && self.live.brief.is_none() && self.now < self.brief_until;
+        let page = self.opened.is_some() || matches!(self.view.tab, Tab::Stats | Tab::History | Tab::Settings);
+        self.want_recent.store(waits || page, Ordering::Relaxed);
     }
 
     /// The battle opened, if it is still the one with this id: a slow answer must not land on the battle opened after it.
@@ -1418,29 +1815,83 @@ impl Radar {
         self.marks.out = Some(self.now);
     }
 
-    fn mini(&mut self, on: bool) {
-        self.clear_nav();
-        self.set_capturing_hotkey(None);
-        self.dismiss_note_input();
-        self.dismiss_feedback_input();
-        self.dirty_save_at = None;
-        if on {
-            let (fw, fh) = if !self.saved.mini && !self.overlay_open && !self.is_zoomed() && self.view.size.0 >= MIN.0 && self.view.size.1 >= MIN.1 {
-                self.last_framed_size = self.view.size;
-                self.view.size
-            } else {
-                self.last_framed_size
-            };
-            self.saved.width = fw;
-            self.saved.height = Some(fh);
-            let (w, h) = view::mini_size(&self.view.prefs.mini);
-            self.ops.push(Op::Panel(w, h));
+    fn current_now(&self) -> f64 {
+        self.clock_sync.map_or(self.now, |(base, at)| base + at.elapsed().as_secs_f64())
+    }
+
+    /// Draws the mini window anew, if anything on it changed.
+    fn sync_mini(&self) {
+        let Some(win) = &self.mini_win else { return };
+        let mini = View {
+            prefs: self.view.prefs,
+            locked: self.saved.locked,
+            hover: self.mini_hover,
+            fx: self.view.fx,
+            update: self.view.update,
+            size: (self.saved.mini_width(), view::mini_size(&self.view.prefs.mini).1),
+            scale: win.scale_now(),
+            ..Default::default()
+        };
+        let page = view::mini(&self.live, &mini, self.measure.as_ref());
+        win.set_content_height(page.wanted);
+        let every = if self.view.fx.alert.min(self.view.fx.sinker) < view::ALERT_PULSE.0 {
+            16
+        } else if self.view.fx.volatile.is_finite() {
+            // twice as often as it turns: a tick a little late still shows each turn
+            (view::BLINK * 500.0) as u32
         } else {
-            self.ops.push(Op::Framed(self.saved.width.max(MIN.0), self.saved.height.unwrap_or(SIZE.1).max(MIN.1)));
+            0
+        };
+        win.update(page.scene, page.hits, every);
+    }
+
+    /// The mini window as it was left. One that cannot be made counts as closed: 小窗 in the tab bar tries again.
+    fn open_mini(&mut self) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        let high = view::mini_size(&self.view.prefs.mini).1;
+        self.mini_win = MiniWin::open(self.saved.mini_pos, (self.saved.mini_width(), high), self.saved.mini_scale(), self.view.ui_scale, post, waker);
+        self.sync_mini();
+        match &self.mini_win {
+            Some(win) => win.show(self.saved.locked),
+            None => {
+                eprintln!("the mini window could not be made");
+                (self.saved.mini, self.view.mini_open) = (false, false);
+            }
         }
-        self.saved.mini = on;
-        (self.pointer, self.pressed, self.held) = (None, None, None);
+    }
+
+    /// 小窗 opened or closed. The big window stays as it is (user, 2026-12-23: "改成独立的吧", "大窗和小窗不用联动了").
+    fn mini(&mut self, on: bool) {
+        (self.saved.mini, self.view.mini_open) = (on, on);
+        (self.mini_win, self.mini_hover) = (None, None);
+        if on {
+            self.open_mini();
+        }
+        // the word in the tab bar changes, and the tabs may move with it
+        self.clear_nav();
         self.save();
+    }
+
+    /// The big window over the game, or put away when it is in sight already: the hotkey, and a double click on the
+    /// mini window (user, 2026-12-23: "快捷键改成呼出大窗"). The mini window stays as it is.
+    fn call_up(&mut self) {
+        let big = summon::window();
+        if let Some(hwnd) = big.filter(|h| summon::in_sight(*h)) {
+            self.raised = false;
+            return summon::put_away(hwnd);
+        }
+        // called up in a battle it is on that battle, not on 设置 or an old one from 历史
+        if self.fighting() && (self.opened.is_some() || !matches!(self.view.tab, Tab::Focus | Tab::Roster | Tab::Numbers)) {
+            (self.opened, self.playback) = (None, None);
+            self.go(self.last_battle_tab);
+        }
+        if let Some(hwnd) = big {
+            summon::raise(hwnd);
+            self.raised = true;
+            if let Some(win) = &self.mini_win {
+                win.on_top();
+            }
+        }
     }
 
     /// The roster's layout as `layout.json` has it now, when it changed since it was last read or written here: the
@@ -1451,7 +1902,14 @@ impl Radar {
         }
     }
 
-    /// Background check of `layout.json` for `tick()`; posts `News::Layout` only when `modified()` changed.
+    fn look_at_layout(&mut self) {
+        if self.post.is_some() && self.now - self.layout_looked >= 1.0 {
+            self.layout_looked = self.now;
+            self.poll_layout();
+        }
+    }
+
+    /// Background check of `layout.json` for `look_at_layout()`; posts `News::Layout` only when `modified()` changed.
     fn poll_layout(&mut self) {
         let Some((post, waker)) = self.post.clone() else { return };
         if self.layout_checking.swap(true, Ordering::AcqRel) {
@@ -1474,20 +1932,11 @@ impl Radar {
     fn apply_layout(&mut self, at: Option<std::time::SystemTime>, layout: Option<Layout>) {
         self.layout_at = at;
         if let Some(l) = layout {
-            let taller = l.mini != self.view.prefs.mini;
             let p = &mut self.view.prefs;
-            (p.ape, p.figs, p.figs_live, p.mini, p.group) = (l.ape, l.figs, l.figs_live, l.mini, l.group);
+            (p.ape, p.figs, p.figs_live, p.mini, p.mini_opacity, p.group) = (l.ape, l.figs, l.figs_live, l.mini, l.mini_opacity, l.group);
             self.clear_nav();
             self.bump_scene();
-            // the mini panel on show takes its new height, deferred if overlay is expanded
-            if taller && self.saved.mini {
-                if self.overlay_open {
-                    self.pending_mini_resize = true;
-                } else {
-                    let (w, h) = view::mini_size(&l.mini);
-                    self.ops.push(Op::Panel(w, h));
-                }
-            }
+            self.sync_mini(); // as high as its bands now need
         }
     }
     /// One-shot migration for existing users: switch `layout.json` to 海猴式 once, keeping `figs`, `figs_live`, `mini`.
@@ -1497,7 +1946,7 @@ impl Radar {
         }
         let p = self.view.prefs;
         let group = p.group;
-        let migrated = Layout { ape: true, figs: p.figs, figs_live: p.figs_live, mini: p.mini, group };
+        let migrated = Layout { ape: true, figs: p.figs, figs_live: p.figs_live, mini: p.mini, mini_opacity: p.mini_opacity, group };
         if self.write_layout_of(migrated) {
             self.view.prefs.ape = true;
             self.view.prefs.group = group;
@@ -1506,9 +1955,30 @@ impl Radar {
         }
     }
 
+    /// One-shot too: a layout.json from before 沉没风险 gets its band at the end; taken out, it stays out.
+    fn migrate_sink_band(&mut self) {
+        if self.saved.sink_band_v1 {
+            return;
+        }
+        let p = self.view.prefs;
+        let mut mini = p.mini;
+        if !mini.contains(&Some(Band::Sink))
+            && let Some(free) = mini.iter_mut().find(|b| b.is_none())
+        {
+            *free = Some(Band::Sink);
+        }
+        let layout = Layout { ape: p.ape, figs: p.figs, figs_live: p.figs_live, mini, mini_opacity: p.mini_opacity, group: p.group };
+        if self.write_layout_of(layout) {
+            // as one saved from the page: a mini on show grows by the band
+            self.apply_layout(self.layout_at, Some(layout));
+            self.saved.sink_band_v1 = true;
+            self.save();
+        }
+    }
+
     fn write_layout(&mut self) {
         let p = self.view.prefs;
-        self.write_layout_of(Layout { ape: p.ape, figs: p.figs, figs_live: p.figs_live, mini: p.mini, group: p.group });
+        self.write_layout_of(Layout { ape: p.ape, figs: p.figs, figs_live: p.figs_live, mini: p.mini, mini_opacity: p.mini_opacity, group: p.group });
     }
 
     fn write_layout_of(&mut self, layout: Layout) -> bool {
@@ -1526,7 +1996,7 @@ impl Radar {
 
     fn take_layout_port(&mut self) -> Option<u16> {
         let (launch, deadline) = self.layout_pending?;
-        if self.now >= deadline || self.saved.mini || self.pending.is_some() || launch != crate::STARTS.load(Ordering::Acquire) {
+        if self.now >= deadline || self.pending.is_some() || launch != crate::STARTS.load(Ordering::Acquire) {
             self.layout_pending = None;
             return None;
         }
@@ -1537,12 +2007,15 @@ impl Radar {
 
     fn open_layout_if_ready(&mut self) {
         if let Some(port) = self.take_layout_port() {
-            dialog::open_url(format!("http://127.0.0.1:{port}/layout?key={}&lang={}", local_key(), self.view.prefs.lang.code()));
+            dialog::open_url(format!("http://127.0.0.1:{port}/layout?key={}&lang={}", layout_key(), self.view.prefs.lang.code()));
         }
     }
 
     fn click(&mut self, hit: Hit) {
+        // an idle window has no ticks: a motion begins now, not when the last frame was drawn
+        self.now = self.current_now();
         self.bump_scene();
+        let quick = self.quick.take();
         if hit != Hit::NavMore {
             self.view.nav_menu = false;
         }
@@ -1556,6 +2029,13 @@ impl Radar {
             Hit::NavDismiss => {
                 self.view.nav_menu = false;
             }
+            Hit::QuickTag(i) => {
+                if let Some(q) = quick
+                    && let Some(tag) = self.offered(i)
+                {
+                    self.tick_tag(&q.account, &q.name, tag);
+                }
+            }
             Hit::UiScale(pct) => {
                 let scale = match pct {
                     80 => 0.8,
@@ -1567,6 +2047,10 @@ impl Radar {
                 self.view.ui_scale = scale;
                 self.clear_nav();
                 self.ops.push(Op::Scale(scale));
+                if let Some(win) = &self.mini_win {
+                    win.set_global_scale(scale);
+                }
+                self.sync_mini();
                 self.save();
             }
             Hit::HotkeyRecord(slot) if slot < 2 => {
@@ -1669,8 +2153,12 @@ impl Radar {
                         return;
                     }
                     Toggle::Streamer => p.streamer = false,
-                    Toggle::NewModel => p.new_win_model = !p.new_win_model,
                     Toggle::Personal => p.personal = !p.personal,
+                    Toggle::PersonalOperator => p.personal_operator = !p.personal_operator,
+                    Toggle::Sink => p.sink = !p.sink,
+                    Toggle::Why => (p.why, self.view.why, self.marks.why_turn) = (!p.why, None, None),
+                    Toggle::Podium => (p.podium, self.marks.podium) = (!p.podium, None),
+                    Toggle::Medals => (p.medals, self.marks.podium) = (!p.medals, Some(self.now)),
                     Toggle::Update => p.update = !p.update,
                     Toggle::Stats => p.stats = !p.stats,
                     Toggle::Relay => p.relay = !p.relay,
@@ -1683,11 +2171,19 @@ impl Radar {
                 }
                 // the server runs one model (and sends the online count or not); the battle on show is followed again
                 // from its start by the new one
-                if matches!(which, Toggle::Full | Toggle::Personal | Toggle::Relay | Toggle::Stats | Toggle::Upload(_)) && self.own {
+                let told = match which {
+                    Toggle::Full | Toggle::Personal | Toggle::Relay | Toggle::Stats | Toggle::Upload(_) => true,
+                    Toggle::PersonalOperator => self.view.prefs.personal,
+                    _ => false,
+                };
+                if told && self.own {
                     crate::serve(self.port, self.chosen().map(|i| self.games[i].path.as_path()), self.view.prefs);
                     self.live = Model::default();
                 }
             }
+            Hit::Why => self.turn_why(if self.view.why.is_some() { None } else { Some(view::WhyTab::Last) }),
+            Hit::WhyTab(tab) => self.turn_why(Some(tab)),
+            Hit::Pin(key) => self.view.pin = Some(key).filter(|k| view::trackable(*k) && self.view.pin != Some(*k)),
             Hit::Maps(which) => {
                 self.view.prefs.maps = which;
                 self.save();
@@ -1711,6 +2207,7 @@ impl Radar {
             }
             Hit::Export => self.back_up(false),
             Hit::ImportData => self.back_up(true),
+            Hit::ExportLog => self.export_log(),
             Hit::Check if self.view.update == Update::Found => self.ask_update(),
             Hit::Check => self.check(),
             Hit::UpdateNow => self.take(),
@@ -1740,7 +2237,7 @@ impl Radar {
                 } else if let Some(prev) = self.view.news {
                     view::news_entries(prev, update::running()).len()
                 } else {
-                    0
+                    view::OWN_LOG.len()
                 };
                 let mask = if n >= 64 { u64::MAX } else { (1u64 << n).wrapping_sub(1) };
                 self.view.fold = if n > 0 && (self.view.fold & mask) == mask { 0 } else { mask };
@@ -1749,14 +2246,19 @@ impl Radar {
             Hit::Seen => {
                 self.view.news = None;
                 self.view.log = Scroll::default();
-                crate::news::stop();
-                crate::news::clean(&crate::changelog::parse(crate::changelog::OWN), &crate::news::dir());
                 let running = update::running();
                 if self.saved.seen != running {
                     self.saved.seen = running.into();
                     self.save();
                 }
             }
+            Hit::Foot(which) => {
+                (self.view.foot, self.view.log) = (Some(which), Scroll::default());
+                if which == view::Foot::Log {
+                    self.look_back();
+                }
+            }
+            Hit::FootClose => self.view.foot = None,
             Hit::Told => (self.view.told, self.view.purged) = (false, false),
             // the server held back what goes to the author's server till now: started again with what was chosen
             Hit::Shared => {
@@ -1785,12 +2287,15 @@ impl Radar {
             }
             Hit::Game(_) => {}
             Hit::GameDir => self.pick_game(),
-            Hit::Mini => self.mini(true),
-            Hit::Restore => self.mini(false),
+            Hit::Mini => self.mini(!self.saved.mini),
+            Hit::MiniClose => self.mini(false),
+            Hit::Big => self.call_up(),
             Hit::Lock => {
                 self.saved.locked = !self.saved.locked;
-                self.view.locked = self.saved.locked;
-                self.ops.push(Op::Through(self.saved.locked));
+                self.sync_mini();
+                if let Some(win) = &self.mini_win {
+                    win.set_locked(self.saved.locked);
+                }
                 self.save();
             }
             Hit::Replay => self.pick_replay(),
@@ -1800,15 +2305,33 @@ impl Radar {
                 }
             }
             Hit::NoteTag(i) => {
-                if let Some((account, name, _)) = self.noted() {
-                    let tag = self.notes.choices(&account).get(i).map(|t| t.to_string());
-                    self.note(&account, &name, |n, now| tag.into_iter().for_each(|t| n.toggle(&account, &name, &t, now)));
+                if let Some((account, name, _)) = self.noted()
+                    && let Some(tag) = self.notes.choices(&account).get(i).map(|t| t.to_string())
+                {
+                    self.tick_tag(&account, &name, tag);
                 }
             }
-            // not while a line's box is open: its edit comes back by index, which a delete would shift onto the next line
+            Hit::BookTags(on) => {
+                if self.view.book_tags != on {
+                    self.view.book_tags = on;
+                    self.view.pane = Scroll::default();
+                    self.reset_bar_hint();
+                }
+            }
+            Hit::TagDrop(i) => {
+                if let Some(tag) = self.offered(i) {
+                    self.drop_tag = Some(tag);
+                    self.view.mod_ask = Some(Ask::DropTag);
+                }
+            }
+            Hit::TagNew => self.type_tag(hit, Typed::NewTag),
+            // not while a line's box is open: its edit would bring the deleted line back
             Hit::NoteDel(i) if !self.noting.load(Ordering::Acquire) => {
-                if let Some((account, name, _)) = self.noted() {
-                    self.note(&account, &name, |n, now| n.edit(&account, &name, i, "", now));
+                if let Some((account, name, _)) = self.noted()
+                    && let Some(line) = self.notes.get(&account).and_then(|n| n.lines.get(i).cloned())
+                {
+                    let (acc, nm) = (account.clone(), name.clone());
+                    self.note(&account, &name, move |n, now| n.edit(&acc, &nm, &line, "", now));
                 }
             }
             Hit::NoteDel(_) => {}
@@ -1821,7 +2344,7 @@ impl Radar {
                 let section = if sec == 0 {
                     Some(BookSec::Recent)
                 } else {
-                    view::notebook_sections(&self.notes).into_iter().nth(sec - 1).map(BookSec::from_section)
+                    self.book_index_ref().sections.get(sec - 1).map(|s| BookSec::from_section(s.key.clone()))
                 };
                 if let Some(section) = section {
                     let this = (section, account);
@@ -1834,7 +2357,8 @@ impl Radar {
                 }
             }
             Hit::BookFold(i) => {
-                if let Some(key) = view::notebook_sections(&self.notes).into_iter().nth(i) {
+                let key = self.book_index_ref().sections.get(i).map(|s| s.key.clone());
+                if let Some(key) = key {
                     if let Some(pos) = self.book_open.iter().position(|k| k == &key) {
                         self.book_open.remove(pos);
                         if self.book.as_ref().is_some_and(|(sec, _)| sec.matches(&key)) {
@@ -1849,7 +2373,8 @@ impl Radar {
                 }
             }
             Hit::BookDropTag(i) => {
-                if let Some(Some(tag)) = view::notebook_sections(&self.notes).into_iter().nth(i) {
+                let tag = self.book_index_ref().sections.get(i).and_then(|s| s.key.clone());
+                if let Some(tag) = tag {
                     self.drop_tag = Some(tag);
                     self.view.mod_ask = Some(Ask::DropTag);
                 }
@@ -1923,6 +2448,37 @@ impl Radar {
                     self.feedback_status = FeedbackStatus::Idle;
                 }
             }
+            Hit::FeedbackReplies => {
+                self.dismiss_feedback_input();
+                self.view.nav_menu = false;
+                self.view.replies_open = true;
+                self.view.log = Scroll::default();
+                self.marks.modal = Some(self.now);
+                let mut mark_items = Vec::new();
+                for r in &mut self.replies {
+                    if r.unread {
+                        mark_items.push((r.id.clone(), r.rev));
+                        let floor = self.replies_read_floor.entry(r.id.clone()).or_insert(0);
+                        *floor = (*floor).max(r.rev);
+                        r.unread = false;
+                        r.just_read = true;
+                    }
+                }
+                self.view.replies_unread = 0;
+                if !mark_items.is_empty() {
+                    self.replies_receipt_at = Some(std::time::Instant::now());
+                    let starts = self.live_starts();
+                    self.fetch(move |port| mark_replies_read(port, starts, mark_items));
+                }
+                self.bump_scene();
+            }
+            Hit::FeedbackRepliesClose => {
+                self.view.replies_open = false;
+                for r in &mut self.replies {
+                    r.just_read = false;
+                }
+                self.bump_scene();
+            }
             // a bit of `pick` each, for the 32 listed (Gemini's second review: unguarded)
             Hit::Group(i) if i < 32 => self.view.pick ^= 1 << i,
             Hit::Group(_) => {}
@@ -1945,24 +2501,32 @@ impl Radar {
             Hit::PickTarget(_, _) => {}
             Hit::PickTargetCustom(i) => self.type_target(i),
             Hit::Take if self.view.pick != 0 => {
-                let pick = self.view.pick;
-                let targets = std::mem::take(&mut self.found_targets);
                 // the 32 listed only: `pick` has a bit each (Gemini's review, 2026-12-18: a 33rd shifted past it)
-                let chosen = std::mem::take(&mut self.found)
-                    .into_iter()
-                    .take(32)
+                let listed = self.found.len().min(32);
+                // a tick on a row this list does not have picks nothing
+                self.view.pick &= ((1u64 << listed) - 1) as u32;
+                let pick = self.view.pick;
+                if pick == 0 {
+                    return;
+                }
+                let chosen = self
+                    .found
+                    .iter()
+                    .take(listed)
                     .enumerate()
                     .filter(|(i, _)| pick & (1 << i) != 0)
-                    .map(|(i, mut g)| {
-                        if let Some(t) = targets.get(i).filter(|t| !t.is_empty()) {
+                    .map(|(i, g)| {
+                        let mut g = g.clone();
+                        if let Some(t) = self.found_targets.get(i).filter(|t| !t.is_empty()) {
                             g.tag = t.clone();
                         }
                         g
                     })
                     .collect();
-                self.view.pick = 0;
-                self.view.map_open = None;
-                self.took(chosen);
+                let queued = self.took(chosen);
+                let list = self.lift();
+                self.saving.extend(queued.map(|seq| (seq, list)));
+                self.show_failed();
             }
             Hit::Take => {}
             Hit::ModYes => match self.view.mod_ask.take() {
@@ -1985,16 +2549,17 @@ impl Radar {
                 }
                 Some(Ask::DropTag) => {
                     if let Some(tag) = self.drop_tag.take() {
-                        self.note("", "", |n, _| {
+                        self.note("", "", move |n, _| {
                             n.drop_tag(&tag);
                         });
                     }
                 }
                 Some(Ask::DropPerson(id)) => {
                     let acc = id.to_string();
-                    self.note(&acc, "", |n, _| n.remove(&acc));
+                    let acc_bg = acc.clone();
+                    self.note(&acc, "", move |n, _| n.remove(&acc_bg));
                 }
-                None => {}
+                Some(Ask::NotSaved) | None => {}
             },
             // the mod out of every build, whoever put it in; 主播模式 off too, as on it would put the mod back at the next start
             Hit::DropMod => {
@@ -2010,10 +2575,12 @@ impl Radar {
                 self.look_at_friends();
                 // after the look: a folder it could not see into is no reason to say it went (Gemini's second review)
                 self.drop_failed = gone.is_err();
-                // the groups it read, not yet put on, go with it (user, 2026-12-18: "加上"), once it has gone
-                if gone.is_ok() && !self.mod_in {
-                    self.found.clear();
-                    self.view.pick = 0;
+                // the groups it read, not yet put on, go with it (user, 2026-12-18: "加上"), once it has gone; an ApeRadar
+                // list never came from it and stays, and so do groups already clicked that could not be saved
+                if gone.is_ok() && !self.mod_in && self.found_from == ImportFrom::Contacts && !self.found_failed {
+                    self.lift();
+                    self.unsay_found();
+                    self.show_failed();
                 }
             }
             // 主播模式 stays off: on, it would put the mod in at every start; deletes leave everything unchanged
@@ -2023,6 +2590,8 @@ impl Radar {
                     self.contacts = crate::lang::t("没装 mod，没导入").into_owned();
                 }
             }
+            // dragged (`pointer`)
+            Hit::TagRow(_) => {}
             Hit::Scrub | Hit::PaneBar | Hit::ListBar | Hit::RowsBar | Hit::ShipsBar | Hit::LogBar | Hit::SideBar => {}
         }
     }
@@ -2044,21 +2613,36 @@ impl Radar {
         Some((p.account_id.clone()?, p.name.clone(), place(p)))
     }
 
+    fn book_index_ref(&self) -> std::cell::Ref<'_, view::BookIndex> {
+        let rev = self.notes.rev();
+        let stale = self.book_index.borrow().as_ref().is_none_or(|(r, _)| *r != rev);
+        if stale {
+            *self.book_index.borrow_mut() = Some((rev, view::BookIndex::build(&self.notes)));
+        }
+        std::cell::Ref::map(self.book_index.borrow(), |opt| &opt.as_ref().unwrap().1)
+    }
+
     /// Drops open foldable sections and an opened person row that no longer exist in `self.notes`.
     fn prune_book(&mut self) {
-        let secs = view::notebook_sections(&self.notes);
-        self.book_open.retain(|k| secs.contains(k));
-        if let Some((sec, id)) = self.book.as_ref() {
+        let rev = self.notes.rev();
+        if self.book_index.borrow().as_ref().is_none_or(|(r, _)| *r != rev) {
+            *self.book_index.borrow_mut() = Some((rev, view::BookIndex::build(&self.notes)));
+        }
+        let cache = self.book_index.borrow();
+        let idx = &cache.as_ref().unwrap().1;
+        self.book_open.retain(|k| idx.sections.iter().any(|s| &s.key == k));
+        let drop_book = self.book.as_ref().is_some_and(|(sec, id)| {
             let acc = id.to_string();
-            let keep = match sec {
-                BookSec::Recent => self.notes.recent().iter().take(view::NOTEBOOK_RECENT).any(|(a, _)| *a == acc),
+            !match sec {
+                BookSec::Recent => idx.recent.by_id.contains_key(id),
                 BookSec::Tag(tag) => self.notes.get(&acc).is_some_and(|n| n.tags.iter().any(|t| t == tag)),
                 BookSec::Untagged => self.notes.get(&acc).is_some_and(|n| n.tags.is_empty() && !n.lines.is_empty()),
-            };
-            if !keep {
-                self.book = None;
-                self.view.note_all = false;
             }
+        });
+        drop(cache);
+        if drop_book {
+            self.book = None;
+            self.view.note_all = false;
         }
     }
 
@@ -2094,6 +2678,7 @@ impl Radar {
                         // 设置 shows 删除 mod while it says so, even where the folder could not be looked into
                         self.drop_failed = true;
                         self.contacts = t("读到了，但 mod 没删掉：先导入，再关游戏到 设置 → 主播模式 点「删除 mod」");
+                        self.found_said = self.contacts.clone();
                     }
                 }
             }
@@ -2137,41 +2722,89 @@ impl Radar {
 
     /// The groups read from the game, to pick from before any goes on.
     fn found(&mut self, groups: Vec<radar_core::notes::Group>) {
-        self.found_from = ImportFrom::Contacts;
-        self.view.pick = 0;
-        self.view.map_open = None;
-        self.found_targets.clear();
         self.contacts = crate::lang::t(if groups.is_empty() { "游戏里没读到好友和分组" } else { "读到了，选要导入的分组" }).into_owned();
-        self.found = groups;
+        self.offer(ImportFrom::Contacts, groups, Vec::new());
     }
 
     /// The groups read from an ApeRadar `WatchList.json`, to pick from before any goes on.
     fn found_watchlist(&mut self, groups: Vec<radar_core::notes::Group>) {
-        self.found_from = ImportFrom::WatchList;
-        self.view.pick = 0;
-        self.view.map_open = None;
-        self.found_targets = groups.iter().map(|g| g.tag.clone()).collect();
         self.watchlist = crate::lang::t(if groups.is_empty() { "文件里没有可导入的名单" } else { "读到了，选要导入的分组" }).into_owned();
-        self.found = groups;
+        let targets = groups.iter().map(|g| g.tag.clone()).collect();
+        self.offer(ImportFrom::WatchList, groups, targets);
         self.bump_scene();
     }
 
-    /// The groups picked for import, put on: how many people that changed, and how many each group has.
-    fn took(&mut self, groups: Vec<radar_core::notes::Group>) {
+    /// A list just read takes the place of the one waiting to be imported, of either kind; one with nobody in it does
+    /// not. One that failed to be saved is not lost to it: it goes behind.
+    fn offer(&mut self, from: ImportFrom, groups: Vec<radar_core::notes::Group>, targets: Vec<String>) {
         if groups.is_empty() {
-            let empty = crate::lang::t(match self.found_from {
-                ImportFrom::Contacts => "游戏里没读到好友和分组",
-                ImportFrom::WatchList => "文件里没有可导入的名单",
-            })
-            .into_owned();
-            match self.found_from {
-                ImportFrom::Contacts => self.contacts = empty,
-                ImportFrom::WatchList => self.watchlist = empty,
-            }
             return;
         }
-        let mut changed = 0;
-        self.note("", "", |n, now| changed = n.import(&groups, now));
+        if self.found_failed {
+            let list = self.lift();
+            self.failed.push(list);
+        }
+        if from != self.found_from {
+            self.unsay_found();
+        }
+        self.found_revs += 1;
+        self.show(Listed { groups, targets, from, rev: self.found_revs, pick: 0, map_open: None });
+        self.found_said = self.found_row().clone();
+    }
+
+    /// Takes the list off show.
+    fn lift(&mut self) -> Listed {
+        self.found_failed = false;
+        Listed {
+            groups: std::mem::take(&mut self.found),
+            targets: std::mem::take(&mut self.found_targets),
+            from: self.found_from,
+            rev: self.found_rev,
+            pick: std::mem::take(&mut self.view.pick),
+            map_open: self.view.map_open.take(),
+        }
+    }
+
+    /// Puts `list` on show. Until it is drawn, a click or a press begun before is on the one it replaces and does not
+    /// count (as in `notes_moved`).
+    fn show(&mut self, list: Listed) {
+        (self.found, self.found_targets, self.found_from, self.found_rev) = (list.groups, list.targets, list.from, list.rev);
+        (self.view.pick, self.view.map_open) = (list.pick, list.map_open);
+        self.hits.borrow_mut().clear();
+        self.pressed = None;
+        self.bump_scene();
+    }
+
+    /// With nothing on show, the next import that was not saved is there to be made again, and its row says so.
+    fn show_failed(&mut self) {
+        if self.found.is_empty() && !self.failed.is_empty() {
+            let list = self.failed.remove(0);
+            self.show(list);
+            self.found_failed = true;
+            *self.found_row() = crate::lang::t("没导入成：小本本没存上").into_owned();
+        }
+    }
+
+    fn found_row(&mut self) -> &mut String {
+        match self.found_from {
+            ImportFrom::Contacts => &mut self.contacts,
+            ImportFrom::WatchList => &mut self.watchlist,
+        }
+    }
+
+    /// The list is not there to import any more: its row stops saying it waits. Anything it has said since stays.
+    fn unsay_found(&mut self) {
+        let said = std::mem::take(&mut self.found_said);
+        let row = self.found_row();
+        if *row == said {
+            row.clear();
+        }
+    }
+
+    /// The groups picked for import, put on: how many people that changed, and how many each group has. The change that
+    /// is to save them, when one was queued.
+    fn took(&mut self, groups: Vec<radar_core::notes::Group>) -> Option<u64> {
+        let before = self.note_seq;
         let each: Vec<String> = groups
             .iter()
             .map(|g| {
@@ -2179,37 +2812,95 @@ impl Radar {
                 format!("{shown} {}", g.people.len())
             })
             .collect();
+        let changed = self.note("", "", move |n, now| n.import(&groups, now));
+        self.note_import[self.found_from as usize] = self.note_seq;
         let summary = format!("{} · {}", crate::lang::t(&format!("新贴了 {} 人", changed)), each.join(" · "));
         match self.found_from {
             ImportFrom::Contacts => self.contacts = summary,
             ImportFrom::WatchList => self.watchlist = summary,
         }
+        (self.note_seq != before).then_some(self.note_seq)
     }
 
-    /// 玩家备注: `f` on the notes as the file has them now (an import may have changed it since), then written back.
-    /// Notes that cannot be read stay as they are, unchanged. The tests write nothing.
-    fn note(&mut self, account: &str, name: &str, f: impl FnOnce(&mut Notes, u64)) {
+    /// `notes` is not what is drawn any more: until it is drawn again, neither a click nor a press begun before counts,
+    /// as it would land on whoever or whatever has moved into that place.
+    fn notes_moved(&mut self) {
+        self.prune_book();
+        self.hits.borrow_mut().clear();
+        self.pressed = None;
+        (self.tag_drag, self.view.tag_drag) = (None, None);
+        self.bump_scene();
+    }
+
+    /// 玩家备注: updates `self.notes` immediately in memory for responsive UI and persists under `Notes::lock` on a
+    /// serialized background thread (re-reading from disk so backup imports in between are kept; unreadable files are
+    /// never overwritten). `f` runs on both, which differ after a failure or an import: it names what it changes, never
+    /// by its place. Tests without a writer stay purely in memory.
+    fn note<R>(&mut self, account: &str, name: &str, f: impl Fn(&mut Notes, u64) -> R + Send + 'static) -> R {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        if self.post.is_none() {
-            f(&mut self.notes, now);
-            self.prune_book();
-            self.bump_scene();
-            return;
+        // never the same second twice: the same words again would get one time here, another in a file without the first
+        let now = now.max(self.note_at + 1);
+        self.note_at = now;
+        if self.note_writer.is_none()
+            && let Some((post, waker)) = self.post.clone()
+        {
+            self.note_writer = Some(NoteWriter::new(radar_core::data::dir(), post, Box::new(move || waker.wake())));
         }
-        let dir = radar_core::data::dir();
-        // the notes are changed all the same when the lock cannot be had: the user's edit is not dropped for it
-        let _lock = Notes::lock(&dir).inspect_err(|e| eprintln!("player notes not locked ({account} {name}): {e}"));
-        match Notes::read(&dir) {
-            Ok(mut notes) => {
-                f(&mut notes, now);
-                if let Err(e) = notes.write(&dir) {
-                    eprintln!("player notes not written ({account} {name}): {e}");
-                }
-                self.notes = notes;
-                self.prune_book();
-                self.bump_scene();
+        if self.note_writer.is_some() && self.note_saved.is_none() {
+            self.note_saved = Some(self.notes.clone());
+        }
+        let res = f(&mut self.notes, now);
+        self.notes_moved();
+        if let Some(writer) = &self.note_writer {
+            self.note_seq = self.note_seq.wrapping_add(1);
+            writer.send(NoteMsg::Edit(NoteJob {
+                seq: self.note_seq,
+                account: account.to_string(),
+                name: name.to_string(),
+                now,
+                edit: Box::new(move |n, t| {
+                    let _ = f(n, t);
+                }),
+            }));
+        }
+        res
+    }
+
+    /// The tag offered in this place.
+    fn offered(&self, i: usize) -> Option<String> {
+        self.notes.offered().nth(i).map(String::from)
+    }
+
+    /// Puts `tag` on him or takes it off, the other of what was shown when clicked, whatever the file has.
+    fn tick_tag(&mut self, account: &str, name: &str, tag: String) {
+        let (acc, nm) = (account.to_string(), name.to_string());
+        let has = move |n: &Notes, acc: &str, tag: &str| n.get(acc).is_some_and(|n| n.tags.iter().any(|t| t == tag));
+        let had = has(&self.notes, account, &tag);
+        self.note(account, name, move |n, now| {
+            if has(n, &acc, &tag) == had {
+                n.toggle(&acc, &nm, &tag, now);
             }
-            Err(e) => eprintln!("player notes unreadable, left unchanged ({account} {name}): {e}"),
+        });
+    }
+
+    /// The dragged tag goes with the pointer, `y` down the window; the wheel may have moved the page under it.
+    fn drag_tag(&mut self, y: f32) {
+        if let (Some((_, from)), Some((_, dy))) = (&self.tag_drag, &mut self.view.tag_drag) {
+            *dy = y + self.view.pane.offset() - from;
+        }
+    }
+
+    /// Lets the dragged tag go where it is.
+    fn drop_dragged(&mut self, y: f32) {
+        self.drag_tag(y);
+        let (Some((tag, _)), Some((from, dy))) = (self.tag_drag.take(), self.view.tag_drag.take()) else { return };
+        self.bump_scene();
+        let mut all: Vec<String> = self.notes.offered().map(String::from).collect();
+        let to = view::tag_landing(from, dy, all.len());
+        if to != from {
+            all.remove(from);
+            let before = all.into_iter().nth(to);
+            self.note("", "", move |n, _| n.move_tag(&tag, before.as_deref()));
         }
     }
 
@@ -2218,11 +2909,11 @@ impl Radar {
     fn type_note(&mut self, hit: Hit) {
         let Some((post, waker)) = self.post.clone() else { return };
         let (Some((account, name, place)), Some(mut at)) = (self.noted(), self.hits.borrow().iter().find(|h| h.1 == hit).map(|h| h.0)) else { return };
-        let line = |i: usize| self.notes.get(&account).and_then(|n| n.lines.get(i)).map(|l| l.text.clone());
+        let line = |i: usize| self.notes.get(&account).and_then(|n| n.lines.get(i).cloned());
         let (what, text, max) = match hit {
             Hit::NoteMake => (Typed::Tag, String::new(), notes::TAG_MAX),
             Hit::NoteEdit(i) => match line(i) {
-                Some(text) => (Typed::Edit(i), text, notes::TEXT_MAX),
+                Some(line) => (Typed::Edit(line.clone()), line.text, notes::TEXT_MAX),
                 None => return,
             },
             _ => (Typed::Add(place), String::new(), notes::TEXT_MAX),
@@ -2243,11 +2934,15 @@ impl Radar {
 
     /// One-line input box over `＋自定义` in the WatchList target-tag selector.
     fn type_target(&mut self, idx: usize) {
-        let Some((post, waker)) = self.post.clone() else { return };
-        if idx >= self.found_targets.len() {
-            return;
+        if idx < self.found_targets.len() {
+            self.type_tag(Hit::PickTargetCustom(idx), Typed::MapTag(self.found_rev, idx));
         }
-        let Some(mut at) = self.hits.borrow().iter().find(|h| h.1 == Hit::PickTargetCustom(idx)).map(|h| h.0) else { return };
+    }
+
+    /// The box over `hit`, for the name of a tag that is not put on whoever is opened.
+    fn type_tag(&mut self, hit: Hit, what: Typed) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        let Some(mut at) = self.hits.borrow().iter().find(|h| h.1 == hit).map(|h| h.0) else { return };
         if self.noting.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -2256,7 +2951,7 @@ impl Radar {
         let (owner, scale, noting, hwnd_slot) = (dialog::owner(), self.view.scale.max(0.5), self.noting.clone(), self.note_hwnd.clone());
         std::thread::spawn(move || {
             let got = input::ask(owner, at, scale, "", notes::TAG_MAX, hwnd_slot);
-            finish_note(&post, || waker.wake(), &noting, String::new(), String::new(), Typed::MapTag(idx), "", got);
+            finish_note(&post, || waker.wake(), &noting, String::new(), String::new(), what, "", got);
         });
     }
 
@@ -2390,8 +3085,62 @@ impl Radar {
         self.tips.borrow().iter().rev().find(|(r, _)| r.contains(x, y)).copied()
     }
 
+    /// The live battle is under way, by the frames so far.
+    fn running(&self) -> bool {
+        self.live.frame.is_some() && !self.live.ended
+    }
+
+    /// The first warnings of a snapshot, each lit up once a battle and view, however often the stream is taken up again.
+    /// What the first snapshot of a battle brings was said before the window looked: kept as heard, not lit up.
+    fn hear(&mut self) {
+        let Some(j) = &self.live.joint else { return };
+        let newest = j.sink_rows.iter().map(|r| r.alert).max().unwrap_or(0);
+        let news: Vec<_> = j.story.iter().flat_map(view::why_news).collect();
+        let of = self.live.battle.as_ref().map_or((None, None), |b| (b.id(), b.viewer().map(str::to_string)));
+        if self.marks.heard.as_ref() != Some(&of) {
+            (self.marks.heard, self.marks.sink) = (Some(of), (newest, None));
+            self.marks.why = news.iter().map(|n| (n.0, n.1, f64::NEG_INFINITY)).collect();
+            return;
+        }
+        if newest > self.marks.sink.0 {
+            self.marks.sink = (newest, Some(self.now));
+        }
+        for (key, at, urgent) in news {
+            // once for each warning, and not again and again while it goes on
+            if !self.marks.why.iter().any(|w| w.0 == key && (w.1 == at || !urgent && self.now - w.2 < WHY_AGAIN)) {
+                self.marks.why.insert(0, (key, at, self.now));
+            }
+        }
+        self.marks.why.truncate(12);
+    }
+
+    /// The mini panel's alert, or its ship about to sink, is another one than before: its band pulses.
+    fn note_alert(&mut self) {
+        let alerted = view::pressing(&self.live).filter(|_| !self.live.ended).map(|p| (p.account, p.kind.to_string()));
+        if alerted != self.marks.alerted {
+            self.marks.alert = alerted.as_ref().map(|_| self.now);
+            self.marks.alerted = alerted;
+        }
+        let sinks = view::sinker(&self.live).filter(|_| !self.live.ended && self.view.prefs.sink).map(|p| p.account);
+        if sinks != self.marks.sinks {
+            (self.marks.sinker, self.marks.sinks) = (sinks.map(|_| self.now), sinks);
+        }
+    }
+
+    /// 详情 of 胜率解读 opens on `to`, turns to it, or shuts; from the height it has just now, on its way or not.
+    fn turn_why(&mut self, to: Option<view::WhyTab>) {
+        if to == self.view.why {
+            return;
+        }
+        self.view.fx.why_from = (self.view.why, self.heights.get()[2]);
+        (self.view.why, self.marks.why_turn) = (to, Some(self.now));
+        self.reset_bar_hint();
+    }
+
     /// The motions as seconds since they started, for the view.
     fn sample(&mut self, now: f64) {
+        let high = self.live.volatility().is_some_and(|(v, stale)| v.high() && !stale);
+        self.marks.volatile = high.then(|| self.marks.volatile.unwrap_or(now));
         let since = |m: Option<f64>| m.map_or(f32::INFINITY, |t| (now - t) as f32);
         let m = &self.marks;
         let nav = since(m.nav);
@@ -2421,14 +3170,34 @@ impl Radar {
             flash: since(m.flash),
             tip: since(m.tip),
             alert: since(m.alert),
+            sinker: since(m.sinker),
+            sink: (m.sink.0, since(m.sink.1)),
+            why: std::array::from_fn(|i| m.why.get(i).map_or((u8::MAX, f32::INFINITY), |w| (w.0, since(Some(w.2))))),
+            why_turn: since(m.why_turn),
+            volatile: since(m.volatile),
+            podium: since(m.podium),
             ..self.view.fx
         };
         self.view.fx = fx;
     }
 
     fn has_modal(&self) -> bool {
-        let update_modal = matches!(self.view.update, Update::Asking | Update::Loading(_) | Update::Broken(_) | Update::Waiting(true));
-        update_modal || self.view.news.is_some() || self.view.told || self.view.purged || self.view.share_ask || self.view.mod_ask.is_some()
+        let update_modal = self.release.is_some()
+            && matches!(self.view.update, Update::Asking | Update::Loading(_) | Update::Broken(_) | Update::Waiting(true));
+        update_modal || self.view.news.is_some() || self.view.told || self.view.purged || self.view.share_ask || self.view.mod_ask.is_some() || self.view.foot.is_some() || self.view.replies_open
+    }
+
+    /// True when another modal drawn after `help::replies_window` in `view::page` sits above it.
+    fn replies_covered(&self) -> bool {
+        let update_modal = self.release.is_some()
+            && matches!(self.view.update, Update::Asking | Update::Loading(_) | Update::Broken(_) | Update::Waiting(true));
+        update_modal
+            || self.view.foot == Some(view::Foot::Log)
+            || self.view.news.is_some()
+            || self.view.told
+            || self.view.purged
+            || self.view.share_ask
+            || self.view.mod_ask.is_some()
     }
 
     /// The old day has faded: the new one comes in, its numbers counting from the old ones.
@@ -2449,25 +3218,19 @@ impl Radar {
     }
 
     fn lists(&self) -> Lists<'_> {
-        let answer = self.recent.as_ref().map(|g| &g.answer);
-        let active_acc = answer.and_then(|a| {
-            let want = self.account.or(a.account);
-            want.and_then(|id| a.accounts.iter().find(|x| x.id == id)).or_else(|| a.accounts.first())
-        });
-        let account = active_acc.filter(|_| answer.is_some_and(|a| a.accounts.len() > 1));
-        let me = if matches!(self.view.tab, Tab::Stats | Tab::History) {
-            active_acc.map(|a| a.name.as_str()).filter(|n| !n.is_empty())
-        } else {
-            None
-        }
-        .or_else(|| self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).or_else(|| self.history.as_ref()?.first()?.own()).map(|p| p.name.as_str()));
+        let me = match self.recent.as_ref().map_or(&[][..], |g| &g.answer.accounts) {
+            // answers from before accounts were listed: the battle's own name
+            [] => self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).or_else(|| self.history.as_ref()?.first()?.own()).map(|p| p.name.as_str()),
+            [one] => Some(one.name.as_str()),
+            _ => None,
+        };
         let feedback = (self.view.tab == Tab::Help && self.view.help_tab == view::HelpTab::Help).then_some(FeedbackView {
             open: self.feedback_open,
             draft: &self.feedback_draft,
             remaining: self.feedback_remaining,
             status: &self.feedback_status,
         });
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback }
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
     }
 
     fn cycle_account(&mut self) {
@@ -2476,18 +3239,24 @@ impl Radar {
         if accounts.len() <= 1 {
             return;
         }
-        let cur = self.account.or(g.answer.account);
-        let next = match cur.and_then(|id| accounts.iter().position(|a| a.id == id)) {
-            Some(i) => accounts[(i + 1) % accounts.len()].id,
-            None => accounts[0].id,
+        // the account last played -> the others -> all accounts -> the one last played again
+        let next = if self.account == Some(ALL) {
+            None
+        } else {
+            let at = self.account.and_then(|id| accounts.iter().position(|a| a.id == id)).unwrap_or(0);
+            Some(accounts.get(at + 1).map_or(ALL, |a| a.id))
         };
-        self.account = Some(next);
-        self.chosen_account.store(next, Ordering::Relaxed);
+        self.account = next;
+        if self.view.prefs.all_accounts != (next == Some(ALL)) {
+            self.view.prefs.all_accounts = next == Some(ALL);
+            self.save();
+        }
+        self.chosen_account.store(next.unwrap_or(0), Ordering::Relaxed);
         self.refresh_hist_days();
         (self.view.stats.day, self.view.stats.shown, self.view.stats.pick) = (None, None, None);
         (self.view.pane, self.view.list, self.view.stats.rows, self.view.stats.ships) = Default::default();
         self.reset_bar_hint();
-        self.fetch(move |port| Some(get_recent(port, Some(next))));
+        self.fetch(move |port| Some(get_recent(port, next)));
     }
 }
 
@@ -2531,6 +3300,15 @@ impl App for Radar {
     fn tick(&mut self, now: f64, size: (f32, f32), scale: f32) {
         let moved = size != self.view.size || scale != self.view.scale;
         self.now = now;
+        let fed = *self.fed.get_or_insert(now);
+        if !self.live.stalled && self.running() && now - fed >= STALL {
+            self.live.stalled = true;
+            self.bump_scene();
+        }
+        self.clock_sync = Some((now, std::time::Instant::now()));
+        if self.raised && summon::settle() {
+            self.raised = false;
+        }
         self.open_layout_if_ready();
         (self.view.size, self.view.scale) = (size, scale);
         if moved {
@@ -2538,7 +3316,7 @@ impl App for Radar {
             self.clear_nav();
         }
         let zoomed = self.is_zoomed();
-        if !self.saved.mini && !self.overlay_open && !zoomed && size != self.last_framed_size && size.0 >= MIN.0 && size.1 >= MIN.1 {
+        if !zoomed && size != self.last_framed_size && size.0 >= MIN.0 && size.1 >= MIN.1 {
             self.last_framed_size = size;
             self.saved.width = size.0;
             self.saved.height = Some(size.1);
@@ -2552,6 +3330,8 @@ impl App for Radar {
         }
         self.view.turn = (now / 0.8).fract() as f32;
         self.view.breath = (now / 2.4).fract() as f32;
+        self.view.envelope = (now / 2.4).fract() as f32;
+        self.explain();
         let prev_pane = self.view.pane.offset();
         let [pane, list, rows, ships, log, side] = self.bars.get();
         self.view.bar_hint = self.bar_hint.get();
@@ -2579,28 +3359,31 @@ impl App for Radar {
                 }
             }
         }
+        // the same for 胜率解读, whose lines may fit only at full width
+        if let Some(t) = self.marks.why_turn {
+            self.reset_bar_hint();
+            if (now - t) as f32 >= view::anim::WHY_D {
+                self.marks.why_turn = None;
+            }
+        }
         if self.view.tab == Tab::Help && self.view.help_tab == view::HelpTab::Help && self.feedback_open && now - self.feedback_day_checked >= 5.0 {
             self.check_feedback_day_rollover(now, &radar_core::data::dir(), &local_today());
         }
         // saved from the layout page: on show within a second
-        if self.post.is_some() && now - self.layout_looked >= 1.0 {
-            self.layout_looked = now;
-            self.poll_layout();
-        }
+        self.look_at_layout();
         // the game writes friends.json some seconds after it starts, and the mod may be taken out by hand: 设置 follows
         // (and a failed delete is looked at again while said, though no mod could be seen: Gemini's third review)
         if self.view.tab == Tab::Settings && (self.view.prefs.streamer || self.mod_in || self.drop_failed) && now - self.friends.1 >= 3.0 {
             self.poll_friends();
         }
-        if self.owed && self.view.update == Update::Found && !self.saved.mini && !self.fighting() {
+        if self.owed && self.view.update == Update::Found && !self.fighting() && !self.has_modal() {
             self.ask_update();
         }
         // any window over the page (the update ones as view/update.rs draws them) takes the floating box away
-        let update_window = matches!(self.view.update, Update::Asking | Update::Loading(_) | Update::Broken(_) | Update::Waiting(true));
-        if moved || pane_moved || self.view.tab != Tab::Help || self.view.help_tab != view::HelpTab::Help || !self.feedback_open || self.saved.mini || update_window || self.view.news.is_some() || self.view.mod_ask.is_some() || self.view.share_ask || self.view.purged || self.view.told {
+        if moved || pane_moved || self.view.tab != Tab::Help || self.view.help_tab != view::HelpTab::Help || !self.feedback_open || self.has_modal() {
             self.dismiss_feedback_input();
         }
-        let on = self.pointer.filter(|_| self.held.is_none()).and_then(|(x, y)| self.told(x, y));
+        let on = self.pointer.filter(|_| self.held.is_none() && self.quick.is_none() && self.tag_drag.is_none()).and_then(|(x, y)| self.told(x, y));
         if on != self.rest.map(|r| r.0) {
             let quiet = self.rest.filter(|r| r.1.is_infinite()).map(|r| r.0.1);
             self.rest = on.map(|t| (t, if quiet == Some(t.1) { f64::INFINITY } else { now }));
@@ -2612,8 +3395,11 @@ impl App for Radar {
             (None, _) => None,
         };
         self.view.tip = tip;
+        if let Some((_, y)) = self.pointer {
+            self.drag_tag(y);
+        }
         let modal_now = self.has_modal();
-        if modal_now || self.saved.mini || self.view.tab != Tab::Settings {
+        if modal_now || self.view.tab != Tab::Settings {
             self.set_capturing_hotkey(None);
         }
         if !self.marks.had_modal && modal_now {
@@ -2622,23 +3408,22 @@ impl App for Radar {
         self.marks.had_modal = modal_now;
         self.sample(now);
         self.view.hover = self.held.map(|h| h.bar).or_else(|| self.pointer.and_then(|(x, y)| self.hit(x, y)));
+        self.sync_mini();
     }
 
     fn scene(&self) -> Scene<Style> {
-        let mini_only = self.saved.mini && !self.overlay_open;
         let fx_active = self.view.fx.moving();
-        let key = (!fx_active).then(|| self.scene_key(mini_only));
+        let key = (!fx_active).then(|| self.scene_key());
         if let Some(ref k) = key
             && let Some((ref cached_k, ref cached_scene)) = *self.scene_cache.borrow()
             && cached_k == k
         {
             return cached_scene.clone();
         }
-        let page = if mini_only {
-            view::mini(&self.live, &self.view, self.measure.as_ref())
-        } else {
-            view::page(self.model(), &self.lists(), &self.view, self.measure.as_ref())
-        };
+        let book_idx = (self.view.tab == Tab::Notebook).then(|| self.book_index_ref());
+        let mut d = self.lists();
+        d.book_index = book_idx.as_deref();
+        let page = view::page(self.model(), &d, &self.view, self.measure.as_ref());
         let has_spinner = page.spinning
             && page.scene.items.iter().any(|item| matches!(item.kind, kit::scene::Kind::Icon { icon: view::Icon::Spin, .. }));
         self.hits.replace(page.hits);
@@ -2651,7 +3436,7 @@ impl App for Radar {
         let scene = page.scene;
         *self.scene_cache.borrow_mut() = if !fx_active {
             // Recompute key after updating `spinning` so a newly appeared spinner invalidates on the next turn.
-            Some((self.scene_key(mini_only), scene.clone()))
+            Some((self.scene_key(), scene.clone()))
         } else {
             None
         };
@@ -2676,20 +3461,40 @@ impl App for Radar {
         {
             want(since + REST - self.now);
         }
-        let mini_only = self.saved.mini && !self.overlay_open;
-        if !mini_only && matches!(self.view.update, Update::Found | Update::Asking) && self.view.hover != Some(Hit::Check) {
+        if matches!(self.view.update, Update::Found | Update::Asking) && self.view.hover != Some(Hit::Check) {
             want(0.08);
+        }
+        if self.view.replies_unread > 0 && self.view.hover != Some(Hit::FeedbackReplies) {
+            let p = self.view.envelope.rem_euclid(1.0);
+            if p < 0.28 {
+                want(0.033);
+            } else {
+                want(f64::from(((1.0 - p) * 2.4).max(0.033)));
+            }
+        }
+        if self.view.fx.volatile.is_finite() {
+            want(f64::from(view::BLINK - self.view.fx.volatile % view::BLINK));
         }
         if let Some(at) = self.dirty_save_at {
             want(at + 0.4 - self.now);
         }
+        if let Some(at) = self.fed.filter(|_| self.running() && !self.live.stalled) {
+            want(at + STALL - self.now);
+        }
         if self.post.is_some() {
             want(self.layout_looked + 1.0 - self.now);
+        }
+        for secs in self.view.fx.why.iter().filter_map(|w| view::why_fades_in(w.1)) {
+            want(f64::from(secs));
         }
         soonest
     }
 
     fn woken(&mut self) {
+        // the big window has no ticks while minimized, and the mini window goes on
+        if self.mini_win.is_some() {
+            self.now = self.current_now();
+        }
         while let Ok(news) = self.news.try_recv() {
             match news {
                 News::Battle(starts, b, frames) => {
@@ -2697,17 +3502,23 @@ impl App for Radar {
                         continue;
                     }
                     self.bump_scene();
+                    if !self.live.battle.as_ref().is_some_and(|old| old.id() == b.id() && old.viewer() == b.viewer()) {
+                        // the seats are others now
+                        (self.view.why, self.view.pin, self.marks.why_turn) = (None, None, None);
+                    }
+                    // a server started over knows nothing of the details
+                    self.explained = None;
                     self.live = Model { battle: Some(b), ..Default::default() };
+                    self.fed = None;
                     // a new battle asks again; what the server kept from the last day answers at once
                     (self.sevens, self.asking, self.ship_modes, self.asking_modes) = Default::default();
                     self.sevens_in();
                     frames.into_iter().for_each(|f| self.live.add(f));
                     self.review_live(true);
-                    if self.saved.mini {
-                        (self.opened, self.playback) = (None, None);
-                    }
                     if self.opened.is_none() {
-                        self.view.open = None;
+                        // the battle is what the page is for: a letter or release log left open does not stand over it
+                        (self.view.open, self.view.foot) = (None, None);
+                        self.quick = None;
                     }
                 }
                 News::Update(starts, b) => {
@@ -2721,7 +3532,11 @@ impl App for Radar {
                     if starts != self.live_starts() {
                         continue;
                     }
-                    self.live.joint = Some(j);
+                    self.bump_scene();
+                    if self.live.take_joint(j) {
+                        self.hear();
+                        self.note_alert();
+                    }
                 }
                 News::Seven(id, recent, ship_id, modes) => {
                     self.asking.remove(&id);
@@ -2739,14 +3554,11 @@ impl App for Radar {
                 // the first frame is taken whatever its clock (a new battle's may be 0.0, `Model::default`'s clock)
                 News::Frame(starts, f) if starts == self.live_starts() && (self.live.frame.is_none() || f.clock != self.live.clock) => {
                     self.bump_scene();
+                    (self.fed, self.live.stalled) = (None, false);
                     // once when the battle ends, and again when its results are in
                     let news = !self.live.ended || !f.live.players.is_empty();
                     self.live.add(f);
-                    let alerted = view::pressing(&self.live).filter(|_| !self.live.ended).map(|(_, a, _)| (a.account, a.kind.clone()));
-                    if alerted != self.marks.alerted {
-                        self.marks.alert = alerted.as_ref().map(|_| self.now);
-                        self.marks.alerted = alerted;
-                    }
+                    self.note_alert();
                     self.review_live(news);
                 }
                 News::Frame(_, _) => {}
@@ -2765,21 +3577,29 @@ impl App for Radar {
                     }
                 }
                 News::Recent(Some(answer)) => {
-                    // Drop a stale in-flight response for another account when the user just switched.
-                    if let (Some(want), Some(got)) = (self.account, answer.account)
-                        && want != got
-                        && answer.accounts.iter().any(|a| a.id == want)
-                    {
-                        continue;
+                    // the account picked is gone from the records: back to the one last played
+                    if self.account.is_some_and(|id| id != ALL && !answer.accounts.iter().any(|a| a.id == id)) {
+                        self.account = None;
+                        self.chosen_account.store(0, Ordering::Relaxed);
                     }
-                    if self.account.is_some_and(|want| !answer.accounts.iter().any(|a| a.id == want)) {
-                        self.account = answer.account;
-                        self.chosen_account.store(self.account.unwrap_or(0), Ordering::Relaxed);
+                    let want = match self.account {
+                        None => answer.accounts.first().map(|a| a.id),
+                        id => id.filter(|id| *id != ALL),
+                    };
+                    // an answer to what was asked for before the last click
+                    if answer.account != want {
+                        continue;
                     }
                     if let Some((id, m)) = self.opened.as_mut().filter(|o| o.1.brief.is_none()) {
                         m.brief = answer.battles.get(id).cloned();
+                        if m.brief.is_some() {
+                            // as in `brief_live`: its review may have been told without that line
+                            let id = id.clone();
+                            self.fetch_of(&id, "review", News::Review);
+                        }
                     }
                     self.recent = Some(Got { answer, down: false });
+                    self.brief_live();
                     self.refresh_hist_days();
                     self.sync_mode();
                 }
@@ -2810,11 +3630,19 @@ impl App for Radar {
                     self.live.swings = swings;
                     self.bump_scene();
                 }
+                News::LogExported(note) => {
+                    self.log_note = note;
+                    self.bump_scene();
+                }
                 News::Backup(import, note, settings) => {
                     self.backup[usize::from(import)] = note;
-                    if let (true, Ok(notes)) = (import, Notes::read(&radar_core::data::dir())) {
+                    if import
+                        && self.note_seq == self.note_acked
+                        && let Ok(notes) = Notes::read(&radar_core::data::dir())
+                    {
                         self.notes = notes;
-                        self.prune_book();
+                        self.note_saved = None;
+                        self.notes_moved();
                     }
                     if settings {
                         self.adopt_settings();
@@ -2826,6 +3654,15 @@ impl App for Radar {
                     // a look the server's word started that brings no release above the one put off with 稍后: still
                     // put off (Codex review); any other look offers what it found, as before
                     let hint_from = self.hint_from.take();
+                    let hint_want = self.hint_want.take();
+                    if let Some(want) = hint_want {
+                        // Only lock out future retries for `want` once a signed release >= want actually arrived.
+                        if !update::newer(&want, &found.1.version)
+                            && self.hinted.as_deref().is_none_or(|h| update::newer(&want, h))
+                        {
+                            self.hinted = Some(want);
+                        }
+                    }
                     let older = self.release.as_ref().is_some_and(|(_, r)| update::newer(&r.version, &found.1.version));
                     let held = self.release.as_ref().is_some_and(|(_, r)| !update::newer(&found.1.version, &r.version));
                     if let (Some(was), true) = (hint_from, held) {
@@ -2840,9 +3677,16 @@ impl App for Radar {
                         self.bump_scene();
                     }
                 }
-                // a look the server's word started that fails or finds nothing leaves things as they were
-                News::Checked(Ok(None)) => self.view.update = self.hint_from.take().unwrap_or(Update::Latest),
-                News::Checked(Err(why)) => self.view.update = self.hint_from.take().unwrap_or(Update::Failed(why)),
+                // a look the server's word started that fails or finds nothing leaves things as they were, and leaves
+                // `hinted` unchanged so the same version may be retried after `HINT_GAP` once mirrors catch up
+                News::Checked(Ok(None)) => {
+                    self.hint_want = None;
+                    self.view.update = self.hint_from.take().unwrap_or(Update::Latest);
+                }
+                News::Checked(Err(why)) => {
+                    self.hint_want = None;
+                    self.view.update = self.hint_from.take().unwrap_or(Update::Failed(why));
+                }
                 News::Loaded(got) => self.view.update = Update::Loading(got),
                 News::Counted(id, true) => {
                     self.saved.counted.push(id);
@@ -2853,20 +3697,26 @@ impl App for Radar {
                     let now = std::time::Instant::now();
                     if self.hint_wanted_at(&v, now) {
                         let was = self.view.update;
-                        (self.hinted, self.hint_at) = (Some(v), Some(now));
-                        self.check();
-                        self.hint_from = (self.view.update == Update::Checking).then_some(was);
+                        self.hint_at = Some(now);
+                        self.check_for(Some(v.clone()));
+                        if self.view.update == Update::Checking {
+                            self.hint_from = Some(was);
+                            self.hint_want = Some(v);
+                        }
                     }
                 }
-                // the window was closed before they came: they go at once, not at the next start
-                News::Pictures if self.view.news.is_none() => crate::news::clean(&crate::changelog::parse(crate::changelog::OWN), &crate::news::dir()),
                 News::Pictures => self.bump_scene(),
                 News::Taken(Ok(())) if self.fighting() => self.view.update = Update::Waiting(true),
                 News::Taken(Ok(())) => self.restart(),
                 News::Taken(Err(why)) => self.view.update = Update::Broken(why),
                 News::Review(id, review) => {
                     if self.live.battle.as_ref().and_then(Battle::id).is_some_and(|live| live == id) {
+                        // its replay is read into /recent a little after the results are in
+                        if review.settled && self.live.review.as_ref().is_none_or(|r| !r.settled) {
+                            self.brief_until = self.now + 120.0;
+                        }
                         self.live.review = Some(review.clone());
+                        self.brief_live();
                         self.bump_scene();
                     }
                     if let Some(m) = self.opened_as(&id) {
@@ -2874,21 +3724,30 @@ impl App for Radar {
                         self.bump_scene();
                     }
                 }
+                News::Replaying(done) => {
+                    if self.replay_at != Some(done) {
+                        self.replay = format!("补算中 {done}%");
+                        self.replay_at = Some(done);
+                        self.bump_scene();
+                    }
+                }
                 News::Replay(Ok((p, note))) => {
                     self.replay = note;
+                    self.replay_at = None;
                     self.show_replay(p);
                 }
                 News::Replay(Err(why)) => {
                     self.replay = why;
+                    self.replay_at = None;
                     self.bump_scene();
                 }
                 News::GameDir(dir) => self.take_game(dir),
                 News::Noted(account, name, what, typed) => {
                     self.noting.store(false, Ordering::Release);
                     self.pressed = None;
-                    if let Typed::MapTag(idx) = what {
+                    if let Typed::MapTag(rev, idx) = what {
                         let tag: String = typed.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(notes::TAG_MAX).collect();
-                        if !tag.is_empty() && idx < self.found_targets.len() {
+                        if !tag.is_empty() && rev == self.found_rev && idx < self.found_targets.len() {
                             self.found_targets[idx] = tag;
                             if idx < 32 {
                                 self.view.pick |= 1 << idx;
@@ -2898,22 +3757,55 @@ impl App for Radar {
                             self.bump_scene();
                         }
                     } else {
-                        self.note(&account, &name, |n, now| match what {
-                            Typed::Tag => n.make(&account, &name, &typed, now),
-                            Typed::Add(place) => n.add(&account, &name, &typed, &place, now),
-                            Typed::Edit(i) => n.edit(&account, &name, i, &typed, now),
-                            Typed::MapTag(_) => unreachable!(),
+                        let (acc, nm) = (account.clone(), name.clone());
+                        self.note(&account, &name, move |n, now| match &what {
+                            Typed::Tag => n.make(&acc, &nm, &typed, now),
+                            Typed::NewTag => n.new_tag(&typed),
+                            Typed::Add(place) => n.add(&acc, &nm, &typed, place, now),
+                            Typed::Edit(line) => n.edit(&acc, &nm, line, &typed, now),
+                            Typed::MapTag(..) => unreachable!(),
                         });
                     }
                 }
                 News::WatchList(Ok(groups)) => self.found_watchlist(groups),
+                // what waits to be imported stays: the friends read may be gone from the game by now
                 News::WatchList(Err(why)) => {
-                    self.found.clear();
-                    self.found_targets.clear();
-                    self.view.pick = 0;
-                    self.view.map_open = None;
                     self.watchlist = why;
                     self.bump_scene();
+                }
+                News::NotesSynced { seq, notes } => {
+                    self.note_acked = seq;
+                    self.saving.retain(|(s, _)| *s != seq);
+                    if seq == self.note_seq && self.notes != notes {
+                        self.notes = notes.clone();
+                        self.notes_moved();
+                    }
+                    self.note_saved = Some(notes);
+                }
+                News::NotesFailed { seq, notes } => {
+                    self.note_acked = seq;
+                    if notes.is_some() {
+                        self.note_saved = notes;
+                    }
+                    // with later ones still to be written, what the last of them leaves is shown
+                    if seq == self.note_seq
+                        && let Some(saved) = self.note_saved.clone()
+                    {
+                        self.notes = saved;
+                    }
+                    for (made, row) in self.note_import.into_iter().zip([&mut self.contacts, &mut self.watchlist]) {
+                        if seq == made {
+                            *row = crate::lang::t("没导入成：小本本没存上").into_owned();
+                        }
+                    }
+                    // behind the list on show, if there is one
+                    if let Some(i) = self.saving.iter().position(|(s, _)| *s == seq) {
+                        self.failed.push(self.saving.remove(i).1);
+                        self.show_failed();
+                    }
+                    self.drop_tag = None;
+                    self.view.mod_ask = Some(Ask::NotSaved);
+                    self.notes_moved();
                 }
                 News::Swings(Some(id), _, swings) => {
                     if let Some(m) = self.opened_as(&id) {
@@ -2994,6 +3886,96 @@ impl App for Radar {
                     }
                     self.bump_scene();
                 }
+                News::FeedbackReplies { starts, items, from_mark_read } => {
+                    if starts != self.live_starts() {
+                        continue;
+                    }
+                    if !from_mark_read {
+                        let due = self.receipts_due(&items, std::time::Instant::now());
+                        if !due.is_empty() {
+                            self.fetch(move |port| mark_replies_read(port, starts, due));
+                        }
+                    }
+                    let prev_just: std::collections::HashSet<(String, u32)> = if self.view.replies_open {
+                        self.replies.iter().filter(|r| r.just_read).map(|r| (r.id.clone(), r.rev)).collect()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                    let next: Vec<AuthorReplyView> = if from_mark_read {
+                        let mut by_id: std::collections::HashMap<String, AuthorReplyView> = self
+                            .replies
+                            .iter()
+                            .cloned()
+                            .map(|mut r| {
+                                r.just_read = prev_just.contains(&(r.id.clone(), r.rev));
+                                (r.id.clone(), r)
+                            })
+                            .collect();
+                        for it in items {
+                            if !it.unread {
+                                let floor = self.replies_read_floor.entry(it.id.clone()).or_insert(0);
+                                *floor = (*floor).max(it.rev);
+                            }
+                            let floor = self.replies_read_floor.get(&it.id).copied().unwrap_or(0);
+                            let unread = it.unread && it.rev > floor;
+                            let just_read = prev_just.contains(&(it.id.clone(), it.rev));
+                            match by_id.get_mut(&it.id) {
+                                Some(cur) if cur.rev > it.rev => {
+                                    cur.unread = cur.unread && cur.rev > floor;
+                                }
+                                Some(cur) if cur.rev == it.rev => {
+                                    cur.unread = cur.unread && unread;
+                                    cur.just_read = just_read;
+                                }
+                                _ => {
+                                    by_id.insert(
+                                        it.id.clone(),
+                                        AuthorReplyView {
+                                            id: it.id,
+                                            rev: it.rev,
+                                            text: it.text,
+                                            replied_at_utc: it.replied_at_utc,
+                                            orig_text: it.orig_text,
+                                            unread,
+                                            just_read,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        let mut merged: Vec<AuthorReplyView> = by_id.into_values().collect();
+                        merged.sort_by(|a, b| b.replied_at_utc.cmp(&a.replied_at_utc).then_with(|| b.id.cmp(&a.id)));
+                        merged
+                    } else {
+                        items
+                            .into_iter()
+                            .map(|it| {
+                                if !it.unread {
+                                    let floor = self.replies_read_floor.entry(it.id.clone()).or_insert(0);
+                                    *floor = (*floor).max(it.rev);
+                                }
+                                let floor = self.replies_read_floor.get(&it.id).copied().unwrap_or(0);
+                                let unread = it.unread && it.rev > floor;
+                                let just_read = prev_just.contains(&(it.id.clone(), it.rev));
+                                AuthorReplyView {
+                                    id: it.id,
+                                    rev: it.rev,
+                                    text: it.text,
+                                    replied_at_utc: it.replied_at_utc,
+                                    orig_text: it.orig_text,
+                                    unread,
+                                    just_read,
+                                }
+                            })
+                            .collect()
+                    };
+                    let unread = next.iter().filter(|r| r.unread).count();
+                    if self.replies != next || self.view.replies_unread != unread {
+                        self.replies = next;
+                        self.view.replies_unread = unread;
+                        self.bump_scene();
+                    }
+                }
                 News::Layout { epoch, at, layout } => {
                     if epoch == self.layout_epoch {
                         self.apply_layout(at, layout);
@@ -3012,8 +3994,21 @@ impl App for Radar {
                         self.drop_failed = next_drop_failed;
                     }
                 }
+                News::Mini(ev) => match ev {
+                    MiniEvent::Hover(hit) => self.mini_hover = hit,
+                    MiniEvent::Click(hit) => self.click(hit),
+                    MiniEvent::Sizing { width, scale } => (self.saved.mini_width, self.saved.mini_scale) = (Some(width), Some(scale)),
+                    MiniEvent::Settled(pos) => {
+                        self.saved.mini_pos = Some(pos);
+                        self.save();
+                    }
+                    MiniEvent::Tick => {}
+                    // the layout page's changes reach it while the big window is minimized too
+                    MiniEvent::Poll => self.look_at_layout(),
+                },
             }
         }
+        self.mark_playing();
         // the new exe waits for this battle's end: seen in its frames, which come here also while minimized (no tick
         // then). A battle cleared from the page (a setting that restarts the server, another game) is not over:
         // it is waited for again (Codex review)
@@ -3021,6 +4016,10 @@ impl App for Radar {
             self.restart();
         }
         self.count();
+        if self.mini_win.is_some() {
+            self.sample(self.now);
+            self.sync_mini();
+        }
     }
 
     fn pointer(&mut self, kind: Pointer, x: f32, y: f32) {
@@ -3038,6 +4037,10 @@ impl App for Radar {
                     let (scroll, b) = self.scroll(bar)?;
                     Some(Held { bar, below: y - scroll.thumb(b.track())?.y })
                 });
+                if let Some(Hit::TagRow(i)) = hit {
+                    self.tag_drag = self.offered(i).map(|t| (t, y + self.view.pane.offset()));
+                    self.view.tag_drag = Some((i, 0.0));
+                }
                 self.scrubbing = hit == Some(Hit::Scrub);
                 if self.scrubbing {
                     self.scrub(x);
@@ -3045,6 +4048,7 @@ impl App for Radar {
             }
             Pointer::Move if self.scrubbing => self.scrub(x),
             Pointer::Move => {
+                self.drag_tag(y);
                 if let Some(held) = self.held
                     && let Some((scroll, b)) = self.scroll(held.bar)
                 {
@@ -3053,6 +4057,7 @@ impl App for Radar {
             }
             Pointer::Up => {
                 (self.held, self.scrubbing) = (None, false);
+                self.drop_dragged(y);
                 if let Some(hit) = self.pressed.take().filter(|p| Some(*p) == hit) {
                     self.click(hit);
                 }
@@ -3061,11 +4066,35 @@ impl App for Radar {
         }
     }
 
+    fn right_click(&mut self, x: f32, y: f32) {
+        let hit = self.hit(x, y);
+        // on the menu itself: it stays
+        if matches!(hit, Some(Hit::QuickTag(_))) {
+            return;
+        }
+        self.close_quick();
+        self.view.nav_menu = false;
+        if !matches!(hit, Some(Hit::Player(..) | Hit::NavDismiss)) || self.notes.offered().next().is_none() {
+            return;
+        }
+        // past the backdrop of an open menu: on to the next player with one click. A window over the page leaves none
+        let player = self.hits.borrow().iter().find_map(|(r, h)| if let Hit::Player(enemy, row) = *h && r.contains(x, y) { Some((enemy, row)) } else { None });
+        if let Some((enemy, row)) = player
+            && let Some(b) = self.model().battle.as_ref()
+            && let Some(p) = if enemy { &b.enemies } else { &b.allies }.players.get(row)
+            && let Some(account) = p.account_id.clone()
+        {
+            self.quick = Some(view::Quick { account, name: p.name.clone(), at: (x, y) });
+            (self.rest, self.pressed) = (None, None);
+        }
+    }
+
     fn wheel(&mut self, x: f32, y: f32, notches: f32) {
+        self.close_quick();
         let [pane, list, rows, ships, log, side] = self.bars.get();
         let h = self.view.size.1;
         let on = |b: Option<Bar>| b.is_some_and(|b| b.area.contains(x, y));
-        if (self.view.update == Update::Asking && self.release.is_some()) || self.view.news.is_some() {
+        if self.has_modal() {
             if on(log) {
                 Bar::fit(log, &mut self.view.log);
                 self.view.log.wheel(notches);
@@ -3089,14 +4118,6 @@ impl App for Radar {
         self.view.hover.is_some_and(|h| !h.is_bar() && h != Hit::NavDismiss)
     }
 
-    fn is_drag_area(&self, x: f32, y: f32) -> bool {
-        self.hit(x, y).is_none()
-    }
-
-    fn double_click(&mut self) {
-        self.mini(false);
-    }
-
     fn hotkey(&mut self, id: i32) {
         self.set_capturing_hotkey(None);
         self.view.nav_menu = false;
@@ -3104,29 +4125,7 @@ impl App for Radar {
         self.dismiss_feedback_input();
         (self.pending, self.marks.leave) = (None, None);
         match id {
-            HK_TOGGLE => {
-                self.clear_nav();
-                if !self.overlay_open {
-                    if matches!(self.view.tab, Tab::Focus | Tab::Roster) {
-                        self.last_battle_tab = self.view.tab;
-                    } else {
-                        self.go(self.last_battle_tab);
-                    }
-                    self.overlay_open = true;
-                    let w = self.saved.width.max(MIN.0);
-                    let h = self.saved.height.unwrap_or(SIZE.1).max(MIN.1);
-                    self.ops.push(Op::OverlayExpand { width: w, height: h, from_mini: self.saved.mini });
-                } else {
-                    self.overlay_open = false;
-                    self.pending_mini_resize = false;
-                    let (w, h) = if self.saved.mini {
-                        view::mini_size(&self.view.prefs.mini)
-                    } else {
-                        (self.saved.width.max(MIN.0), self.saved.height.unwrap_or(SIZE.1).max(MIN.1))
-                    };
-                    self.ops.push(Op::OverlayCollapse { width: w, height: h, to_mini: self.saved.mini });
-                }
-            }
+            HK_TOGGLE => self.call_up(),
             HK_SWITCH => {
                 let next = if self.view.tab == Tab::Focus { Tab::Roster } else { Tab::Focus };
                 self.go(next);
@@ -3144,22 +4143,38 @@ impl App for Radar {
     }
 
     fn focus_lost(&mut self) {
+        self.close_quick();
+        (self.tag_drag, self.view.tag_drag) = (None, None);
         self.set_capturing_hotkey(None);
     }
 
     fn key_down(&mut self, vk: u32, modifiers: u32) -> bool {
+        if vk == 0x1B && self.view.replies_open {
+            if self.replies_covered() {
+                return false;
+            }
+            self.view.replies_open = false;
+            for r in &mut self.replies {
+                r.just_read = false;
+            }
+            self.bump_scene();
+            return true;
+        }
+        if vk == 0x1B && self.close_quick() {
+            return true;
+        }
         let Some(slot) = self.view.capturing_hotkey else {
             return false;
         };
-        // Ignore standalone modifier key presses and synthetic/IME virtual keys (0, VK_PROCESSKEY, VK_PACKET).
-        if matches!(vk, 0 | 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C | 0xE5 | 0xE7) {
-            return true;
-        }
         if vk == 0x1B && modifiers == 0 {
             self.set_capturing_hotkey(None);
             return true;
         }
         let bind = HotkeyBind { modifiers, vk };
+        // still waiting for a key: the row says which ones do
+        if !bind.is_valid() {
+            return true;
+        }
         self.view.hotkeys[slot] = Some(bind);
         self.view.hotkey_conflict[slot] = false;
         if slot == 0 {

@@ -268,7 +268,7 @@ mod tests {
         let r = parse_recent(&ok).unwrap();
         assert_eq!((r.days, r.battles, r.pr), (7, 17, Some(1874.0)));
         assert!(parse_recent(&serde_json::json!({"code": 412, "data": {}})).is_none());
-        // 7050205088 (China) on 2026-12-16: one day, 8,627 battles = his career (must reject RANK_SOLO too)
+        // 7000000906 (China) on 2026-12-16: one day, 8,627 battles = his career (must reject RANK_SOLO too)
         let career = serde_json::json!({"code": 200, "data": {"recentInfo": [{}], "battleTypeInfoList": {
             "PVP": {"battle": true, "prInfo": {"value": 817}, "battleInfo": {"battleInfo": {"battle": 8627}, "avgInfo": {"win": 50.25, "damage": 40000}}},
             "RANK_SOLO": {"battle": true, "battleInfo": {"battleInfo": {"battle": 80}, "avgInfo": {"win": 55.0, "damage": 50000}}}

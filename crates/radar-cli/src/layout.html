@@ -32,6 +32,9 @@ button{font:inherit;color:inherit}
 .seg button{border:0;background:none;padding:4px 14px;border-radius:5px;cursor:pointer;color:#59626b}
 .seg button.on{background:#fff;color:#14171a;font-weight:600;box-shadow:0 1px 2px rgba(20,23,26,.12)}
 .opts .hint{color:#6b747d;font-size:13px}
+.fade{display:flex;align-items:center;gap:8px}
+.fade input{width:150px;margin:0;accent-color:#11603f}
+.fade output{width:36px;color:#14171a}
 h2{font-size:14px;font-weight:600;margin:0;padding:12px 14px 4px}
 h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 /* the six slots */
@@ -58,6 +61,8 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 .card{padding:10px;position:relative}
 .pair{display:flex;gap:20px;position:relative}
 .pair::before{content:'';position:absolute;left:50%;top:60px;bottom:0;width:1px;background:#e8ebee}
+/* narrower than the preview's own 860 the marks run over the figures: one team under the other */
+@media (max-width:900px){.pair{flex-direction:column}.pair::before{display:none}}
 .half{flex:1;min-width:0}
 .th{display:flex;align-items:baseline;gap:10px;height:28px;padding:0 6px}
 .th b{font-size:16px;font-weight:600}
@@ -69,6 +74,8 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 .hd .who{flex:1}
 .g{display:grid;grid-template-columns:48px 54px 54px;column-gap:3px;flex:none}
 .g span{text-align:right;padding-right:4px;white-space:nowrap;overflow:hidden}
+/* the enemy's columns run from the right, as roster.rs `Column::ends` has them; the text itself still reads left to right */
+.e .g{direction:rtl}.e .g span{direction:ltr}
 .hd .g span{font-size:12px;color:#59626b;line-height:15px;border-radius:3px;cursor:grab}
 .hd .g span.b{font-size:11px;color:#6b747d}
 .hd .g span.empty{color:#c9ced4;cursor:default}
@@ -93,7 +100,6 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 .me .s{font-weight:700}
 .dead .s,.dead .n,.dead .tier,.dead .g span{color:#9aa2ab !important}
 .dead .s .nm{text-decoration:line-through}
-.dead .front.dyed{opacity:.75}
 .tag{flex:none;font-size:11px;font-weight:600;border-radius:3px;padding:0 3px;line-height:15px;color:#fff}
 .badge{position:absolute;top:-4px;left:-10px;width:17px;height:17px;border-radius:4px;color:#fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 2px #fff;z-index:1}
 .e .badge{left:auto;right:-10px}
@@ -119,28 +125,33 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 [hidden]{display:none !important}
 /* the mini panel: view/side.rs, over a made-up sea */
 .sea{border-radius:8px;padding:36px 0;display:flex;justify-content:center;background:linear-gradient(180deg,#8fb3cf 0%,#c9dbe6 38%,#4d7591 39%,#2f5672 100%)}
-.mini{width:260px;background:rgba(20,23,27,.6);padding:4px;display:flex;flex-direction:column;gap:2px;color:#fff}
-.mb{height:26px;border-radius:4px;background:rgba(20,23,27,.5);display:flex;align-items:center;gap:8px;padding:0 10px;font-size:15px;font-weight:600;position:relative;overflow:hidden;white-space:nowrap}
-.mb>*{position:relative}
+/* --back and --front: 不透明度's two layers (`LAYERS` below), as view/side.rs `fade` has them: the grounds, and all else;
+   --dark: the outline of what stands on a ground, none on a colour of its own */
+.mini{--edge:rgba(20,23,27,var(--dark));text-shadow:-1px 0 var(--edge),1px 0 var(--edge),0 -1px var(--edge),0 1px var(--edge);width:260px;background:rgba(20,23,27,calc(.6*var(--back)));padding:4px;display:flex;flex-direction:column;gap:2px;color:#fff}
+.mb{height:26px;border-radius:4px;background:rgba(20,23,27,calc(.5*var(--back)));display:flex;align-items:center;gap:8px;padding:0 10px;font-size:15px;font-weight:600;position:relative;overflow:hidden;white-space:nowrap}
+.mb>*{position:relative;opacity:var(--front)}
 .mb .l{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
-.mb.head{height:44px;background:rgba(17,96,63,.88);gap:8px}
-.mb.head.even{background:rgba(61,70,80,.88)}
+.mb.head{height:44px;background:rgba(17,96,63,calc(.88*var(--back)));gap:8px}
+.mb.head.even{background:rgba(61,70,80,calc(.88*var(--back)))}
 .mb.head .big{font-size:32px;font-weight:600}
 .mb.head .lock{margin-left:auto;font-size:13px;font-weight:500}
-.mb.t{height:31px;background:rgba(20,23,27,.85);box-shadow:inset 0 0 0 1px rgba(255,255,255,.55);font-size:18px;font-weight:700}
-.mb.t .aim{width:15px;height:15px;flex:none;border:1.7px solid #fff;border-radius:50%;transform:scale(.62);outline:1.7px solid transparent;position:relative}
+.mb.t{height:31px;background:rgba(20,23,27,calc(.85*var(--back)));box-shadow:inset 0 0 0 1px rgba(255,255,255,calc(.55*var(--front))),inset 0 0 0 2px rgba(20,23,27,calc(.55*var(--front)*var(--dark))),0 0 0 1px rgba(20,23,27,calc(.55*var(--front)*var(--dark)));font-size:18px;font-weight:700}
+.mb.t .aim{width:15px;height:15px;flex:none;border:1.7px solid #fff;border-radius:50%;transform:scale(.62);outline:1.7px solid transparent;position:relative;filter:drop-shadow(1.6px 0 var(--edge)) drop-shadow(-1.6px 0 var(--edge)) drop-shadow(0 1.6px var(--edge))}
 .mb.t .aim::before,.mb.t .aim::after{content:'';position:absolute;background:#fff}
 .mb.t .aim::before{left:50%;top:-7px;bottom:-7px;width:1.7px;margin-left:-.85px}
 .mb.t .aim::after{top:50%;left:-7px;right:-7px;height:1.7px;margin-top:-.85px}
-.mb.goal{background:rgba(20,23,27,.225)}
+.mb.goal{background:rgba(20,23,27,calc(.225*var(--back)))}
 .mb.goal .done{position:absolute;left:0;top:0;bottom:0;background:rgba(20,23,27,.5)}
-.mb.gold{background:#e0b030;color:#14171a}
+.mb.gold{background:#e0b030;color:#14171a;opacity:var(--front)}
+.mb.gold>*{opacity:1}
 .mb.alert{color:#ff7a70}
+.mb.sink{color:#ffc46b}
 .mb .pill{width:62px;height:20px;font-size:15px;margin-right:-6px}
-.mb.dim .l{color:rgba(255,255,255,.55)}
+.mb.dim .l{opacity:calc(.55*var(--front))}
 .mb.up{color:#6fd39a}.mb.down{color:#ff7a70}
 .mb .why{color:#fff;font-weight:600}
 .mb.gap{background:none}
+.mb.gold,.mb .pill{text-shadow:none}
 /* the bands picked, in order */
 .order{padding:8px 14px 14px;display:flex;flex-direction:column;gap:4px}
 .pos{height:34px;border:1px solid #c9ced4;background:#f6f7f8;border-radius:6px;display:flex;align-items:center;gap:8px;padding:0 8px;cursor:grab;user-select:none;font-weight:600;font-size:13px}
@@ -168,7 +179,7 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
 .how th,.how td{text-align:left;padding:6px 12px 6px 0;border-bottom:1px solid #eef0f2;vertical-align:top}
 .how th{color:#6b747d;font-weight:500}
 .guide .end{font-size:13px;color:#6b747d;padding-bottom:12px}
-.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:0 40px}
+.guide .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:0 40px}
 .chip{display:inline-block;padding:1px 10px;border-radius:4px;font-weight:600}
 .guide .more{margin:4px 0 12px;font-size:13px;line-height:1.7}
 .guide .more summary{font-size:14px;padding:8px 0}
@@ -190,19 +201,19 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
     <summary>阵容变短了？新旧对比和怎么调回来<small>点这行收起，下次打开也保持收起</small></summary>
     <div class="figs">
       <figure>
-        <figcaption>原来<small>0.1.11 及以前：人人两行</small></figcaption>
+        <figcaption>原来<small>0.1.11 及以前，0.1.16 起又是默认：人人两行</small></figcaption>
         <div class="shot"><a href="/layout/old.png" target="_blank" title="点开看原图"><img src="/layout/old.png" width="788" height="401" alt="原来的阵容：每人两行，组队的排在最上面"></a></div>
         <div class="say1">上行是等级、船名、本船场次 / 胜率 / 场均，下行是玩家名、账号场次 / 胜率 / 平均经验，评分在中线两队面对面。组队的排在本队最上面，外侧一条车队颜色的竖条。（图是现在的「海猴式 + 组队的放在一起」，最接近原来的样子。）</div>
       </figure>
       <figure>
-        <figcaption>现在默认<small>0.1.12 起「自定义」：关键的人两行，其余一行</small></figcaption>
-        <div class="shot"><a href="/layout/now.png" target="_blank" title="点开看原图"><img src="/layout/now.png" width="788" height="341" alt="现在默认的阵容：关键的人两行，其余的人压成一行"></a>
-          <i style="left:1.3%;top:39.9%;width:47.3%;height:7.9%"></i>
-          <i style="left:1.3%;top:75.7%;width:47.3%;height:7.6%"></i>
-          <i style="left:51.8%;top:26.4%;width:46.9%;height:7.9%"></i>
-          <i style="left:51.8%;top:81.5%;width:46.9%;height:15.8%"></i>
+        <figcaption>自定义<small>0.1.12 到 0.1.15 的默认：关键的人两行，其余一行</small></figcaption>
+        <div class="shot"><a href="/layout/now.png" target="_blank" title="点开看原图"><img src="/layout/now.png" width="788" height="361" alt="「自定义」的阵容：关键的人两行，其余的人压成一行"></a>
+          <i style="left:1.3%;top:37.4%;width:47.3%;height:7.2%"></i>
+          <i style="left:1.3%;top:71.7%;width:47.3%;height:6.4%"></i>
+          <i style="left:51.8%;top:24.7%;width:46.9%;height:7.2%"></i>
+          <i style="left:51.8%;top:77.8%;width:46.9%;height:6.6%"></i>
         </div>
-        <div class="say1"><b>虚线框里的人压成了一行</b>：只剩等级、船名、灰色玩家名和中线评分，开打后只写本局伤害。数据都还在，在雷达窗口里点一下那一行就展开。<br>两行的是关键的人：你自己、船名后有标签的（神佬、大佬、新手、脚本、核心……）、分量大的（|分量| ≥ 4，等级格染深色）、小本本里记过的。</div>
+        <div class="say1"><b>虚线框里的人压成了一行</b>：只剩等级、船名、灰色玩家名和中线评分，开打后只写本局伤害。数据都还在，在雷达窗口里点一下那一行就展开。<br>两行的是关键的人：你自己、船名后有标签的（大佬、新手、脚本、核心……）、分量大的（|分量| ≥ 4）、小本本里记过的。</div>
       </figure>
     </div>
     <p><b>怎么调</b>：就在下面这一页改，改完点右上角「保存」（或 Ctrl+S），雷达窗口一秒内自动换上，不用重开。</p>
@@ -218,19 +229,20 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
   </details>
   <details class="box guide" id="read">
     <summary>阵容上的颜色和数字怎么看<small>底色、评分、各列颜色，最后是公式集合</small></summary>
-    <div class="pair"><div>
-    <p><b>左边：等级、船名、ID 底下的淡底色是「分量」。</b>假设本来五五开，把他换成开同一条船的普通玩家，他那边的胜率会变多少个百分点。正数是在带，负数是在拖；敌人的也按他自己那边算。等级数字和玩家名用同一个颜色。开局后读到阵容才有底色。</p>
+    <div class="cols"><div>
+    <p><b>左边：等级、船名、ID 底下的底色是「个人实力」。</b>看他开这艘船的历史水平：账号的单排胜率、总胜率、伤害和平均等级打底，再按本船战绩修正，本船满 100 场修正全部到位。等级数字和玩家名用同一个颜色。指针停在底色上显示「实力分」：换成 PR 的刻度方便比较，但不是 PR，不看击杀。没有底色是没评分（隐藏战绩、查不到、脚本号、旧记录），和灰色不是一回事。只用在随机战。</p>
     <table class="how">
-      <tr><th>底色</th><th>分量</th><th>意思</th></tr>
-      <tr><td><span class="chip" style="background:#f8e2e2;color:#b02828">红</span></td><td>−8 以下</td><td>拖得最狠</td></tr>
-      <tr><td><span class="chip" style="background:#f6e7db;color:#a04500">橙</span></td><td>−8 到 −4</td><td>拖后腿</td></tr>
-      <tr><td><span class="chip" style="background:#f4efdb;color:#6e5600">黄</span></td><td>−4 到 −1.5</td><td>略拖</td></tr>
-      <tr><td><span class="chip" style="background:#f1f2f3;color:#59626b">灰</span></td><td>±1.5 以内</td><td>影响不大</td></tr>
-      <tr><td><span class="chip" style="background:#e2eddb;color:#276b00">绿</span></td><td>+1.5 到 +4</td><td>略带</td></tr>
-      <tr><td><span class="chip" style="background:#dfecf0;color:#11667b">青</span></td><td>+4 到 +8</td><td>带得多</td></tr>
-      <tr><td><span class="chip" style="background:#ece4f5;color:#793db6">紫</span></td><td>+8 到 +12</td><td>带得很多</td></tr>
-      <tr><td><span class="chip" style="background:#e8e1ed;color:#582b80">深紫</span></td><td>+12 以上</td><td>一个人扛</td></tr>
+      <tr><th>底色</th><th>历史实力</th><th>标签</th></tr>
+      <tr><td><span class="chip" style="background:#ffb3ae;color:#991b1b">红</span></td><td>最低</td><td>团队短板</td></tr>
+      <tr><td><span class="chip" style="background:#ffc58a;color:#853600">橙</span></td><td>偏低</td><td></td></tr>
+      <tr><td><span class="chip" style="background:#fbe36c;color:#5f4800">黄</span></td><td>略低</td><td></td></tr>
+      <tr><td><span class="chip" style="background:#d8dee5;color:#49535d">灰</span></td><td>中间</td><td></td></tr>
+      <tr><td><span class="chip" style="background:#8fdef0;color:#0a5063">青</span></td><td>较强</td><td></td></tr>
+      <tr><td><span class="chip" style="background:#d9b8ff;color:#5c22a3">紫</span></td><td>很强</td><td>大佬</td></tr>
+      <tr><td><span class="chip" style="background:#b78bee;color:#35105c">深紫</span></td><td>顶尖</td><td>神佬</td></tr>
     </table>
+    <p>标签要账号满 300 场、不是新手，不标自己。</p>
+    <p><b>「分量」是另一回事。</b>假设本来五五开，把他换成开同一条船的普通玩家，他那边的胜率会变多少个百分点；正数在带，负数在拖。车队颜色、「核心」和格子里的「分量」用它；排位等其他模式的底色也用它，按 −8 / −4 / −1.5 / +1.5 / +4 / +8 / +12 分红橙黄灰绿青紫深紫八档。</p>
     </div><div>
     <p><b>中线旁：评分（PR）。</b>是他这条船的评分，不是账号平均；这条船场次少时，往他账号里「本船等级减 2 及以上」那些船的水平靠。</p>
     <table class="how">
@@ -241,28 +253,28 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
       <tr><td><b style="color:#2f8000">1,350 起</b></td><td>好</td></tr>
       <tr><td><b style="color:#1d5c00">1,550 起</b></td><td>很好</td></tr>
       <tr><td><b style="color:#177a93">1,750 起</b></td><td>非常好</td></tr>
-      <tr><td><b style="color:#793db6">2,100 起</b></td><td>大佬平均</td></tr>
-      <tr><td><b style="color:#582b80">2,450 起</b></td><td>神佬平均</td></tr>
+      <tr><td><b style="color:#793db6">2,100 起</b></td><td>大佬</td></tr>
+      <tr><td><b style="color:#582b80">2,450 起</b></td><td>神佬</td></tr>
     </table>
     </div></div>
-    <p>「隐藏」是他关了战绩；灰字「约1,180」是这台电脑的录像里见过他，按那几局估的，只供参考，不算进均分和胜率。船场次是红色粗体时，这条船不到 20 场，这时船胜率、船场均不上色（样本太少）。</p>
+    <p>「隐藏」是他关了战绩；灰字「约1,180」是这台电脑的录像里见过他，按那几局估的，不是查到的：算进均分和随机战胜率，不给底色和标签。船场次是红色粗体时，这条船不到 20 场，这时船胜率、船场均不上色（样本太少）。</p>
     <p><b>别的列也按八档上色：</b>船胜率、总胜率的分档是 45 / 49 / 51 / 52.5 / 55 / 60 / 70%；船场均看「场均伤害 ÷ 这条船的平均伤害」，分档是 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7。总场次、经验不上色；第二行的数平时灰，落在最差或最好一档才上色。</p>
     <details class="more">
       <summary>公式集合：每个数怎么算出来的</summary>
       <ol>
         <li><b>评分</b> = 700 × max(0, (伤害比 − 0.4) / 0.6) + 300 × max(0, (击杀比 − 0.1) / 0.9) + 150 × max(0, (胜率比 − 0.7) / 0.3)。比 = 实际场均 ÷ 这条船的期望值（wows-numbers 期望值表），三个比都是 1 时评分 1,150。只用随机战。</li>
-        <li><b>账号底子</b>：伤害比、击杀比 = 所有船实际总和 ÷ 期望总和，再垫 20 场普通玩家：(n × 比 + 20 × 1) / (n + 20)；胜率垫 20 场 50%。</li>
-        <li><b>船的先验</b>：伤害、击杀按第 2 条，只算本船等级减 2 及以上的船。胜率先验 = 单排胜率（单排不满 50 场用总胜率）−（全部船胜率 − 同级段船胜率），都先垫 20 场 50%。</li>
-        <li><b>这条船的数</b>（n = 这条船场次）：伤害比 = (n × 本船伤害比 + 15 × 先验) / (n + 15)；击杀比同理，用 30；胜率 = (本船胜场 + 50 × 先验胜率) / (n + 50)。再代入第 1 条。</li>
-        <li><b>排位局</b>：(n × 排位评分 + 20 × 随机评分) / (n + 20)，排位评分先折到随机战口径，n 是排位场次。</li>
-        <li><b>均分和账号胜率</b>：均分是本队有评分的人的平均，隐藏、查不到的和机器人不算；账号胜率是本队公开战绩的人的总胜率平均。</li>
-        <li><b>约N</b>：本机录像里他每局的经验 ÷ 队均经验、伤害 ÷ 期望伤害、输赢、存活时间 ÷ 本局最长存活等，按局数往平均拉，再加权求和，限在 0–3,000，按他这局开的舰种算，取整到十位。</li>
-        <li><b>分量</b>：公式在胜率模块里，不公开，意思见上面。车队：2 人车分量 ≥ 15 且车队胜率 ≥ 52% 是大佬车，分量 ≤ −8 或车队胜率低于 46% 是玩具车；3 人车换成 24 / 56% 和 0 / 49%；车队胜率先垫 38 场 56.5%。车里个人分量最大的标「核心」。</li>
-        <li><b>标签</b>：新手 = 随机战不到 100 场；转生 = 总共 21–300 场，5 级以上船至少 20 场、评分 ≥ 1,450、胜率 ≥ 53%；低级炸鱼怪 = 这局开 8 级以上，1–5 级船至少 100 场且评分 ≥ 1,750 或胜率 ≥ 60%，8 级以上不到 50 场；神佬 = 个人分量 ≥ +12；大佬 = 个人分量 +8～+12；团队短板 = 个人分量低于 −8 且非新手、非本人；车队组件 = 单野至少 100 场，车队至少 300 场且占三成，车队胜率比单野高 8 个点以上，单野胜率低于 50%；超级大佬 = 在 お船力 表名单里。</li>
+        <li><b>账号底子</b>：所有船合起来的伤害、击杀和胜率，和期望值比；场次少的号往普通玩家靠。</li>
+        <li><b>船的先验</b>：没开过这条船时先按什么算。看他开相近等级的船打得怎样，低级房的成绩不带进高级房。</li>
+        <li><b>这条船的数</b>：本船战绩和先验合起来，这条船打得越多，本船自己的数占得越多；伤害最先说了算，胜率最慢。再代入第 1 条。</li>
+        <li><b>排位局</b>：排位评分先折到随机战口径，再和随机评分合起来；排位打得越多，越看排位。</li>
+        <li><b>均分和账号胜率</b>：均分是本队有评分的人的平均，灰字「约N」也算，只写「隐藏」的、查不到的和机器人不算；账号胜率是本队公开战绩的人的总胜率平均。</li>
+        <li><b>约N</b>：按本机录像里见过他的那几局估的，见得少就往平均靠；按他这局开的舰种算，取整到十位。</li>
+        <li><b>个人实力</b>：账号部分看单排胜率、总胜率、平均等级和伤害比，场次少的胜率往平均靠；本船部分看「这条船的数」里的胜率和伤害比，比账号高就加、低就扣。按 100 分算，最多扣 6 分；场次多的强船最多能加到将近 12 分。击杀、PR、分量和这局的表现都不参与。</li>
+        <li><b>分量</b>：公式在胜率模块里，不公开，意思见上面。车队：2 人车分量 ≥ 15 且车队胜率 ≥ 52% 是大佬车，分量 ≤ −8 或车队胜率低于 46% 是玩具车；3 人车换成 24 / 56% 和 0 / 49%；组队场次少的，车队胜率先往平均靠。车里个人分量最大的标「核心」。</li>
+        <li><b>标签</b>：新手 = 随机战不到 100 场；转生 = 总共 21–300 场，5 级以上船至少 20 场、评分 ≥ 1,450、胜率 ≥ 53%；低级炸鱼怪 = 这局开 8 级以上，1–5 级船至少 100 场且评分 ≥ 1,750 或胜率 ≥ 60%，8 级以上不到 50 场；神佬 = 个人实力在深紫档，大佬 = 在紫档，团队短板 = 在红档，三样都要账号满 300 场、不是新手、非本人（排位等其他模式按分量：神佬 ≥ +12，大佬 +8～+12，团队短板低于 −8）；车队组件 = 单野至少 100 场，车队至少 300 场且占三成，车队胜率比单野高 8 个点以上，单野胜率低于 50%；超级大佬 = 在 お船力 表名单里。</li>
         <li><b>两行的人（自定义）</b>：你自己、小本本里记过的、带标签的、分量绝对值 ≥ 4 的。</li>
       </ol>
     </details>
-  </details>
   </details>
   <div class="left">
     <div class="box opts">
@@ -290,14 +302,15 @@ h2 small{font-weight:400;color:#6b747d;margin-left:6px}
   <div class="left" style="width:520px">
     <div class="box opts">
       <span class="seg" id="miniphase"><button data-v="0">对局中</button><button data-v="1">结算后</button></span>
+      <label class="hint fade" title="背景淡得快，拉到 0 就全透明；文字、数字和色块淡得慢，最低留 65%">不透明度 <input type="range" id="opacity" min="0" max="100" step="5"> <output id="opacitysay"></output></label>
       <span class="hint" id="minihint"></span>
     </div>
     <div class="sea"><div class="mini" id="minicard"></div></div>
-    <div class="note">最上面一条（胜率、评价、锁和还原）固定不动。小窗高度跟着行数变；没数的行（没组队时的车队队友、打完后的进攻目标）留空不画，免得位置跳。</div>
+    <div class="note">最上面一条（胜率、评价、× 和锁）固定不动。小窗高度跟着行数变；没数的行（没组队时的车队队友、打完后的进攻目标）留空不画，免得位置跳。</div>
   </div>
   <div class="right">
     <div class="box" id="orderbox">
-      <h2>小窗的行<small>从上到下，最多 6 行；拖动换位置</small></h2>
+      <h2>小窗的行<small>从上到下，最多 7 行；拖动换位置</small></h2>
       <div class="order" id="order"></div>
     </div>
     <div class="box" id="bandbox">
@@ -325,22 +338,21 @@ const WORDS = {
   '阵容变短了？新旧对比和怎么调回来': ['陣容變短了？新舊對比和怎麼調回來', 'Roster rows got shorter? Old vs new, and how to switch back', '編成が短くなった？新旧の比較と戻し方'],
   '点这行收起，下次打开也保持收起': ['點這行收起，下次打開也保持收起', 'Click this line to fold it; it stays folded next time', 'この行をクリックで折りたたみ、次回も閉じたまま'],
   '原来': ['原來', 'Before', '以前'],
-  '0.1.11 及以前：人人两行': ['0.1.11 及以前：人人兩行', '0.1.11 and earlier: two lines for everyone', '0.1.11 以前：全員 2 行'],
+  '0.1.11 及以前，0.1.16 起又是默认：人人两行': ['0.1.11 及以前，0.1.16 起又是預設：人人兩行', '0.1.11 and earlier, the default again from 0.1.16: two lines for everyone', '0.1.11 以前、0.1.16 から再び既定：全員 2 行'],
   '上行是等级、船名、本船场次 / 胜率 / 场均，下行是玩家名、账号场次 / 胜率 / 平均经验，评分在中线两队面对面。组队的排在本队最上面，外侧一条车队颜色的竖条。（图是现在的「海猴式 + 组队的放在一起」，最接近原来的样子。）': [
     '上行是等級、船名、本船場次 / 勝率 / 場均，下行是玩家名、帳號場次 / 勝率 / 平均經驗，評分在中線兩隊面對面。組隊的排在本隊最上面，外側一條車隊顏色的豎條。（圖是現在的「海猴式 + 組隊的放在一起」，最接近原來的樣子。）',
     'Top line: tier, ship, ship battles / WR / avg damage; bottom line: player, account battles / WR / avg XP; the two teams\' PR face each other on the centre line. Divisions sit at the top of their team, with a bar in the division\'s colour on the outer edge. (The picture is today\'s "ApeRadar + Keep divisions together", the closest to the old look.)',
     '上の行は Tier・艦名・艦戦数 / 勝率 / 平均ダメ、下の行はプレイヤー名・総戦闘数 / 勝率 / 平均EXP、評価は中央線で両チームが向かい合います。分隊はチームの一番上に並び、外側に分隊色の縦線。（画像は今の「ApeRadar ＋ 分隊をまとめる」で、以前の見た目に一番近いもの。）'],
-  '现在默认': ['現在預設', 'Default now', '現在の既定'],
-  '0.1.12 起「自定义」：关键的人两行，其余一行': ['0.1.12 起「自訂」：關鍵的人兩行，其餘一行', 'From 0.1.12, "Custom": key players get two lines, the rest one', '0.1.12 から「カスタム」：要注意の人は 2 行、他は 1 行'],
+  '0.1.12 到 0.1.15 的默认：关键的人两行，其余一行': ['0.1.12 到 0.1.15 的預設：關鍵的人兩行，其餘一行', 'The default from 0.1.12 to 0.1.15: key players get two lines, the rest one', '0.1.12 から 0.1.15 の既定：要注意の人は 2 行、他は 1 行'],
   '虚线框里的人压成了一行': ['虛線框裡的人壓成了一行', 'Players in dashed boxes are folded to one line', '点線枠の人は 1 行にまとめられています'],
   '：只剩等级、船名、灰色玩家名和中线评分，开打后只写本局伤害。数据都还在，在雷达窗口里点一下那一行就展开。': [
     '：只剩等級、船名、灰色玩家名和中線評分，開打後只寫本場傷害。資料都還在，在雷達視窗裡點一下那一行就展開。',
     ': only tier, ship, the player name in grey and the PR on the centre line are left; in battle, only this battle\'s damage. The figures are all still there: click the row in the radar window to open it.',
     '：Tier・艦名・灰色のプレイヤー名・中央の評価だけが残り、開戦後は今戦与ダメだけ。データは残っていて、レーダー画面でその行をクリックすると展開します。'],
-  '两行的是关键的人：你自己、船名后有标签的（神佬、大佬、新手、脚本、核心……）、分量大的（|分量| ≥ 4，等级格染深色）、小本本里记过的。': [
-    '兩行的是關鍵的人：你自己、船名後有標籤的（頂尖紫表、紫表、新手、腳本、核心……）、份量大的（|份量| ≥ 4，等級格染深色）、小本本裡記過的。',
-    'Two lines go to key players: you, anyone with a tag after the ship (Super Unicum, Unicum, Rookie, Bots/AFK, Core…), high-pull players (|pull| ≥ 4, tier cell dyed dark), and anyone in your notebook.',
-    '2 行になるのは要注意の人：自分、艦名の後ろにタグがある人（スパユニ・ユニカム・初心者・BOT・主軸……）、影響が大きい人（|影響| ≥ 4、Tier 欄が濃い色）、メモ帳に記録がある人。'],
+  '两行的是关键的人：你自己、船名后有标签的（大佬、新手、脚本、核心……）、分量大的（|分量| ≥ 4）、小本本里记过的。': [
+    '兩行的是關鍵的人：你自己、船名後有標籤的（紫表、新手、腳本、核心……）、份量大的（|份量| ≥ 4）、小本本裡記過的。',
+    'Two lines go to key players: you, anyone with a tag after the ship (Unicum, Rookie, Bots/AFK, Core…), high-pull players (|pull| ≥ 4), and anyone in your notebook.',
+    '2 行になるのは要注意の人：自分、艦名の後ろにタグがある人（ユニカム・初心者・BOT・主軸……）、影響が大きい人（|影響| ≥ 4）、メモ帳に記録がある人。'],
   '怎么调': ['怎麼調', 'How to change it', '変え方'],
   '：就在下面这一页改，改完点右上角「保存」（或 Ctrl+S），雷达窗口一秒内自动换上，不用重开。': [
     '：就在下面這一頁改，改完點右上角「儲存」（或 Ctrl+S），雷達視窗一秒內自動換上，不用重開。',
@@ -371,19 +383,21 @@ const WORDS = {
   '六个格子': ['六個格子', 'Six cells', '6 つの枠'],
   '可选数据': ['可選資料', 'Figures', '選べるデータ'],
   '勾选、或拖进格子；拖回这里就是去掉': ['勾選、或拖進格子；拖回這裡就是去掉', 'Tick, or drag into a cell; drag back here to remove', 'チェックするか枠へドラッグ。ここへ戻すと外れます'],
+  '不透明度': ['不透明度', 'Opacity', '不透明度'],
+  '背景淡得快，拉到 0 就全透明；文字、数字和色块淡得慢，最低留 65%': ['背景淡得快，拉到 0 就全透明；文字、數字和色塊淡得慢，最低留 65%', 'The background fades fast and is fully transparent at 0; text, numbers, and color blocks fade slowly and stay at least 65% opaque', '背景は早く薄くなり、0 で完全に透明。文字・数値・色ブロックはゆっくり薄くなり、最低でも 65% 残ります'],
   '对局中': ['對局中', 'In battle', '戦闘中'],
   '结算后': ['結算後', 'After battle', '戦闘後'],
-  '最上面一条（胜率、评价、锁和还原）固定不动。小窗高度跟着行数变；没数的行（没组队时的车队队友、打完后的进攻目标）留空不画，免得位置跳。': [
-    '最上面一條（勝率、評價、鎖和還原）固定不動。小窗高度跟著行數變；沒數的行（沒組隊時的車隊隊友、打完後的進攻目標）留空不畫，免得位置跳。',
-    'The top band (win chance, verdict, lock and restore) stays put. The mini panel grows with its rows; a row with nothing to show (division mates when solo, targets after the battle) is left blank so nothing jumps.',
-    '一番上の帯（勝率・評価・ロックと復元）は固定です。簡易表示の高さは行数で変わり、数値がない行（ソロ時の分隊員、戦闘後の攻撃目標）は空けて描かないので位置がずれません。'],
+  '最上面一条（胜率、评价、× 和锁）固定不动。小窗高度跟着行数变；没数的行（没组队时的车队队友、打完后的进攻目标）留空不画，免得位置跳。': [
+    '最上面一條（勝率、評價、× 和鎖）固定不動。小窗高度跟著行數變；沒數的行（沒組隊時的車隊隊友、打完後的進攻目標）留空不畫，免得位置跳。',
+    'The top band (win chance, verdict, × and lock) stays put. The mini panel grows with its rows; a row with nothing to show (division mates when solo, targets after the battle) is left blank so nothing jumps.',
+    '一番上の帯（勝率・評価・×・ロック）は固定です。簡易表示の高さは行数で変わり、数値がない行（ソロ時の分隊員、戦闘後の攻撃目標）は空けて描かないので位置がずれません。'],
   '小窗的行': ['小窗的行', 'Mini panel rows', '簡易表示の行'],
-  '从上到下，最多 6 行；拖动换位置': ['從上到下，最多 6 行；拖動換位置', 'Top to bottom, up to 6; drag to reorder', '上から順に最大 6 行、ドラッグで並べ替え'],
+  '从上到下，最多 7 行；拖动换位置': ['從上到下，最多 7 行；拖動換位置', 'Top to bottom, up to 7; drag to reorder', '上から順に最大 7 行、ドラッグで並べ替え'],
   '可选的行': ['可選的行', 'Rows', '選べる行'],
   '勾选、或拖到上面的顺序里；拖回这里就是去掉': ['勾選、或拖到上面的順序裡；拖回這裡就是去掉', 'Tick, or drag into the order above; drag back here to remove', 'チェックするか上の順番へドラッグ。ここへ戻すと外れます'],
   '点开看原图': ['點開看原圖', 'Open full size', 'クリックで原寸'],
   '原来的阵容：每人两行，组队的排在最上面': ['原來的陣容：每人兩行，組隊的排在最上面', 'The old roster: two lines each, divisions on top', '以前の編成：全員 2 行、分隊が一番上'],
-  '现在默认的阵容：关键的人两行，其余的人压成一行': ['現在預設的陣容：關鍵的人兩行，其餘的人壓成一行', 'The default roster now: key players two lines, everyone else one', '現在の既定の編成：要注意の人は 2 行、他は 1 行'],
+  '「自定义」的阵容：关键的人两行，其余的人压成一行': ['「自訂」的陣容：關鍵的人兩行，其餘的人壓成一行', 'The "Custom" roster: key players two lines, everyone else one', '「カスタム」の編成：要注意の人は 2 行、他は 1 行'],
   '勾上：同车的人排在本队最上面，左边一条车队颜色的竖条；不勾：按舰种排，船名前标同色数字': ['勾上：同車的人排在本隊最上面，左邊一條車隊顏色的豎條；不勾：按艦種排，船名前標同色數字', 'Ticked: division mates go to the top of their team with a bar in the division\'s colour; unticked: sorted by class, with a same-coloured number before the ship', 'オン：同じ分隊の人をチームの一番上に並べ、分隊色の縦線。オフ：艦種順で、艦名の前に同色の番号'],
   '开打前和开打后各有一套六格：切到哪套就改哪套': ['開打前和開打後各有一套六格：切到哪套就改哪套', 'Before and in battle each have their own six cells: you edit the set on show', '開戦前と開戦後で別々の 6 枠があり、表示中の方を編集します'],
   // the fields: head, long name, group, what it is
@@ -444,8 +458,8 @@ const WORDS = {
   '队友的实时伤害，按发挥上色；打完换成结算数。没组队时空着': ['隊友的即時傷害，按發揮上色；打完換成結算數。沒組隊時空著', 'His live damage, coloured by how he is doing; the final figure after the battle. Blank when solo', '分隊員のリアルタイム与ダメ、出来で色分け。戦闘後は確定値。ソロ時は空欄'],
   '三人车的第二个队友': ['三人車的第二個隊友', 'The second mate in a three-player division', '3 人分隊の 2 人目'],
   '还得打': ['還得打', 'Still Need', '残り必要'],
-  '离五五开或稳赢还差多少伤害，色带就是进度；打完写打够了几成': ['離五五開或穩贏還差多少傷害，色帶就是進度；打完寫打夠了幾成', 'Damage still needed for an even game or a safe win; the band is your progress. After the battle, how much of it you dealt', '五分または安定勝ちまであと何ダメ必要か。帯が進み具合。戦闘後は達成率'],
-  '我的纸面分量': ['我的紙面分量', 'My Paper Weight', '自分の紙上ウェイト'],
+  '五五开或稳赢至少要打多少，个人的还是车队的，打了几成；打完写打够了几成': ['五五開或穩贏至少要打多少，個人的還是車隊的，打了幾成；打完寫打夠了幾成', 'The damage an even game or a safe win takes, yours or your division\'s, and how much of it is done; after the battle, how much you dealt', '五分または安定勝ちに必要なダメージ（個人か分隊か）と達成率。戦闘後は達成率のみ'],
+  '我的胜率贡献': ['我的勝率貢獻', 'My WR Impact', '自分の勝率貢献'],
   '按战绩算，你（或车队）比开同船的路人给开局胜率多加几个点': ['按戰績算，你（或車隊）比開同船的路人給開局勝率多加幾個點', 'From stats: how many points you (or your division) add to the starting win chance over an average player in the same ship', '戦績から見て、同じ艦の平均的なプレイヤーより開戦時の勝率を何ポイント上げるか（分隊なら分隊で）'],
   '进攻目标 1': ['進攻目標 1', 'Target 1', '攻撃目標 1'],
   '进攻目标 2': ['進攻目標 2', 'Target 2', '攻撃目標 2'],
@@ -456,12 +470,16 @@ const WORDS = {
   '胜率刚才那一跳是谁引起的，涨绿跌红': ['勝率剛才那一跳是誰引起的，漲綠跌紅', 'What caused the last jump in win chance; green up, red down', '直前の勝率変動の原因。上昇は緑、下降は赤'],
   '预警': ['預警', 'Alerts', '速報'],
   '提醒': ['提醒', 'Warnings', '注意'],
-  '最要紧的一条，红字，新的来时闪三下': ['最要緊的一條，紅字，新的來時閃三下', 'The most urgent one, in red; a new one flashes three times', '最も重要な 1 件を赤字で。新着は 3 回点滅'],
+  '最要紧的一条，红字，新的来时闪三下': ['最要緊的一條，紅字，新的來時閃三下', 'The most urgent one, in red; a new one flashes three times', '最も重要な 1 件を赤字で表示。新着は 3 回点滅'],
+  '沉没风险': ['沉沒風險', 'Sinking Risk', '撃沈注意'],
+  '2 分钟内沉没的可能有 65% 以上的一艘船，先报我方，我方没有再报敌方；重点页关掉后这里也空着': ['2 分鐘內沉沒的可能有 65% 以上的一艘船，先報我方，我方沒有再報敵方；重點頁關掉後這裡也空著', 'A ship at least 65% likely to sink within 2 minutes: one of yours first, an enemy if there is none; blank too when switched off on the Focus page', '2 分以内に沈む可能性が 65% 以上の艦を 1 隻表示。味方を優先し、いなければ敵。注目ページでオフにするとここも空欄'],
+  '{}%沉': ['{}%沉', '{}% to sink', '撃沈{}%'],
   // tags, divisions and the made-up ships (English names in English and Japanese, as the window's default there)
+  '神佬': ['頂尖紫表', 'Super Unicum', 'スパユニ'],
   '大佬': ['紫表', 'Unicum', 'ユニカム'],
+  '团队短板': ['團隊短板', 'Weak Link', 'チームの穴'],
   '转生': ['轉生', 'Reroll', 'サブ垢'],
   '新手': ['新手', 'Rookie', '初心者'],
-  '团队短板': ['團隊短板', 'Weak Link', 'チームの穴'],
   '核心': ['核心', 'Core', '主軸'],
   '靠车队': ['靠組隊', 'Div-carried', 'プラ頼み'],
   '大佬车': ['大佬車', 'Carry Div', '猛者プラ'],
@@ -508,56 +526,52 @@ const WORDS = {
   '下行（灰字，只在极端时上色）': ['下行（灰字，只在極端時上色）', 'Bottom line (grey, coloured only at the extremes)', '下段（灰色、極端な値のみ色付き）'],
   '开打后那一套才能选': ['開打後那一套才能選', 'Only in the in-battle set', '開戦後の設定でのみ選択可'],
   '有改动，还没保存': ['有改動，還沒儲存', 'Changed, not saved yet', '変更あり、未保存'],
+  '我方 {}': ['我方 {}', 'Ally {}', '味方 {}'],
   '敌方 {}': ['敵方 {}', 'Enemy {}', '敵 {}'],
   '爆发': ['爆發', 'Big Salvo', 'バースト'],
-  '车队纸面分量': ['車隊紙面分量', 'Div Paper Weight', '分隊の紙上ウェイト'],
+  '车队胜率贡献': ['車隊勝率貢獻', 'Div WR Impact', '分隊の勝率貢献'],
   '结算后：伤害换成录像里的准数，去掉「+」，颜色重新判': ['結算後：傷害換成錄像裡的準數，去掉「+」，顏色重新判', 'After battle: damage switches to the replay\'s exact figure, the "+" goes and colours are judged again', '戦闘後：与ダメはリプレイの確定値に変わり、「+」が消えて色も判定し直します'],
   '对局中：数字是编的，只看排法': ['對局中：數字是編的，只看排法', 'In battle: the figures are made up; it only shows the layout', '戦闘中：数値は架空で、並び方の確認用です'],
   '胜率 · 评价 · 锁（固定在最上面）': ['勝率 · 評價 · 鎖（固定在最上面）', 'Win chance · verdict · lock (always on top)', '勝率 · 評価 · ロック（一番上に固定）'],
   '拖到这里放在最下面': ['拖到這裡放在最下面', 'Drop here to put it last', 'ここへドロップで一番下に'],
   '还没选，小窗只剩最上面一条': ['還沒選，小窗只剩最上面一條', 'Nothing picked: the mini panel shows only the top band', '未選択：簡易表示は一番上の帯だけ'],
   '已打够 {}': ['已打夠 {}', 'Quota {}', '達成 {}'],
-  '稳赢还得打 {}': ['穩贏還得打 {}', 'Need {} for 75%', '75%まであと {}'],
+  '稳赢至少 个人 {}': ['穩贏至少 個人 {}', '75% Goal, solo {}', '75%ライン 個人{}'],
   '敌方 {} 沉了': ['敵方 {} 沉了', 'Enemy {} sunk', '敵 {} 沈没'],
   '已结束': ['已結束', 'Ended', '戦闘終了'],
-  '还原': ['還原', 'Restore', '復元'],
   '小优': ['小優', 'Ahead', 'やや有利'],
   '后台重启过，请从海猴通鉴里重新打开这一页': ['後台重啟過，請從海猴通鑑裡重新打開這一頁', 'The background service restarted: open this page again from Potato Radar', 'バックグラウンドが再起動しました。海猿図鑑からこのページを開き直してください'],
   '后台没答应（{}）': ['後台沒答應（{}）', 'The background service refused ({})', 'バックグラウンドが応答しません（{}）'],
   '已保存，雷达里一秒内换上': ['已儲存，雷達裡一秒內換上', 'Saved; the radar switches within a second', '保存しました。レーダーに 1 秒以内に反映されます'],
   '没存上：{}': ['沒存上：{}', 'Not saved: {}', '保存できません：{}'],
   '后台没开？先打开海猴通鉴': ['後台沒開？先打開海猴通鑑', 'Background not running? Open Potato Radar first', 'バックグラウンド未起動？先に海猿図鑑を開いてください'],
-  '读不到现在的布局，先按默认显示': ['讀不到現在的佈局，先按預設顯示', 'Couldn\'t read the current layout; showing the default', '現在のレイアウトを読めないため既定で表示しています'],
+  '未能读取当前布局，请刷新页面后再保存': ['未能讀取目前的佈局，請重新整理頁面後再儲存', 'Could not load the current layout. Refresh the page before saving.', '現在のレイアウトを読み込めませんでした。ページを再読み込みしてから保存してください。'],
+  '另一个页面刚保存过设置，请刷新后再保存（以免覆盖）': ['另一個頁面剛儲存過設定，請重新整理後再儲存（以免覆蓋）', 'Another page just saved settings; refresh before saving to avoid overwriting', '別ページで設定が保存されました。上書きを防ぐため再読み込みしてから保存してください'],
   '阵容上的颜色和数字怎么看': ['陣容上的顏色和數字怎麼看', 'How to read the roster\'s colours and figures', '編成の色と数値の見方'],
   '底色、评分、各列颜色，最后是公式集合': ['底色、評分、各欄顏色，最後是公式集合', 'Tint, PR, column colours, and all the formulas last', '背景色・評価・各列の色、最後に計算式の一覧'],
-  '左边：等级、船名、ID 底下的淡底色是「分量」。': ['左邊：等級、船名、ID 底下的淡底色是「份量」。', 'Left: the pale tint under tier, ship and name is the Pull. ', '左側：Tier・艦名・ID の下の淡い背景色は「影響」です。'],
-  '假设本来五五开，把他换成开同一条船的普通玩家，他那边的胜率会变多少个百分点。正数是在带，负数是在拖；敌人的也按他自己那边算。等级数字和玩家名用同一个颜色。开局后读到阵容才有底色。': ['假設本來五五開，把他換成開同一條船的普通玩家，他那邊的勝率會變多少個百分點。正數是在帶，負數是在拖；敵人的也按他自己那邊算。等級數字和玩家名用同一個顏色。開局後讀到陣容才有底色。', 'Say the battle stood at 50:50: swap him for an average player in the same ship, and this is how many points his side\'s win chance would change. Positive means he carries, negative means he drags; enemies are measured for their own side too. The tier numeral and player name share the colour. The tint appears once the battle\'s roster has been read.', '五分五分だったとして、その人を同じ艦の平均的なプレイヤーに入れ替えると、その人の側の勝率が何ポイント変わるか。プラスは引っ張っている、マイナスは足を引っ張っている。敵も自分の側に対しての値です。Tier の数字とプレイヤー名も同じ色。開戦後に編成を読み込むと色が付きます。'],
+  '左边：等级、船名、ID 底下的底色是「个人实力」。': ['左邊：等級、船名、ID 底下的底色是「個人實力」。', 'Left: the colour under tier, ship and name is his past strength. ', '左側：Tier・艦名・ID の下の背景色は「個人の実力」です。'],
+  '看他开这艘船的历史水平：账号的单排胜率、总胜率、伤害和平均等级打底，再按本船战绩修正，本船满 100 场修正全部到位。等级数字和玩家名用同一个颜色。指针停在底色上显示「实力分」：换成 PR 的刻度方便比较，但不是 PR，不看击杀。没有底色是没评分（隐藏战绩、查不到、脚本号、旧记录），和灰色不是一回事。只用在随机战。': ['看他開這艘船的歷史水準：帳號的單排勝率、總勝率、傷害和平均階級打底，再按本船戰績修正，本船滿 100 場修正全部到位。等級數字和玩家名用同一個顏色。游標停在底色上顯示「實力分」：換成 PR 的刻度方便比較，但不是 PR，不看擊殺。沒有底色是沒評分（隱藏戰績、查不到、腳本號、舊紀錄），和灰色不是一回事。只用在隨機戰。', 'How he has done in this ship so far: the account\'s solo WR, overall WR, damage and average tier, corrected by his record in this ship, in full from 100 battles in it. The tier numeral and player name share the colour. Rest the pointer on the tint for his Strength: the same score on the PR scale to compare, though not a PR, and kills are left out. No tint means not rated (hidden, not found, bot, older record), which is not the same as grey. Random battles only.', 'この艦での過去の実力。通算のソロ勝率・勝率・ダメージ・平均 Tier を土台に、この艦の戦績で補正し、100 戦以上で補正がすべて反映されます。Tier の数字とプレイヤー名も同じ色。色の上にカーソルを置くと「実力スコア」が出ます。PR と同じ目盛りですが PR ではなく、撃沈は含みません。色なしは未評価（非公開・見つからない・BOT・古い記録）で、灰色とは別です。ランダム戦だけで使います。'],
+  '标签要账号满 300 场、不是新手，不标自己。': ['標籤要帳號滿 300 場、不是新手，不標自己。', 'Tags need 300 random battles, are never put on a rookie and never on yourself.', 'タグは 300 戦以上で初心者でない人だけに付き、自分には付きません。'],
+  '「分量」是另一回事。': ['「份量」是另一回事。', 'Pull is something else. ', '「影響」は別のものです。'],
+  '假设本来五五开，把他换成开同一条船的普通玩家，他那边的胜率会变多少个百分点；正数在带，负数在拖。车队颜色、「核心」和格子里的「分量」用它；排位等其他模式的底色也用它，按 −8 / −4 / −1.5 / +1.5 / +4 / +8 / +12 分红橙黄灰绿青紫深紫八档。': ['假設本來五五開，把他換成開同一條船的普通玩家，他那邊的勝率會變多少個百分點；正數在帶，負數在拖。車隊顏色、「核心」和格子裡的「份量」用它；排位等其他模式的底色也用它，按 −8 / −4 / −1.5 / +1.5 / +4 / +8 / +12 分紅橙黃灰綠青紫深紫八檔。', 'Say the battle stood at 50:50: swap him for an average player in the same ship, and this is how many points his side\'s win chance would change; positive carries, negative drags. Division colours, Core and the Pull cell use it, and so does the tint in Ranked and other modes: red, orange, yellow, grey, green, cyan, purple and deep purple, split at −8 / −4 / −1.5 / +1.5 / +4 / +8 / +12.', '五分五分だったとして、その人を同じ艦の平均的なプレイヤーに入れ替えると、その人の側の勝率が何ポイント変わるか。プラスは引っ張り、マイナスは足を引っ張っている。分隊の色・「主軸」・「影響」の欄に使い、ランク戦などほかのモードの背景色もこれです：−8 / −4 / −1.5 / +1.5 / +4 / +8 / +12 で赤・橙・黄・灰・緑・青・紫・濃い紫の 8 段階。'],
+  '历史实力': ['歷史實力', 'Past strength', '過去の実力'],
+  '最低': ['最低', 'Lowest', '最も低い'],
+  '偏低': ['偏低', 'Low', '低め'],
+  '略低': ['略低', 'Slightly low', 'やや低め'],
+  '中间': ['中間', 'Middle', '中間'],
+  '较强': ['較強', 'Strong', '強め'],
+  '很强': ['很強', 'Very strong', 'とても強い'],
+  '顶尖': ['頂尖', 'Top', '最上位'],
+  '个人实力': ['個人實力', 'Past strength', '個人の実力'],
+  '：账号部分看单排胜率、总胜率、平均等级和伤害比，场次少的胜率往平均靠；本船部分看「这条船的数」里的胜率和伤害比，比账号高就加、低就扣。按 100 分算，最多扣 6 分；场次多的强船最多能加到将近 12 分。击杀、PR、分量和这局的表现都不参与。': ['：帳號部分看單排勝率、總勝率、平均階級和傷害比，場次少的勝率往平均靠；本船部分看「這條船的數」裡的勝率和傷害比，比帳號高就加、低就扣。按 100 分算，最多扣 6 分；場次多的強船最多能加到將近 12 分。擊殺、PR、份量和這局的表現都不參與。', ': the account\'s part reads solo WR, overall WR, average tier and the damage ratio, a WR from few battles leaning towards the average; the ship\'s part reads the WR and damage ratio of "this ship\'s numbers" and adds when they beat the account\'s, takes away when they fall short. On a scale of 100 it takes at most 6 points away and, for a strong ship with many battles, adds up to nearly 12. Kills, PR, Pull and this battle\'s play are not in it.', '：通算の部分はソロ勝率・勝率・平均 Tier・ダメ比（戦数の少ない勝率は平均に寄せる）。艦の部分は「この艦の数字」の勝率とダメ比が通算より高ければ加点、低ければ減点。100 点満点で減点は最大 6 点、戦数の多い得意艦の加点は最大で 12 点近く。撃沈・PR・影響・今戦の出来は入りません。'],
   '底色': ['底色', 'Tint', '背景色'],
-  '意思': ['意思', 'Means', '意味'],
   '红': ['紅', 'Red', '赤'],
   '橙': ['橙', 'Orange', '橙'],
   '黄': ['黃', 'Yellow', '黄'],
   '灰': ['灰', 'Grey', '灰'],
-  '绿': ['綠', 'Green', '緑'],
   '青': ['青', 'Cyan', '青'],
   '紫': ['紫', 'Purple', '紫'],
   '深紫': ['深紫', 'Deep purple', '濃い紫'],
-  '−8 以下': ['−8 以下', 'below −8', '−8 未満'],
-  '−8 到 −4': ['−8 到 −4', '−8 to −4', '−8〜−4'],
-  '−4 到 −1.5': ['−4 到 −1.5', '−4 to −1.5', '−4〜−1.5'],
-  '±1.5 以内': ['±1.5 以內', 'within ±1.5', '±1.5 以内'],
-  '+1.5 到 +4': ['+1.5 到 +4', '+1.5 to +4', '+1.5〜+4'],
-  '+4 到 +8': ['+4 到 +8', '+4 to +8', '+4〜+8'],
-  '+8 到 +12': ['+8 到 +12', '+8 to +12', '+8〜+12'],
-  '+12 以上': ['+12 以上', '+12 and up', '+12 以上'],
-  '拖得最狠': ['拖得最狠', 'Drags the most', '最も足を引っ張る'],
-  '拖后腿': ['拖後腿', 'Drags', '足を引っ張る'],
-  '略拖': ['略拖', 'Drags a little', 'やや足を引っ張る'],
-  '影响不大': ['影響不大', 'Little effect', '影響は小さい'],
-  '略带': ['略帶', 'Carries a little', 'やや引っ張る'],
-  '带得多': ['帶得多', 'Carries', '引っ張る'],
-  '带得很多': ['帶得很多', 'Carries a lot', '大きく引っ張る'],
-  '一个人扛': ['一個人扛', 'Carries the team', '一人でチームを背負う'],
   '中线旁：评分（PR）。': ['中線旁：評分（PR）。', 'By the centre line: PR. ', '中央線の横：評価（PR）。'],
   '是他这条船的评分，不是账号平均；这条船场次少时，往他账号里「本船等级减 2 及以上」那些船的水平靠。': ['是他這條船的評分，不是帳號平均；這條船場次少時，往他帳號裡「本船等級減 2 及以上」那些船的水準靠。', 'It is his PR in this ship, not an account average; with few battles in it, it leans towards how he does in his ships of this tier minus 2 and up.', 'この艦での評価で、アカウント平均ではありません。この艦の戦数が少ないうちは、「この艦の Tier −2 以上」の艦での成績に寄せます。'],
   '档': ['檔', 'Band', '段階'],
@@ -575,28 +589,26 @@ const WORDS = {
   '好': ['良好', 'Good', '良好'],
   '很好': ['很好', 'Very Good', '優良'],
   '非常好': ['非常好', 'Great', '優秀'],
-  '大佬平均': ['紫表水準', 'Unicum', 'ユニカム'],
-  '神佬平均': ['頂尖水準', 'Super Unicum', 'スパユニ'],
-  '「隐藏」是他关了战绩；灰字「约1,180」是这台电脑的录像里见过他，按那几局估的，只供参考，不算进均分和胜率。船场次是红色粗体时，这条船不到 20 场，这时船胜率、船场均不上色（样本太少）。': ['「隱藏」是他關了戰績；灰字「約1,180」是這台電腦的錄像裡見過他，按那幾局估的，只供參考，不算進均分和勝率。船場次是紅色粗體時，這條船不到 20 場，這時船勝率、船場均不上色（樣本太少）。', '"Hidden" means he hides his stats; a grey "≈1,180" means this computer\'s replays have met him and it is estimated from those battles: a hint only, left out of the averages and the win chance. Ship battles in bold red: fewer than 20 in this ship, so its win rate and damage are not coloured (too few to say).', '「非公開」は戦績を隠している人。灰色の「約1,180」はこの PC のリプレイで見かけた試合からの推定で、参考のみ、平均や勝率には入りません。艦戦数が赤い太字なら、この艦は 20 戦未満で、艦勝率・艦ダメは色なし（少なすぎるため）。'],
+  '「隐藏」是他关了战绩；灰字「约1,180」是这台电脑的录像里见过他，按那几局估的，不是查到的：算进均分和随机战胜率，不给底色和标签。船场次是红色粗体时，这条船不到 20 场，这时船胜率、船场均不上色（样本太少）。': ['「隱藏」是他關了戰績；灰字「約1,180」是這台電腦的錄像裡見過他，按那幾局估的，不是查到的：算進均分和隨機戰勝率，不給底色和標籤。船場次是紅色粗體時，這條船不到 20 場，這時船勝率、船場均不上色（樣本太少）。', '"Hidden" means he hides his stats; a grey "≈1,180" means this computer\'s replays have met him and it is estimated from those battles, not looked up: it counts in the averages and the random battles\' win chance, and gives no tint or tags. Ship battles in bold red: fewer than 20 in this ship, so its win rate and damage are not coloured (too few to say).', '「非公開」は戦績を隠している人。灰色の「約1,180」はこの PC のリプレイで見かけた試合からの推定で、照会値ではありません。平均とランダム戦の勝率に入り、背景色とタグは付きません。艦戦数が赤い太字なら、この艦は 20 戦未満で、艦勝率・艦ダメは色なし（少なすぎるため）。'],
   '别的列也按八档上色：': ['別的欄也按八檔上色：', 'The other columns use eight bands too: ', 'ほかの列も 8 段階で色分け：'],
   '船胜率、总胜率的分档是 45 / 49 / 51 / 52.5 / 55 / 60 / 70%；船场均看「场均伤害 ÷ 这条船的平均伤害」，分档是 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7。总场次、经验不上色；第二行的数平时灰，落在最差或最好一档才上色。': ['船勝率、總勝率的分檔是 45 / 49 / 51 / 52.5 / 55 / 60 / 70%；船場均看「場均傷害 ÷ 這條船的平均傷害」，分檔是 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7。總場數、經驗不上色；第二行的數平時灰，落在最差或最好一檔才上色。', 'ship and account win rate at 45 / 49 / 51 / 52.5 / 55 / 60 / 70%; ship damage by "average damage ÷ this ship\'s average" at 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7. Battles and XP are not coloured; second-line figures stay grey unless in the lowest or highest band.', '艦勝率・総勝率は 45 / 49 / 51 / 52.5 / 55 / 60 / 70%、艦ダメは「平均ダメ ÷ この艦の平均ダメ」で 0.8 / 0.95 / 1.0 / 1.1 / 1.2 / 1.4 / 1.7。総戦数・EXP は色なし。2 行目の数値は普段灰色で、最低か最高の段階だけ色が付きます。'],
   '公式集合：每个数怎么算出来的': ['公式集合：每個數怎麼算出來的', 'All the formulas: how each figure is worked out', '計算式の一覧：各数値の出し方'],
   '= 700 × max(0, (伤害比 − 0.4) / 0.6) + 300 × max(0, (击杀比 − 0.1) / 0.9) + 150 × max(0, (胜率比 − 0.7) / 0.3)。比 = 实际场均 ÷ 这条船的期望值（wows-numbers 期望值表），三个比都是 1 时评分 1,150。只用随机战。': ['= 700 × max(0, (傷害比 − 0.4) / 0.6) + 300 × max(0, (擊殺比 − 0.1) / 0.9) + 150 × max(0, (勝率比 − 0.7) / 0.3)。比 = 實際場均 ÷ 這條船的期望值（wows-numbers 期望值表），三個比都是 1 時評分 1,150。只用隨機戰。', '= 700 × max(0, (damage ratio − 0.4) / 0.6) + 300 × max(0, (frags ratio − 0.1) / 0.9) + 150 × max(0, (wins ratio − 0.7) / 0.3). A ratio is the actual average ÷ this ship\'s expected value (the wows-numbers expected table); all three at 1 gives 1,150. Random battles only.', '= 700 × max(0, (ダメ比 − 0.4) / 0.6) + 300 × max(0, (撃沈比 − 0.1) / 0.9) + 150 × max(0, (勝率比 − 0.7) / 0.3)。比 = 実際の平均 ÷ この艦の期待値（wows-numbers の期待値表）。3 つとも 1 なら 1,150。ランダム戦のみ。'],
   '账号底子': ['帳號底子', 'Account base', 'アカウントの土台'],
-  '：伤害比、击杀比 = 所有船实际总和 ÷ 期望总和，再垫 20 场普通玩家：(n × 比 + 20 × 1) / (n + 20)；胜率垫 20 场 50%。': ['：傷害比、擊殺比 = 所有船實際總和 ÷ 期望總和，再墊 20 場普通玩家：(n × 比 + 20 × 1) / (n + 20)；勝率墊 20 場 50%。', ': damage and frags ratios = all ships\' actual totals ÷ expected totals, padded with 20 battles of an average player: (n × ratio + 20 × 1) / (n + 20); win rate padded with 20 battles at 50%.', '：ダメ比・撃沈比 = 全艦の実績合計 ÷ 期待値合計に、平均的なプレイヤー 20 戦分を足す：(n × 比 + 20 × 1) / (n + 20)。勝率は 50% の 20 戦を足す。'],
+  '：所有船合起来的伤害、击杀和胜率，和期望值比；场次少的号往普通玩家靠。': ['：所有船合起來的傷害、擊殺和勝率，和期望值比；場次少的號往普通玩家靠。', ': damage, frags and wins over all his ships against the expected values; an account with few battles leans towards an average player.', '：全艦を合わせたダメージ・撃沈・勝率を期待値と比べたもの。戦数の少ないアカウントは平均的なプレイヤーに寄せる。'],
   '船的先验': ['船的先驗', 'Ship prior', '艦の事前値'],
-  '：伤害、击杀按第 2 条，只算本船等级减 2 及以上的船。胜率先验 = 单排胜率（单排不满 50 场用总胜率）−（全部船胜率 − 同级段船胜率），都先垫 20 场 50%。': ['：傷害、擊殺按第 2 條，只算本船等級減 2 及以上的船。勝率先驗 = 單排勝率（單排不滿 50 場用總勝率）−（全部船勝率 − 同級段船勝率），都先墊 20 場 50%。', ': damage and frags as in 2, over his ships of this tier minus 2 and up only. Win-rate prior = solo win rate (overall if under 50 solo battles) − (win rate over all ships − over ships of this tier band), each first padded with 20 battles at 50%.', '：ダメ・撃沈は 2 と同じ計算を、この艦の Tier −2 以上の艦だけで。勝率の事前値 = ソロ勝率（ソロ 50 戦未満なら総勝率）−（全艦の勝率 − 同 Tier 帯の勝率）。どれも先に 50% の 20 戦を足す。'],
+  '：没开过这条船时先按什么算。看他开相近等级的船打得怎样，低级房的成绩不带进高级房。': ['：沒開過這條船時先按什麼算。看他開相近等級的船打得怎樣，低級房的成績不帶進高級房。', ': what stands in before he has battles in this ship: how he does in ships near its tier. Low-tier results do not carry into high tiers.', '：この艦の戦績がないうちの代わりの値。近い Tier の艦での成績から出し、低 Tier の成績は高 Tier に持ち込まない。'],
   '这条船的数': ['這條船的數', 'This ship\'s figures', 'この艦の数値'],
-  '（n = 这条船场次）：伤害比 = (n × 本船伤害比 + 15 × 先验) / (n + 15)；击杀比同理，用 30；胜率 = (本船胜场 + 50 × 先验胜率) / (n + 50)。再代入第 1 条。': ['（n = 這條船場次）：傷害比 = (n × 本船傷害比 + 15 × 先驗) / (n + 15)；擊殺比同理，用 30；勝率 = (本船勝場 + 50 × 先驗勝率) / (n + 50)。再代入第 1 條。', ' (n = battles in this ship): damage ratio = (n × ship\'s damage ratio + 15 × prior) / (n + 15); frags the same with 30; win rate = (ship\'s wins + 50 × prior win rate) / (n + 50). Then into 1.', '（n = この艦の戦数）：ダメ比 = (n × この艦のダメ比 + 15 × 事前値) / (n + 15)、撃沈比は同様に 30、勝率 = (この艦の勝利数 + 50 × 事前勝率) / (n + 50)。これを 1 に入れる。'],
+  '：本船战绩和先验合起来，这条船打得越多，本船自己的数占得越多；伤害最先说了算，胜率最慢。再代入第 1 条。': ['：本船戰績和先驗合起來，這條船打得越多，本船自己的數佔得越多；傷害最先說了算，勝率最慢。再代入第 1 條。', ': his record in this ship joined with the prior; the more battles in it, the more the ship\'s own numbers count, damage soonest and win rate last. Then into 1.', '：この艦の戦績と事前値を合わせたもの。この艦の戦数が多いほど艦自身の数値が効き、ダメージが最も早く、勝率が最も遅い。これを 1 に入れる。'],
   '排位局': ['排位局', 'Ranked', 'ランク戦'],
-  '：(n × 排位评分 + 20 × 随机评分) / (n + 20)，排位评分先折到随机战口径，n 是排位场次。': ['：(n × 排位評分 + 20 × 隨機評分) / (n + 20)，排位評分先折到隨機戰口徑，n 是排位場次。', ': (n × ranked PR + 20 × random PR) / (n + 20), the ranked PR first put on the random battles\' scale; n is ranked battles.', '：(n × ランク評価 + 20 × ランダム評価) / (n + 20)。ランク評価は先にランダム戦の尺度へ換算、n はランク戦の戦数。'],
+  '：排位评分先折到随机战口径，再和随机评分合起来；排位打得越多，越看排位。': ['：排位評分先折到隨機戰口徑，再和隨機評分合起來；排位打得越多，越看排位。', ': the ranked PR is put on the random battles\' scale, then joined with the random PR; the more ranked battles, the more it counts.', '：ランク評価をランダム戦の尺度へ換算し、ランダム評価と合わせる。ランク戦の戦数が多いほどランクの比重が増す。'],
   '均分和账号胜率': ['均分和帳號勝率', 'Avg PR and account WR', '平均PR と通算勝率'],
-  '：均分是本队有评分的人的平均，隐藏、查不到的和机器人不算；账号胜率是本队公开战绩的人的总胜率平均。': ['：均分是本隊有評分的人的平均，隱藏、查不到的和機器人不算；帳號勝率是本隊公開戰績的人的總勝率平均。', ': Avg PR is the mean over the team\'s players with a PR, leaving out hidden, not found and bots; account WR is the mean overall win rate of the team\'s public players.', '：平均PR はチーム内で評価がある人の平均（非公開・取得失敗・BOT は除く）、通算勝率は戦績公開の人の総勝率の平均。'],
+  '：均分是本队有评分的人的平均，灰字「约N」也算，只写「隐藏」的、查不到的和机器人不算；账号胜率是本队公开战绩的人的总胜率平均。': ['：均分是本隊有評分的人的平均，灰字「約N」也算，只寫「隱藏」的、查不到的和機器人不算；帳號勝率是本隊公開戰績的人的總勝率平均。', ': Avg PR is the mean over the team\'s players with a PR, the grey ≈N included, leaving out those only marked hidden, not found and bots; account WR is the mean overall win rate of the team\'s public players.', '：平均PR はチーム内で評価がある人の平均（灰色の「約N」を含み、「非公開」とだけ出る人・取得失敗・BOT は除く）、通算勝率は戦績公開の人の総勝率の平均。'],
   '约N': ['約N', '≈N', '約N'],
-  '：本机录像里他每局的经验 ÷ 队均经验、伤害 ÷ 期望伤害、输赢、存活时间 ÷ 本局最长存活等，按局数往平均拉，再加权求和，限在 0–3,000，按他这局开的舰种算，取整到十位。': ['：本機錄像裡他每局的經驗 ÷ 隊均經驗、傷害 ÷ 期望傷害、輸贏、存活時間 ÷ 本局最長存活等，按局數往平均拉，再加權求和，限在 0–3,000，按他這局開的艦種算，取整到十位。', ': from this computer\'s replays, his XP ÷ team average XP, damage ÷ expected damage, win or loss, survival ÷ the battle\'s longest and so on, pulled towards the average by how few battles there are, then weighted and summed, kept within 0–3,000, per the class he sails now, rounded to tens.', '：この PC のリプレイから、各戦の EXP ÷ チーム平均 EXP、ダメ ÷ 期待ダメ、勝敗、生存時間 ÷ その戦の最長生存などを、戦数が少ないほど平均に寄せてから重み付きで合計。0–3,000 に収め、今乗っている艦種で計算し、10 の位に丸める。'],
-  '：公式在胜率模块里，不公开，意思见上面。车队：2 人车分量 ≥ 15 且车队胜率 ≥ 52% 是大佬车，分量 ≤ −8 或车队胜率低于 46% 是玩具车；3 人车换成 24 / 56% 和 0 / 49%；车队胜率先垫 38 场 56.5%。车里个人分量最大的标「核心」。': ['：公式在勝率模組裡，不公開，意思見上面。車隊：2 人車份量 ≥ 15 且車隊勝率 ≥ 52% 是大佬車，份量 ≤ −8 或車隊勝率低於 46% 是玩具車；3 人車換成 24 / 56% 和 0 / 49%；車隊勝率先墊 38 場 56.5%。車裡個人份量最大的標「核心」。', ': the formula lives in the win-chance module and is not published; see above for what it means. Divisions of 2: Pull ≥ 15 and division WR ≥ 52% is a Carry Div, Pull ≤ −8 or division WR below 46% a Weak Div; for 3, 24 / 56% and 0 / 49%; division WR first padded with 38 battles at 56.5%. The member with the largest own Pull is the Core.', '：式は勝率モジュール内にあり非公開。意味は上記のとおり。分隊：2 人なら影響 ≥ 15 かつ分隊勝率 ≥ 52% で猛者プラ、影響 ≤ −8 か分隊勝率 46% 未満で弱プラ。3 人は 24 / 56% と 0 / 49%。分隊勝率は先に 56.5% の 38 戦を足す。分隊内で個人の影響が最大の人が「主軸」。'],
+  '：按本机录像里见过他的那几局估的，见得少就往平均靠；按他这局开的舰种算，取整到十位。': ['：按本機錄像裡見過他的那幾局估的，見得少就往平均靠；按他這局開的艦種算，取整到十位。', ': estimated from the battles this computer\'s replays have met him in, leaning towards the average when those are few; per the class he sails now, rounded to tens.', '：この PC のリプレイで見かけた試合からの推定。少ないほど平均に寄せる。今乗っている艦種で計算し、10 の位に丸める。'],
+  '：公式在胜率模块里，不公开，意思见上面。车队：2 人车分量 ≥ 15 且车队胜率 ≥ 52% 是大佬车，分量 ≤ −8 或车队胜率低于 46% 是玩具车；3 人车换成 24 / 56% 和 0 / 49%；组队场次少的，车队胜率先往平均靠。车里个人分量最大的标「核心」。': ['：公式在勝率模組裡，不公開，意思見上面。車隊：2 人車份量 ≥ 15 且車隊勝率 ≥ 52% 是大佬車，份量 ≤ −8 或車隊勝率低於 46% 是玩具車；3 人車換成 24 / 56% 和 0 / 49%；組隊場次少的，車隊勝率先往平均靠。車裡個人份量最大的標「核心」。', ': the formula lives in the win-chance module and is not published; see above for what it means. Divisions of 2: Pull ≥ 15 and division WR ≥ 52% is a Carry Div, Pull ≤ −8 or division WR below 46% a Weak Div; for 3, 24 / 56% and 0 / 49%; a division WR from few battles leans towards the average first. The member with the largest own Pull is the Core.', '：式は勝率モジュール内にあり非公開。意味は上記のとおり。分隊：2 人なら影響 ≥ 15 かつ分隊勝率 ≥ 52% で猛者プラ、影響 ≤ −8 か分隊勝率 46% 未満で弱プラ。3 人は 24 / 56% と 0 / 49%。分隊の戦数が少なければ、分隊勝率は先に平均へ寄せる。分隊内で個人の影響が最大の人が「主軸」。'],
   '标签': ['標籤', 'Tags', 'タグ'],
-  '：新手 = 随机战不到 100 场；转生 = 总共 21–300 场，5 级以上船至少 20 场、评分 ≥ 1,450、胜率 ≥ 53%；低级炸鱼怪 = 这局开 8 级以上，1–5 级船至少 100 场且评分 ≥ 1,750 或胜率 ≥ 60%，8 级以上不到 50 场；神佬 = 个人分量 ≥ +12；大佬 = 个人分量 +8～+12；团队短板 = 个人分量低于 −8 且非新手、非本人；车队组件 = 单野至少 100 场，车队至少 300 场且占三成，车队胜率比单野高 8 个点以上，单野胜率低于 50%；超级大佬 = 在 お船力 表名单里。': ['：新手 = 隨機戰不到 100 場；轉生 = 總共 21–300 場，5 階以上船至少 20 場、評分 ≥ 1,450、勝率 ≥ 53%；低階虐菜 = 這局開 8 階以上，1–5 階船至少 100 場且評分 ≥ 1,750 或勝率 ≥ 60%，8 階以上不到 50 場；頂尖紫表 = 個人份量 ≥ +12；紫表 = 個人份量 +8～+12；團隊短板 = 個人份量 < −8 且非新手、非本人；組隊零件 = 單野至少 100 場，車隊至少 300 場且佔三成，車隊勝率比單野高 8 個點以上，單野勝率低於 50%；超級紫表 = 在 お船力 表名單裡。', ': Rookie = under 100 random battles; Reroll = 21–300 in all, with at least 20 at tier 5+, PR ≥ 1,450 and WR ≥ 53% there; Sealclubber = sailing tier 8+ now, at least 100 battles at tiers 1–5 with PR ≥ 1,750 or WR ≥ 60%, under 50 at tier 8+; Super Unicum = individual pull ≥ +12; Unicum = individual pull +8 to +12; Weak Link = individual pull < −8 (not rookie, not self); Div Part = at least 100 solo, at least 300 in divisions making up 30%, division WR 8 points or more over solo, solo WR below 50%; Super Unicum (whitelist) = on the Ofune Power sheet\'s list.', '：初心者 = ランダム戦 100 戦未満。サブ垢 = 合計 21–300 戦、Tier 5 以上で 20 戦以上・評価 ≥ 1,450・勝率 ≥ 53%。初狩り = 今戦 Tier 8 以上、Tier 1–5 で 100 戦以上かつ評価 ≥ 1,750 か勝率 ≥ 60%、Tier 8 以上は 50 戦未満。スパユニ = 個人貢献度 ≥ +12。ユニカム = 個人貢献度 +8〜+12。チームの穴 = 個人貢献度 < −8（初心者・自分除く）。プラ要員 = ソロ 100 戦以上、分隊 300 戦以上で全体の 3 割以上、分隊勝率がソロより 8 ポイント以上高く、ソロ勝率 50% 未満。超ユニカム = お船力表の名簿に載っている。'],
+  '：新手 = 随机战不到 100 场；转生 = 总共 21–300 场，5 级以上船至少 20 场、评分 ≥ 1,450、胜率 ≥ 53%；低级炸鱼怪 = 这局开 8 级以上，1–5 级船至少 100 场且评分 ≥ 1,750 或胜率 ≥ 60%，8 级以上不到 50 场；神佬 = 个人实力在深紫档，大佬 = 在紫档，团队短板 = 在红档，三样都要账号满 300 场、不是新手、非本人（排位等其他模式按分量：神佬 ≥ +12，大佬 +8～+12，团队短板低于 −8）；车队组件 = 单野至少 100 场，车队至少 300 场且占三成，车队胜率比单野高 8 个点以上，单野胜率低于 50%；超级大佬 = 在 お船力 表名单里。': ['：新手 = 隨機戰不到 100 場；轉生 = 總共 21–300 場，5 階以上船至少 20 場、評分 ≥ 1,450、勝率 ≥ 53%；低階虐菜 = 這局開 8 階以上，1–5 階船至少 100 場且評分 ≥ 1,750 或勝率 ≥ 60%，8 階以上不到 50 場；頂尖紫表 = 個人實力在深紫檔，紫表 = 在紫檔，團隊短板 = 在紅檔，三樣都要帳號滿 300 場、不是新手、非本人（排位等其他模式按份量：頂尖紫表 ≥ +12，紫表 +8～+12，團隊短板 < −8）；組隊零件 = 單野至少 100 場，車隊至少 300 場且佔三成，車隊勝率比單野高 8 個點以上，單野勝率低於 50%；超級紫表 = 在 お船力 表名單裡。', ': Rookie = under 100 random battles; Reroll = 21–300 in all, with at least 20 at tier 5+, PR ≥ 1,450 and WR ≥ 53% there; Sealclubber = sailing tier 8+ now, at least 100 battles at tiers 1–5 with PR ≥ 1,750 or WR ≥ 60%, under 50 at tier 8+; Super Unicum = past strength in the deep purple band, Unicum = in the purple one, Weak Link = in the red one, all three only from 300 random battles up, never on a rookie or yourself (Ranked and other modes go by Pull: Super Unicum ≥ +12, Unicum +8 to +12, Weak Link < −8); Div Part = at least 100 solo, at least 300 in divisions making up 30%, division WR 8 points or more over solo, solo WR below 50%; Super Unicum (whitelist) = on the Ofune Power sheet\'s list.', '：初心者 = ランダム戦 100 戦未満。サブ垢 = 合計 21–300 戦、Tier 5 以上で 20 戦以上・評価 ≥ 1,450・勝率 ≥ 53%。初狩り = 今戦 Tier 8 以上、Tier 1–5 で 100 戦以上かつ評価 ≥ 1,750 か勝率 ≥ 60%、Tier 8 以上は 50 戦未満。スパユニ = 過去の実力が濃い紫、ユニカム = 紫、チームの穴 = 赤。いずれも 300 戦以上で、初心者と自分には付かない（ランク戦などは影響で判定：スパユニ ≥ +12、ユニカム +8〜+12、チームの穴 < −8）。プラ要員 = ソロ 100 戦以上、分隊 300 戦以上で全体の 3 割以上、分隊勝率がソロより 8 ポイント以上高く、ソロ勝率 50% 未満。超ユニカム = お船力表の名簿に載っている。'],
   '两行的人（自定义）': ['兩行的人（自訂）', 'Who gets two lines (Custom)', '2 行になる人（カスタム）'],
   '：你自己、小本本里记过的、带标签的、分量绝对值 ≥ 4 的。': ['：你自己、小本本裡記過的、帶標籤的、份量絕對值 ≥ 4 的。', ': you, anyone in your notebook, anyone with a tag, a Pull of 4 or more either way.', '：自分、メモ帳に記録がある人、タグがある人、影響の絶対値が 4 以上の人。'],
 };
@@ -635,17 +647,18 @@ const FIELDS = [
   ['Hp', '血量', '剩余血量', '本局（开打后才有）', ''],
 ].map(([k, ...w]) => [k, ...w.map(T)]);
 const BY = Object.fromEntries(FIELDS.map(f => [f[0], f]));
-const DEFAULT = { ape: true, group: true, figs: ['ShipBattles', 'ShipWin', 'ShipDamage', 'Battles', 'Win', 'Xp'], mini: ['Target1', 'Target2', 'Goal', 'Alert'] };
+const DEFAULT = { ape: true, group: true, figs: ['ShipBattles', 'ShipWin', 'ShipDamage', 'Battles', 'Win', 'Xp'], mini: ['Target1', 'Target2', 'Goal', 'Alert', 'Sink'], mini_opacity: 100 };
 // the mini panel's bands as the app names them (view.rs Band): key, name, group, what it is
 const BANDS = [
   ['Mate1', '车队队友 1', '自己和车队', '队友的实时伤害，按发挥上色；打完换成结算数。没组队时空着'],
   ['Mate2', '车队队友 2', '自己和车队', '三人车的第二个队友'],
-  ['Goal', '还得打', '自己和车队', '离五五开或稳赢还差多少伤害，色带就是进度；打完写打够了几成'],
-  ['Carry', '我的纸面分量', '自己和车队', '按战绩算，你（或车队）比开同船的路人给开局胜率多加几个点'],
+  ['Goal', '还得打', '自己和车队', '五五开或稳赢至少要打多少，个人的还是车队的，打了几成；打完写打够了几成'],
+  ['Carry', '我的胜率贡献', '自己和车队', '按战绩算，你（或车队）比开同船的路人给开局胜率多加几个点'],
   ['Target1', '进攻目标 1', '战场', '打掉它胜率涨得最多的敌船，白框加准星'],
   ['Target2', '进攻目标 2', '战场', '第二个'],
   ['Why', '为什么跳', '战场', '胜率刚才那一跳是谁引起的，涨绿跌红'],
   ['Alert', '预警', '提醒', '最要紧的一条，红字，新的来时闪三下'],
+  ['Sink', '沉没风险', '提醒', '2 分钟内沉没的可能有 65% 以上的一艘船，先报我方，我方没有再报敌方；重点页关掉后这里也空着'],
 ].map(([k, ...w]) => [k, ...w.map(T)]);
 const BAND = Object.fromEntries(BANDS.map(b => [b[0], b]));
 const fresh = () => ({ ...DEFAULT, figs: [...DEFAULT.figs], mini: [...DEFAULT.mini] });
@@ -655,42 +668,44 @@ const LT = ['#cd3333', '#c25400', '#8f6b00', '#2f8000', '#1d5c00', '#177a93', '#
 const BT = ['#cf3030', '#c25400', '#8f6b00', '#24804a', '#2368b8', '#7c42c4', '#47208c'];
 const BLOCK = ['#cf3030', '#e7781b', '#d9a800', '#24804a', '#226fc2', '#8a4ed6', '#47208c'];
 const PULL_C = ['#cd3333', '#c25400', '#b08a00', '#9aa1a8', '#2f8000', '#177a93', '#793db6', '#582b80'];
-const PULL_T = ['#b02828', '#a04500', '#6e5600', '#59626b', '#276b00', '#11667b', '#793db6', '#582b80'];
+const PULL_T = ['#991b1b', '#853600', '#5f4800', '#49535d', '#1f5600', '#0a5063', '#5c22a3', '#35105c'];
+// 个人实力's seven, the front block's
+const GRADE_C = ['#ffb3ae', '#ffc58a', '#fbe36c', '#d8dee5', '#8fdef0', '#d9b8ff', '#b78bee'];
+const GRADE_T = ['#991b1b', '#853600', '#5f4800', '#49535d', '#0a5063', '#5c22a3', '#35105c'];
 const DIVC = ['#d6336c', '#495057', '#3b5bdb'];
 const PR = [750, 1100, 1350, 1550, 1750, 2100, 2450], WIN = [45, 49, 51, 52.5, 55, 60, 70], DMG = [.6, .8, .95, 1.05, 1.2, 1.4, 1.7];
 const PULL = [-8, -4, -1.5, 1.5, 4, 8, 12];
-const TAGC = { '大佬': '#793db6', '转生': '#2f8000', '新手': '#bd4312', '团队短板': '#bd4312', '核心': '#14171a', '靠车队': '#a3282a', '大佬车': '#793db6', '玩具车': '#c25400' };
+const TAGC = { '神佬': '#582b80', '大佬': '#793db6', '转生': '#2f8000', '新手': '#bd4312', '团队短板': '#bd4312', '核心': '#14171a', '靠车队': '#a3282a', '大佬车': '#793db6', '玩具车': '#c25400' };
 const lv = (v, t) => { let i = 0; while (i < t.length && v >= t[i]) i++; return i; };
 const int = n => Math.round(n).toLocaleString('en-US');
 const pct = (n, d = 1) => n.toFixed(d) + '%';
 const wan = n => (LANG === 1 || LANG === 2) ? Math.round(n / 1e3) + 'k' : (n / 1e4).toFixed(1) + (LANG === 0 ? '萬' : '万');
 const blockWan = (n, exact = true) => ((LANG === 1 || LANG === 2) ? wan(n) : (n / 1e4).toFixed(1) + 'w') + (exact ? '' : '+');
-const pale = hex => { const n = parseInt(hex.slice(1), 16), m = s => Math.round(((n >> s) & 255) * .14 + 255 * .86); return `rgb(${m(16)},${m(8)},${m(0)})`; };
 
 // made-up players: tier, ship, name, ship battles / win / dmg (dmg ratio), battles, win, xp, pr, solo, karma, score,
-// pull, division, tags, me | live: dealt, exact, band, xp, spot, ratio, hp (0 = sunk), blame
-const P = (t, ship, name, sb, sw, sd, sr, b, w, xp, pr, solo, karma, score, pull, div, tags, me, live) =>
-  ({ t, ship, name, sb, sw, sd, sr, b, w, xp, pr, solo, karma, score, pull, div, tags, me, live });
+// pull, band of 个人实力, division, tags, me | live: dealt, exact, band, xp, spot, ratio, hp (0 = sunk), blame
+const P = (t, ship, name, sb, sw, sd, sr, b, w, xp, pr, solo, karma, score, pull, grade, div, tags, me, live) =>
+  ({ t, ship, name, sb, sw, sd, sr, b, w, xp, pr, solo, karma, score, pull, grade, div, tags, me, live });
 const L = (dealt, exact, band, xp, spot, ratio, hp, blame) => ({ dealt, exact, band, xp, spot, ratio, hp, blame });
 const ALLIES = [
-  P('IX', '武藏', '_Saki', 818, 62.1, 137000, 1.45, 19540, 61.1, 1520, 1980, 60.2, 31, 1951, 5.2, 1, ['大佬'], 1, L(153000, 1, 4, 2210, 21000, 1.12, .64)),
-  P('X', '米诺陶', 'LoserEller', 103, 60.2, 77000, 1.25, 7503, 55.2, 1390, 1650, 54.0, 12, 1644, 2.6, 1, ['核心'], 0, L(54000, 0, 3, 1480, 8000, .70, .41)),
-  P('★', '汉诺威', 'Taiho_Maya_Chokai', 294, 46.3, 80000, .86, 14430, 48.4, 1180, 960, 47.0, 4, 942, -.6, 0, [], 0, L(99000, 0, 5, 1720, 3000, 1.24, .88)),
-  P('X', '威斯康星', 'hiya6960_1', 560, 52.0, 97000, 1.02, 33468, 51.4, 1240, 1290, 50.8, 22, 1270, .8, 0, [], 0, L(65000, 0, 3, 1100, 0, .67, 0)),
-  P('X', '吉野', 'yu0724', 160, 45.0, 95000, 1.10, 1624, 48.3, 1060, 1400, 47.9, 0, 1392, -.3, 0, [], 0, L(73000, 0, 3, 1300, 0, .77, .52)),
-  P('IX', '路易九世', 'Hoxijiroxi', 95, 45.3, 22000, .38, 2563, 43.9, 720, 300, 42.0, -3, 119, -9.5, 0, ['团队短板'], 0, L(11000, 0, 0, 380, 0, .21, 0, 1)),
-  P('IX', '吾妻', 'Spacecam', 140, 50.7, 50000, .62, 2943, 45.1, 880, 700, 44.8, 1, 690, -5.1, 2, [], 0, L(28000, 0, 2, 820, 0, .56, .30)),
-  P('X', '基林', 'human111', 282, 49.3, 38000, .97, 7101, 46.5, 990, 950, 46.1, 7, 957, -.2, 2, [], 0, L(18000, 0, 2, 900, 34000, .47, .77)),
+  P('IX', '武藏', 'Player_01', 818, 62.1, 137000, 1.45, 19540, 61.1, 1520, 1980, 60.2, 31, 1951, 5.2, 6, 1, [], 1, L(153000, 1, 4, 2210, 21000, 1.12, .64)),
+  P('X', '米诺陶', 'Player_02', 103, 60.2, 77000, 1.25, 7503, 55.2, 1390, 1650, 54.0, 12, 1644, 2.6, 5, 1, ['核心', '大佬'], 0, L(54000, 0, 3, 1480, 8000, .70, .41)),
+  P('★', '汉诺威', 'Player_03_LongName', 294, 46.3, 80000, .86, 14430, 48.4, 1180, 960, 47.0, 4, 942, -.6, 2, 0, [], 0, L(99000, 0, 5, 1720, 3000, 1.24, .88)),
+  P('X', '威斯康星', 'Player_04', 560, 52.0, 97000, 1.02, 33468, 51.4, 1240, 1290, 50.8, 22, 1270, .8, 3, 0, [], 0, L(65000, 0, 3, 1100, 0, .67, 0)),
+  P('X', '吉野', 'Play05', 160, 45.0, 95000, 1.10, 1624, 48.3, 1060, 1400, 47.9, 0, 1392, -.3, 3, 0, [], 0, L(73000, 0, 3, 1300, 0, .77, .52)),
+  P('IX', '路易九世', 'Player_06', 95, 45.3, 22000, .38, 2563, 43.9, 720, 300, 42.0, -3, 119, -9.5, 0, 0, ['团队短板'], 0, L(11000, 0, 0, 380, 0, .21, 0, 1)),
+  P('IX', '吾妻', 'Player_07', 140, 50.7, 50000, .62, 2943, 45.1, 880, 700, 44.8, 1, 690, -5.1, 1, 2, [], 0, L(28000, 0, 2, 820, 0, .56, .30)),
+  P('X', '基林', 'Player_08', 282, 49.3, 38000, .97, 7101, 46.5, 990, 950, 46.1, 7, 957, -.2, 2, 2, [], 0, L(18000, 0, 2, 900, 34000, .47, .77)),
 ];
 const ENEMIES = [
-  P('X', '刻耳柏洛斯', 'occur_0609', 3, 66.7, 88000, 1.15, 4504, 48.0, 1150, 1050, 47.5, 2, 1020, 11.0, 1, ['核心'], 0, L(94000, 0, 4, 1600, 0, 1.07, .70)),
-  P('X', '自由', 'ComeijiSatori', 4, 50.0, 120000, 1.30, 13174, 55.5, 1330, 1560, 55.0, 15, 1542, 6.3, 1, ['新手'], 0, L(155000, 0, 6, 2400, 0, 1.29, .45)),
-  P('X', '拉图什-特雷维尔', 'liein_', 18, 66.7, 121000, 1.45, 5669, 51.2, 1290, 1490, 50.1, 5, 1493, 4.4, 1, [], 0, L(84000, 0, 3, 1500, 0, .69, 0)),
-  P('★', '沉舰者', '3031819615', 44, 52.3, 116000, 1.18, 14729, 51.3, 1210, 1040, 50.9, 9, 1032, .4, 0, [], 0, L(67000, 0, 3, 1350, 0, .58, 0)),
-  P('IX', '波美拉尼亚', 'DK__PUBG', 120, 43.3, 32000, .45, 245, 44.5, 640, 330, 43.0, 0, 320, -9.0, 0, ['团队短板'], 0, L(7000, 0, 0, 300, 0, .22, .55)),
-  P('IX', '依阿华', 'chauhan2930', 25, 44.0, 50000, .70, 156, 48.7, 780, 720, 48.0, 0, 716, -3.0, 0, ['新手'], 0, L(46000, 0, 3, 900, 0, .92, 0)),
-  P('IX', '包头', 'TYANNKAWAEE', 7, 85.7, 53000, .80, 1019, 51.7, 1020, 1019, 50.0, 3, 1019, .9, 0, [], 0, L(45000, 0, 3, 1050, 0, .85, .62)),
-  P('X', '岳阳', 'Huaji_1939', 18, 55.6, 42000, .95, 5436, 49.6, 1090, 830, 49.0, 4, 825, 2.0, 0, [], 0, L(46000, 0, 4, 1250, 41000, 1.10, .80)),
+  P('X', '刻耳柏洛斯', 'Player_09', 3, 66.7, 88000, 1.15, 4504, 48.0, 1150, 1050, 47.5, 2, 1020, 11.0, 2, 1, ['核心'], 0, L(94000, 0, 4, 1600, 0, 1.07, .70)),
+  P('X', '自由', 'Player_10_Long', 4, 50.0, 120000, 1.30, 13174, 55.5, 1330, 1560, 55.0, 15, 1542, 6.3, 5, 1, ['大佬'], 0, L(155000, 0, 6, 2400, 0, 1.29, .45)),
+  P('X', '拉图什-特雷维尔', 'Play11', 18, 66.7, 121000, 1.45, 5669, 51.2, 1290, 1490, 50.1, 5, 1493, 4.4, 4, 1, [], 0, L(84000, 0, 3, 1500, 0, .69, 0)),
+  P('★', '沉舰者', '0000000012', 44, 52.3, 116000, 1.18, 14729, 51.3, 1210, 1040, 50.9, 9, 1032, .4, 3, 0, [], 0, L(67000, 0, 3, 1350, 0, .58, 0)),
+  P('IX', '波美拉尼亚', 'Player_13', 120, 43.3, 32000, .45, 1245, 44.5, 640, 330, 43.0, 0, 320, -9.0, 0, 0, ['团队短板'], 0, L(7000, 0, 0, 300, 0, .22, .55)),
+  P('IX', '依阿华', 'Player_14', 25, 44.0, 50000, .70, 156, 48.7, 780, 720, 48.0, 0, 716, -3.0, 2, 0, ['新手'], 0, L(46000, 0, 3, 900, 0, .92, 0)),
+  P('IX', '包头', 'Player_15', 7, 85.7, 53000, .80, 1019, 51.7, 1020, 1019, 50.0, 3, 1019, .9, 3, 0, [], 0, L(45000, 0, 3, 1050, 0, .85, .62)),
+  P('X', '岳阳', 'Player_16', 18, 55.6, 42000, .95, 5436, 49.6, 1090, 830, 49.0, 4, 825, 2.0, 2, 0, [], 0, L(46000, 0, 4, 1250, 41000, 1.10, .80)),
 ];
 const DIV_NAME = { 1: ['大佬车', 9.0], 2: ['玩具车', -5.3] };
 const DIV_NAME_E = { 1: ['大佬车', 21.7] };
@@ -724,6 +739,7 @@ function value(p, key, live) {
 
 let state = fresh();
 let saved = JSON.stringify(state);
+let etag = null;
 let live = false;
 // the 本局 fields: before the battle they would only be –
 const LIVE_ONLY = new Set(FIELDS.filter(f => f[3] === T('本局（开打后才有）')).map(f => f[0]));
@@ -746,16 +762,15 @@ function key(p) { return p.me || p.tags.length || Math.abs(p.pull) >= 4; }
 function row(p, enemy, divs) {
   const L = live ? p.live : null, dead = L && L.hp === 0;
   const short = !state.ape && !key(p);
-  const pl = lv(p.pull, PULL);
   const tags = [...p.tags];
   if (!state.group && p.div && divs[p.div] && divs[p.div][0] !== '普通车') tags.push(divs[p.div][0]);
   const tg = short ? '' : tags.map(x => `<span class="tag" style="background:${dead ? '#9aa2ab' : (TAGC[x] || '#59626b')}">${T(x)}</span>`).join('');
   const badge = !state.group && p.div ? `<span class="badge" style="background:${DIVC[(p.div - 1) % 3]}">${p.div}</span>` : '';
-  const dark = PULL_T[pl];
+  const dark = GRADE_T[p.grade];
   const who = short
     ? `<div class="s"><span class="nm">${esc(T(p.ship))}</span></div><div class="n" style="color:${dark}">${esc(p.name)}</div>`
     : `<div class="s"><span class="nm">${esc(T(p.ship))}</span>${tg}</div><div class="n" style="color:${dark}">${esc(p.name)}</div>`;
-  const front = `<div class="front dyed" style="background:${pale(PULL_C[pl])}">${badge}<span class="tier" style="color:${dark}">${p.t}</span><div class="who">${who}</div></div>`;
+  const front = `<div class="front dyed" style="background:${GRADE_C[p.grade]}${dead ? '66' : ''}">${badge}<span class="tier" style="color:${dark}">${p.t}</span><div class="who">${who}</div></div>`;
   let g = '';
   if (!short) {
     g = '<div class="g">';
@@ -851,11 +866,15 @@ function draw() {
   for (const b of $('tab').children) b.classList.toggle('on', +b.dataset.v === +onMini);
   $('rosterpage').hidden = onMini;
   $('minipage').hidden = !onMini;
-  const dirty = JSON.stringify(state) !== saved;
-  $('save').disabled = !dirty;
-  if (dirty) say(T('有改动，还没保存'), '');
+  draw0();
+  if (!etag) say(T('未能读取当前布局，请刷新页面后再保存'), 'bad');
+  else if (!$('save').disabled) say(T('有改动，还没保存'), '');
 }
 let onMini = location.hash === '#mini';
+
+// 不透明度 0-100: what the mini panel's back and front are multiplied by, and how dark the outline is; view/side.rs `layers` and `outline`, where a test compares them
+const LAYERS = { BACK_POWER: 1.5, FRONT_DROP: 0.35, OUTLINE: 0.8 };
+const layers = opacity => { const t = opacity / 100, back = t ** LAYERS.BACK_POWER; return [back, 1 - LAYERS.FRONT_DROP * (1 - t) ** 2, LAYERS.OUTLINE * (1 - back)]; };
 
 // the mini panel: made-up numbers, while it runs or once it is settled
 let settled = false;
@@ -871,20 +890,27 @@ function miniBand(k) {
     }
     case 'Goal': return settled
       ? `<div class="mb gold"><span class="l">${F('已打够 {}', '113%')}</span></div>`
-      : `<div class="mb goal"><span class="done" style="width:41%"></span><span class="l">${F('稳赢还得打 {}', wan(83000))}</span><span>41%</span></div>`;
+      : `<div class="mb goal"><span class="done" style="width:41%"></span><span class="l">${F('稳赢至少 个人 {}', wan(141000))} (41%)</span></div>`;
     case 'Alert': return settled ? gap(26) : twoSides(F('敌方 {}', T('雷鸣')), `${T('爆发')} ${wan(56000)}`, 'alert');
+    case 'Sink': return settled ? gap(26) : twoSides(F('我方 {}', T('大和')), F('{}%沉', 72), 'sink');
     case 'Mate1': return twoSides(T('哈兰德') + ' Kirov_fan', settled ? pill(blockWan(81000, true), 6) : pill(blockWan(73000, false), 5));
     case 'Mate2': return twoSides(T('莫斯科') + ' nya_2', settled ? pill(blockWan(24000, true), 1) : pill(blockWan(21000, false), 1), 'dim');
-    case 'Carry': return twoSides(T('车队纸面分量'), '+6.0');
+    case 'Carry': return twoSides(T('车队胜率贡献'), '+6.0');
     case 'Why': return settled ? gap(26) : `<div class="mb up"><span class="l why">${F('敌方 {} 沉了', T('大和'))}</span><span>+12%</span></div>`;
   }
   return '';
 }
 function drawMini() {
   const head = settled
-    ? `<div class="mb head even"><span class="big">68%</span><span>${T('已结束')}</span><span class="lock">🔓 ${T('还原')}</span></div>`
-    : `<div class="mb head"><span class="big">62%</span><span>${T('小优')}</span><span class="lock">🔓 ${T('还原')}</span></div>`;
+    ? `<div class="mb head even"><span class="big">68%</span><span>${T('已结束')}</span><span class="lock">× 🔓</span></div>`
+    : `<div class="mb head"><span class="big">62%</span><span>${T('小优')}</span><span class="lock">× 🔓</span></div>`;
   $('minicard').innerHTML = head + state.mini.map(miniBand).join('');
+  const [back, front, dark] = layers(state.mini_opacity);
+  $('minicard').style.setProperty('--back', back);
+  $('minicard').style.setProperty('--front', front);
+  $('minicard').style.setProperty('--dark', dark);
+  $('opacity').value = state.mini_opacity;
+  $('opacitysay').textContent = state.mini_opacity + '%';
   for (const b of $('miniphase').children) b.classList.toggle('on', +b.dataset.v === +settled);
   $('minihint').textContent = T(settled ? '结算后：伤害换成录像里的准数，去掉「+」，颜色重新判' : '对局中：数字是编的，只看排法');
   let o = `<div class="pos fixed">${T('胜率 · 评价 · 锁（固定在最上面）')}</div>`;
@@ -892,9 +918,9 @@ function drawMini() {
     o += `<div class="pos" draggable="true" data-pos="${i}" title="${BAND[k][3]}"><span class="no">${i + 1}</span>${BAND[k][1]}`
       + `<button class="x" data-unband="${i}" aria-label="${F('去掉{}', BAND[k][1])}">×</button></div>`;
   });
-  if (state.mini.length < 6) o += `<div class="pos end" data-pos="${state.mini.length}">${T(state.mini.length ? '拖到这里放在最下面' : '还没选，小窗只剩最上面一条')}</div>`;
+  if (state.mini.length < 7) o += `<div class="pos end" data-pos="${state.mini.length}">${T(state.mini.length ? '拖到这里放在最下面' : '还没选，小窗只剩最上面一条')}</div>`;
   $('order').innerHTML = o;
-  const full = state.mini.length >= 6;
+  const full = state.mini.length >= 7;
   let l = '', group = '';
   for (const [k, name, g, desc] of BANDS) {
     if (g !== group) { l += `<div class="group">${g}</div>`; group = g; }
@@ -910,7 +936,7 @@ function drawMini() {
 function place(k, to) {
   const at = state.mini.indexOf(k);
   if (at >= 0) { state.mini.splice(at, 1); if (at < to) to--; }
-  else if (state.mini.length >= 6) return;
+  else if (state.mini.length >= 7) return;
   state.mini.splice(Math.min(to, state.mini.length), 0, k);
   draw();
 }
@@ -992,15 +1018,17 @@ $('phase').onclick = e => { const v = e.target.dataset.v; if (v !== undefined) {
 // 恢复默认 puts back the tab on show only; on 开打后, the battle's six only, as those of before again
 $('reset').onclick = () => {
   const d = fresh();
-  if (onMini) state.mini = d.mini;
+  if (onMini) { state.mini = d.mini; state.mini_opacity = d.mini_opacity; }
   else if (live) state.figs_live = null;
   else { state.ape = d.ape; state.group = d.group; state.figs = d.figs; }
   draw();
 };
 $('tab').onclick = e => { const v = e.target.dataset.v; if (v !== undefined) { onMini = v === '1'; history.replaceState(null, '', onMini ? '#mini' : '#'); draw(); } };
 $('miniphase').onclick = e => { const v = e.target.dataset.v; if (v !== undefined) { settled = v === '1'; draw(); } };
+$('opacity').oninput = e => { state.mini_opacity = +e.target.value; draw(); };
 
 async function save() {
+  if (!etag) return;
   const text = JSON.stringify(state);
   // none picked for the battle: no figs_live, as a layout.json from before
   const body = JSON.stringify({ ...state, figs_live: state.figs_live || undefined });
@@ -1008,9 +1036,23 @@ async function save() {
   try {
     // the server's key of this run, in the address the app opened (a 403 after a restart: open it again from the app)
     const key = new URLSearchParams(location.search).get('key') || '';
-    const r = await fetch('/layout.json', { method: 'POST', body, headers: { 'Content-Type': 'application/json', 'X-Radar-Key': key } });
-    const got = r.ok ? await r.json() : { error: r.status === 403 ? T('后台重启过，请从海猴通鉴里重新打开这一页') : F('后台没答应（{}）', r.status) };
+    const headers = { 'Content-Type': 'application/json', 'X-Radar-Key': key, 'If-Match': etag };
+    const r = await fetch('/layout.json', { method: 'POST', body, headers });
+    let got;
+    if (r.status === 409) {
+      got = await r.json().catch(() => ({ conflict: true }));
+    } else if (r.ok) {
+      got = await r.json();
+    } else {
+      got = { error: r.status === 403 ? T('后台重启过，请从海猴通鉴里重新打开这一页') : F('后台没答应（{}）', r.status) };
+    }
+    if (r.status === 409 || got.conflict) {
+      say(T('另一个页面刚保存过设置，请刷新后再保存（以免覆盖）'), 'bad');
+      draw0();
+      return;
+    }
     if (got.error) throw new Error(got.error);
+    if (got.etag) etag = got.etag;
     saved = text;
     say(T('已保存，雷达里一秒内换上'), 'ok');
   } catch (err) {
@@ -1018,7 +1060,7 @@ async function save() {
   }
   draw0();
 }
-function draw0() { const dirty = JSON.stringify(state) !== saved; $('save').disabled = !dirty; }
+function draw0() { $('save').disabled = !etag || JSON.stringify(state) === saved; }
 $('save').onclick = save;
 document.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); if (!$('save').disabled) save(); } });
 window.addEventListener('beforeunload', e => { if (JSON.stringify(state) !== saved) e.preventDefault(); });
@@ -1034,13 +1076,18 @@ async function load() {
       // a layout.json from before has no figs_live: the battle shows those of before
       const figsLive = Array.isArray(got.figs_live) ? six(got.figs_live) : null;
       // a layout.json from before the mini panel could be picked has the four of old
-      const mini = Array.isArray(got.mini) ? got.mini.filter(k => BAND[k]).slice(0, 6) : [...DEFAULT.mini];
+      const mini = Array.isArray(got.mini) ? got.mini.filter(k => BAND[k]).slice(0, 7) : [...DEFAULT.mini];
       // a layout.json from before has no group: divisions default to grouped together
       const ape = typeof got.ape === 'boolean' ? got.ape : DEFAULT.ape;
-      state = { ape, group: typeof got.group === 'boolean' ? got.group : true, figs, figs_live: figsLive, mini: [...new Set(mini)] };
+      // no 不透明度 in one from before, and one that is no whole number of 0-100 is none (view.rs any_opacity)
+      const o = got.mini_opacity, opacity = Number.isInteger(o) && o >= 0 && o <= 100 ? o : DEFAULT.mini_opacity;
+      state = { ape, group: typeof got.group === 'boolean' ? got.group : true, figs, figs_live: figsLive, mini: [...new Set(mini)], mini_opacity: opacity };
+      etag = r.headers.get('ETag');
+    } else if (r.status === 204) {
+      etag = r.headers.get('ETag') || '"none"';
     }
   } catch (_) {
-    say(T('读不到现在的布局，先按默认显示'), 'bad');
+    etag = null;
   }
   saved = JSON.stringify(state);
   draw();

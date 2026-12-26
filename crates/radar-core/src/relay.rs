@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Relea
 use std::sync::Mutex;
 use std::time::Duration;
 
-pub use relay_proto::{urgent_window, Answer, UrgentAnswer, UrgentLimit, UrgentPlayer, HEARD_MS, HEDGE_MS, LADDER_FRESH, TASK_GAP, URGENT_WAIT_SECS, URGENT_WINDOW, URGENT_WINDOW_RU};
+pub use relay_proto::{urgent_window, Answer, RecordingSeat, ShipClass, UrgentAnswer, UrgentLimit, UrgentPlayer, HEARD_MS, HEDGE_MS, LADDER_FRESH, STATS_FRESH, TASK_GAP, URGENT_WAIT_SECS, URGENT_WINDOW, URGENT_WINDOW_RU};
 
 /// What the cache said of one account's week (`Relay::recent`).
 #[derive(Debug, Clone, Default)]
@@ -39,6 +39,9 @@ const FAILS: u32 = 3;
 const REST_SECS: u64 = 600;
 /// Most verification tasks taken with one battle's lookup (`Lookup::most_tasks`), whatever the server sends.
 pub const MOST_TASKS: u8 = 4;
+/// Most players pulled in full for the cache after one battle's own lookups (`Lookup::most_pulls`), whatever the server
+/// sends (user, 2026-12-25: "交个客户端4单每人").
+const MOST_PULLS: u8 = 4;
 /// Single verification tasks (a server from before) kept waiting for an idle moment; past this the oldest are dropped.
 const MAX_TASKS: usize = 8;
 /// The most of an answer read from the cache (unzipped): a lookup of 64 accounts with all their ships is about 1.5 MB.
@@ -49,6 +52,8 @@ const MOST_POW_BITS: u32 = 22;
 const MOST_SEED: usize = 128;
 /// The longest key taken from the server (it sends `<id>.<48 hex digits>`).
 const MOST_KEY: usize = 128;
+/// Cap on `relay-key.txt` bytes read from disk: a valid key is at most `MOST_KEY` bytes plus optional whitespace.
+const MAX_KEY_FILE: u64 = 256;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const PACK_LOGICAL_DEADLINE: Duration = Duration::from_secs(55);
@@ -62,23 +67,29 @@ static LATEST: Mutex<Option<String>> = Mutex::new(None);
 pub fn latest() -> Option<String> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
-fn valid_latest(v: &str) -> bool {
+fn latest_key(v: &str) -> Option<([u64; 3], bool, &str)> {
     if v.is_empty() || v.len() > 32 {
-        return false;
+        return None;
     }
     let s = v.strip_prefix('v').unwrap_or(v);
     let (core, pre) = s.split_once('-').map_or((s, None), |(c, p)| (c, Some(p)));
     if pre.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))) {
-        return false;
+        return None;
     }
     let mut parts = core.split('.');
-    let ok_num = |p: Option<&str>| p.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok());
-    ok_num(parts.next()) && ok_num(parts.next()) && ok_num(parts.next()) && parts.next().is_none()
+    let mut next_num = || parts.next().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))?.parse::<u64>().ok();
+    let nums = [next_num()?, next_num()?, next_num()?];
+    parts.next().is_none().then_some((nums, pre.is_none(), pre.unwrap_or("")))
 }
 fn heard_latest(v: Option<String>) {
-    // a version is short and version-shaped; anything else is not one
-    if let Some(v) = v.filter(|v| valid_latest(v)) {
-        *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    // a version is short and version-shaped; keep the highest seen so out-of-order lookups never regress it
+    if let Some(v) = v {
+        if let Some(new_k) = latest_key(&v) {
+            let mut cur = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+            if cur.as_deref().and_then(latest_key).is_none_or(|old_k| new_k > old_k) {
+                *cur = Some(v);
+            }
+        }
     }
 }
 
@@ -93,7 +104,33 @@ pub fn heard_latest_for_test(v: Option<String>) {
 }
 
 fn valid_key(s: &str) -> bool {
-    !s.is_empty() && s.len() <= MOST_KEY && s.contains('.') && s.bytes().all(|b| b.is_ascii_graphic())
+    s.len() <= MOST_KEY
+        && s.bytes().all(|b| b.is_ascii_graphic())
+        && s.split_once('.').is_some_and(|(id, secret)| !id.is_empty() && !secret.is_empty())
+}
+
+fn read_key_file(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    if !crate::own::file(path) {
+        return None;
+    }
+    let f = std::fs::File::open(path).ok()?;
+    if f.metadata().ok().is_some_and(|m| !m.is_file() || m.len() > MAX_KEY_FILE) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_KEY_FILE + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_KEY_FILE {
+        return None;
+    }
+    let raw = String::from_utf8(buf).ok()?;
+    let key = raw.trim();
+    valid_key(key).then(|| key.to_string())
+}
+
+/// Whether `data/relay-key.txt` is a plain file holding a valid relay key.
+pub fn has_key_file(data: &Path) -> bool {
+    read_key_file(&data.join(KEY_FILE)).is_some()
 }
 
 #[cfg(test)]
@@ -190,6 +227,14 @@ pub enum FeedbackSend {
     Network(String),
 }
 
+/// Result of `Relay::fetch_feedback_replies`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepliesFetch {
+    Ok(Vec<crate::feedback::AuthorReply>),
+    Server(u16),
+    Network(String),
+}
+
 #[derive(Debug)]
 struct UrgentReply {
     status: reqwest::StatusCode,
@@ -198,8 +243,16 @@ struct UrgentReply {
     body: Result<Vec<u8>>,
 }
 
+/// All an ask-only client may send (`Relay::ask_only`): for its key, lookups, urgent requests and the online count. The
+/// rest is refused before it leaves, a path added later too until it is listed here.
+#[cfg(feature = "msix")]
+const ASKS: [&str; 5] = ["/v1/challenge", "/v1/hello", "/v1/lookup", "/v1/urgent", "/v1/beat"];
+
 pub struct Relay {
     http: reqwest::Client,
+    /// `ask_only`.
+    #[cfg(feature = "msix")]
+    asks_only: bool,
     tls: Option<(String, bool)>,
     urls: Vec<String>,
     preferred: std::sync::atomic::AtomicUsize,
@@ -278,6 +331,8 @@ impl Relay {
     fn with_http(data: &Path, urls: Vec<String>, http: reqwest::Client, tls: Option<(String, bool)>) -> Result<Self> {
         Ok(Self {
             http,
+            #[cfg(feature = "msix")]
+            asks_only: false,
             tls,
             urls,
             preferred: std::sync::atomic::AtomicUsize::new(0),
@@ -302,6 +357,22 @@ impl Relay {
             #[cfg(test)]
             after_build_delay: Mutex::new(None),
         })
+    }
+
+    /// played or was asked to check goes up. What the user writes to the author (`post_feedback`) still does.
+    #[cfg(feature = "msix")]
+    pub fn ask_only(self) -> Self {
+        Self { asks_only: true, ..self }
+    }
+
+    #[cfg(feature = "msix")]
+    pub fn is_ask_only(&self) -> bool {
+        self.asks_only
+    }
+
+    #[cfg(not(feature = "msix"))]
+    pub const fn is_ask_only(&self) -> bool {
+        false
     }
 
     /// Registers ahead of the first battle so its lookup does not wait for proof of work.
@@ -398,6 +469,10 @@ impl Relay {
         deadline: Option<tokio::time::Instant>,
         urgent_window: Option<(Region, u64, u64)>,
     ) -> Result<reqwest::Response> {
+        #[cfg(feature = "msix")]
+        if self.asks_only && !ASKS.contains(&path) {
+            bail!("an ask-only client sends nothing to {path}");
+        }
         let gz = body.as_deref().map(gzip).transpose()?;
         let mut last = None;
         let start = self.preferred.load(Relaxed) % self.urls.len().max(1);
@@ -516,7 +591,7 @@ impl Relay {
         if let Some(k) = held.as_ref() {
             return Ok((k.clone(), false));
         }
-        if let Some(k) = std::fs::read_to_string(&self.key_file).ok().map(|s| s.trim().to_string()).filter(|s| valid_key(s)) {
+        if let Some(k) = read_key_file(&self.key_file) {
             *held = Some(k.clone());
             return Ok((k, false));
         }
@@ -555,6 +630,17 @@ impl Relay {
 
     async fn key(&self) -> Result<String> {
         self.ensure_key().await.map(|(k, _)| k)
+    }
+
+    /// Returns this install's already-registered key from memory or disk without ever running PoW registration.
+    async fn existing_key(&self) -> Option<String> {
+        let mut held = self.key.lock().await;
+        if let Some(k) = held.as_deref().filter(|s| valid_key(s)) {
+            return Some(k.to_string());
+        }
+        let k = read_key_file(&self.key_file)?;
+        *held = Some(k.clone());
+        Some(k)
     }
 
     /// Drops the key the server refused (401), unless a request that saw the same 401 has registered a new one already.
@@ -624,12 +710,13 @@ impl Relay {
     /// tasks of `region` are kept, `MOST_TASKS` at most; a single `Answer::task` (a server from before) waits for `work`
     /// between battles.
     pub async fn lookup(&self, region: Region, accounts: Vec<u64>, clans_of: Vec<u64>, ladders: Vec<u64>, most_tasks: u8) -> Option<Answer> {
-        self.lookup_heard(region, accounts, clans_of, ladders, most_tasks, None).await
+        self.lookup_heard(region, accounts, clans_of, ladders, most_tasks, None, None).await
     }
 
     /// `lookup`; with `heard`, the answer is asked for streamed and `heard` fires as soon as the server says it has the
     /// list (`Received`), before it answers.
-    pub async fn lookup_heard(&self, region: Region, mut accounts: Vec<u64>, mut clans_of: Vec<u64>, mut ladders: Vec<u64>, most_tasks: u8, heard: Option<tokio::sync::oneshot::Sender<()>>) -> Option<Answer> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lookup_heard(&self, region: Region, mut accounts: Vec<u64>, mut clans_of: Vec<u64>, mut ladders: Vec<u64>, most_tasks: u8, heard: Option<tokio::sync::oneshot::Sender<()>>, pov: Option<RecordingSeat>) -> Option<Answer> {
         if self.resting() || (accounts.is_empty() && clans_of.is_empty() && ladders.is_empty()) {
             return None;
         }
@@ -637,8 +724,10 @@ impl Relay {
         clans_of.truncate(MOST_IDS);
         ladders.truncate(MOST_IDS);
         // only the battle's lookup takes tasks (the old single one too, from a server from before)
-        let most_tasks = most_tasks.min(MOST_TASKS);
-        let q = Lookup { region: region.code().into(), accounts, clans_of, ladders, help: most_tasks > 0, recent: vec![], most_tasks, stream: heard.is_some() };
+        let most_tasks = if self.is_ask_only() { 0 } else { most_tasks.min(MOST_TASKS) };
+        let pov = pov.filter(|seat| accounts.contains(&seat.id) && relay_proto::wg_realm(seat.id) == Some(region.code()));
+        let most_pulls = if most_tasks > 0 { MOST_PULLS } else { 0 };
+        let q = Lookup { pov, region: region.code().into(), accounts, clans_of, ladders, help: most_tasks > 0, recent: vec![], most_tasks, most_pulls, stream: heard.is_some() };
         let r = match heard {
             Some(heard) => self.lookup_streamed(&q, heard).await,
             None => self.call::<_, Answer>("/v1/lookup", &q).await.and_then(|a| a.context("empty answer")),
@@ -646,6 +735,7 @@ impl Relay {
         self.outcome(&r);
         let mut a = r.map_err(|e| eprintln!("共享缓存没回: {e:#}")).ok()?;
         a.region = region_code(region.code());
+        a.scope_self_prior(&q.region, &q.accounts, q.pov);
         heard_latest(a.latest.take());
         // the old single task, from a server that sends no batch: between battles
         if let Some(t) = a.task.take().filter(|t| most_tasks > 0 && a.tasks.is_empty() && t.region == region.code() && t.account > 0) {
@@ -658,6 +748,8 @@ impl Relay {
         }
         a.tasks.retain(|t| t.region == region.code() && t.account > 0);
         a.tasks.truncate(most_tasks.into());
+        a.pulls.retain(|id| relay_proto::check::valid_account_id(*id));
+        a.pulls.truncate(most_pulls.into());
         Some(a)
     }
 
@@ -890,7 +982,7 @@ impl Relay {
 
     /// Yuyuko's answer for `id`, which the cache asked for (`Heard::ticket`), slimmed to what it reads.
     pub async fn upload_yuyuko(&self, ticket: &str, id: u64, answer: &serde_json::Value) {
-        if self.resting() {
+        if self.is_ask_only() || self.resting() {
             return;
         }
         let u = Upload { ticket: ticket.into(), yuyuko: vec![(id, yuyuko_slim(answer))], ..Default::default() };
@@ -902,7 +994,7 @@ impl Relay {
     /// What this battle fetched itself, for the ids the ticket covers.
     pub async fn upload(&self, ticket: &str, stats: Vec<(u64, Stats)>, clans: Vec<(u64, PlayerClan)>, deltas: Vec<relay_proto::ShipDelta>) {
         let clans: Vec<_> = clans.into_iter().filter(|(_, c)| client_clan_sound(c)).collect();
-        if (stats.is_empty() && clans.is_empty() && deltas.is_empty()) || self.resting() {
+        if (stats.is_empty() && clans.is_empty() && deltas.is_empty()) || self.is_ask_only() || self.resting() {
             return;
         }
         let n = stats.len() + clans.len() + deltas.len();
@@ -913,25 +1005,42 @@ impl Relay {
         }
     }
 
-    /// it go. It brings how the calls to the server went since the last beat taken (「连接延迟」). True when taken.
-    pub async fn beat(&self, region: Option<Region>, version: &str) -> bool {
+    /// only where the user lets it go. It brings how the calls to the server went since the last beat taken
+    /// (「连接延迟」). True when taken.
+    pub async fn beat(&self, region: Option<Region>, version: &str, lang: Option<&str>) -> bool {
         if self.resting() {
             return false;
         }
         let (calls, upto) = relay_calls::hour();
-        let r = self.call::<_, ()>("/v1/beat", &Beat { region: region.map(|r| r.code().into()), version: Some(version.into()), calls }).await;
+        let r = self.call::<_, ()>("/v1/beat", &Beat { region: region.map(|r| r.code().into()), version: Some(version.into()), lang: lang.map(Into::into), calls }).await;
         if r.is_ok() {
             relay_calls::sent(upto);
         }
         r.map_err(|e| eprintln!("在线统计没发出去: {e:#}")).is_ok()
     }
 
-    pub async fn register(&self, battle: Register) {
-        if self.resting() {
+    /// random one, what the server says of each of the roster, in log odds for his own side, when it says anything
+    pub async fn register(&self, register: Register, hidden: Option<Vec<u64>>) -> Option<Vec<f64>> {
+        if self.is_ask_only() || self.resting() {
+            return None;
+        }
+        let n = register.roster.len();
+        match self.call::<_, relay_proto::Registered>("/v1/battle", &relay_proto::Starting { register, hidden }).await {
+            Ok(r) => r.and_then(|r| r.each(n)),
+            Err(e) => {
+                eprintln!("开局登记没发出去: {e:#}");
+                None
+            }
+        }
+    }
+
+    /// How a random battle this computer registered has settled (`upload::settled`). Once: what is lost comes with the pack.
+    pub async fn put_result(&self, settled: relay_proto::Settled) {
+        if self.is_ask_only() || self.resting() {
             return;
         }
-        if let Err(e) = self.call::<_, ()>("/v1/battle", &battle).await {
-            eprintln!("开局登记没发出去: {e:#}");
+        if let Err(e) = self.call::<_, ()>("/v1/result", &settled).await {
+            eprintln!("结算没发出去: {e:#}");
         }
     }
 
@@ -952,6 +1061,9 @@ impl Relay {
     }
 
     async fn put_bytes(&self, path: &str, fingerprint: &str, start: u64, bytes: Vec<u8>, timeout: Duration) -> Result<(u16, bool)> {
+        if self.is_ask_only() {
+            bail!("an ask-only client sends nothing to {path}");
+        }
         let _gate = self.pack_gate.acquire().await.ok();
         if self.pack_resting() {
             bail!("pack uploads are resting");
@@ -1174,6 +1286,68 @@ impl Relay {
                 let msg = e.to_string();
                 self.outcome(&Err::<(), _>(e));
                 FeedbackSend::Network(msg)
+            }
+        }
+    }
+
+    /// Uses an existing key only: missing keys skip without PoW registration, and a 401 forgets the
+    /// stale key without registering a new empty one.
+    pub async fn fetch_feedback_replies(&self) -> RepliesFetch {
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            replies: Vec<crate::feedback::AuthorReply>,
+        }
+        let Some(key) = self.existing_key().await else {
+            return RepliesFetch::Ok(Vec::new());
+        };
+        let get_once = |key: String| async move {
+            let mut last = None;
+            for base in &self.urls {
+                let req = self
+                    .http
+                    .get(format!("{base}/v1/feedback/replies"))
+                    .bearer_auth(&key)
+                    .timeout(Duration::from_secs(15));
+                match req.send().await {
+                    Ok(r) => {
+                        let status = r.status().as_u16();
+                        let bytes = body_capped(r).await?;
+                        return Ok((status, bytes));
+                    }
+                    Err(e) if !e.is_connect() => return Err(e.into()),
+                    Err(e) => last = Some(e),
+                }
+            }
+            Err(last.map_or_else(|| anyhow::anyhow!("no address for the cache"), Into::into))
+        };
+        match get_once(key.clone()).await {
+            Ok((401, _)) => {
+                // Replies are bound to the refused key; registering a fresh key costs PoW and can never hold prior replies.
+                self.forget(&key).await;
+                RepliesFetch::Server(401)
+            }
+            Ok((200, bytes)) => {
+                self.outcome(&Ok(()));
+                match serde_json::from_slice::<Resp>(&bytes) {
+                    Ok(rep) => RepliesFetch::Ok(rep.replies),
+                    Err(_) => RepliesFetch::Server(200),
+                }
+            }
+            // Isolated from the shared stats breaker just like POST /v1/feedback.
+            Ok((429, _)) => RepliesFetch::Server(429),
+            Ok((403, _)) => {
+                self.rest();
+                RepliesFetch::Server(403)
+            }
+            Ok((code, _)) => {
+                let res: Result<()> = if code < 500 && code != 408 { Ok(()) } else { Err(anyhow::anyhow!("HTTP {code}")) };
+                self.outcome(&res);
+                RepliesFetch::Server(code)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.outcome(&Err::<(), _>(e));
+                RepliesFetch::Network(msg)
             }
         }
     }
@@ -1687,6 +1861,7 @@ mod tests {
 
     #[test]
     fn recent_retains_month_deep_and_per_ship_pr() {
+        if radar_model_sys::is_stub() { return; }
         let d = 86_400;
         let expected: crate::expected::ExpectedMap = [
             ("1".to_string(), crate::expected::Expected { damage: 50_000.0, frags: 1.0, win_rate: 50.0 }),
@@ -1786,6 +1961,7 @@ mod tests {
 
     #[test]
     fn r5_c7_week_rejects_implausible_pvp_and_ship_stats() {
+        if radar_model_sys::is_stub() { return; }
         let d = 86_400;
         let expected: crate::expected::ExpectedMap = [
             ("1".to_string(), crate::expected::Expected { damage: 50_000.0, frags: 1.0, win_rate: 50.0 }),
@@ -1870,7 +2046,7 @@ mod tests {
             let shown = round(&second, &[RawPlayer { account_id: Some(id.to_string()), ..RawPlayer::new("x") }], Options::default());
             assert_eq!((shown.fresh.len(), shown.shown.len()), (0, 1));
             // the online count: one install names its server, the other does not
-            assert!(a.beat(Some(Region::Asia), "0.1.12").await && b.beat(None, "0.1.12").await);
+            assert!(a.beat(Some(Region::Asia), "0.1.12", Some("en")).await && b.beat(None, "0.1.12", None).await);
         });
     }
 
@@ -2049,11 +2225,11 @@ mod tests {
     #[test]
     fn urgent_players_skips_foreign_wg_accounts() {
         let mut asia = RawPlayer::new("AsiaMate");
-        asia.account_id = Some("2007854337".into());
+        asia.account_id = Some("2000000901".into());
         asia.status = Status::Unavailable;
 
         let mut eu = RawPlayer::new("Player_001");
-        eu.account_id = Some("749059438".into());
+        eu.account_id = Some("500000902".into());
         eu.status = Status::Unavailable;
 
         let mut cn = RawPlayer::new("CnMate");
@@ -2070,7 +2246,7 @@ mod tests {
 
         let asked = urgent_players(Region::Asia, &[asia, eu, cn, ru, overflow]);
         assert_eq!(asked.len(), 1);
-        assert_eq!((asked[0].0, asked[0].1.id), (0, Some(2_007_854_337)));
+        assert_eq!((asked[0].0, asked[0].1.id), (0, Some(2_000_000_901)));
     }
 
     #[tokio::test]
@@ -2188,13 +2364,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// How long a stand-in server serves in all: five times the longest answer delay a test waits out (12 s), so that
+    /// a loaded machine does not reach it.
+    const STAND_IN_LIMIT: Duration = Duration::from_secs(60);
+
+    /// Runs a stand-in server's `serve`, which counts each whole request into `arrived`; past `limit` it panics, so a
+    /// test joining the server fails instead of waiting for ever for a client that never comes.
+    async fn serve_within<T>(limit: Duration, expected: usize, arrived: Arc<AtomicU64>, serve: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(limit, serve)
+            .await
+            .unwrap_or_else(|_| panic!("the stand-in server gave up after {limit:?}: {} of {expected} expected requests had arrived", arrived.load(Relaxed)))
+    }
+
     /// A plain-HTTP stand-in for the cache: answers each connection with the next of `answers` (status line, body,
     /// delay before answering) and hands each request's path and unzipped body back.
     async fn stand_in(answers: Vec<(&'static str, String, Duration)>) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {
+        stand_in_for(STAND_IN_LIMIT, answers).await
+    }
+
+    async fn stand_in_for(limit: Duration, answers: Vec<(&'static str, String, Duration)>) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
+        let (expected, arrived) = (answers.len(), Arc::new(AtomicU64::new(0)));
+        let count = arrived.clone();
+        let srv = tokio::spawn(serve_within(limit, expected, arrived, async move {
             let mut got = Vec::new();
             for (status, body, delay) in answers {
                 let (mut s, _) = listener.accept().await.unwrap();
@@ -2202,6 +2396,7 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let head_end = loop {
                     let n = s.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "the client closed before its whole request head had arrived");
                     req.extend_from_slice(&buf[..n]);
                     if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
                         break at + 4;
@@ -2211,6 +2406,7 @@ mod tests {
                 let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
                 while req.len() < head_end + len {
                     let n = s.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "the client closed before its whole request body had arrived");
                     req.extend_from_slice(&buf[..n]);
                 }
                 let mut plain = Vec::new();
@@ -2218,14 +2414,23 @@ mod tests {
                     std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&req[head_end..head_end + len]), &mut plain).unwrap();
                 }
                 got.push((head.split_whitespace().nth(1).unwrap_or_default().to_string(), plain));
+                count.fetch_add(1, Relaxed);
                 tokio::time::sleep(delay).await;
                 let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 // a client that stops reading (the size cap) may close first
                 drop(s.write_all(resp.as_bytes()).await);
             }
             got
-        });
+        }));
         (addr, srv)
+    }
+
+    /// With no client the stand-in server gives up, and the test that joins it hears so. It makes no connection of its
+    #[tokio::test]
+    async fn a_stand_in_server_nobody_asks_gives_up_and_says_so() {
+        let (_addr, srv) = stand_in_for(Duration::from_millis(50), vec![("200 OK", String::new(), Duration::ZERO); 2]).await;
+        let said = srv.await.unwrap_err().to_string();
+        assert!(said.contains("gave up after 50ms: 0 of 2 expected requests had arrived"), "{said}");
     }
 
     fn relay_at(addr: std::net::SocketAddr, name: &str) -> (Relay, PathBuf) {
@@ -2235,6 +2440,40 @@ mod tests {
         std::fs::write(dir.join(PLACE_FILE), serde_json::to_vec(&Place { urls: vec![format!("http://{addr}")], ca: String::new(), issued: 1, public: false }).unwrap()).unwrap();
         std::fs::write(dir.join(KEY_FILE), "1.secret\n").unwrap();
         (Relay::new_plain_for_test(&dir).unwrap(), dir)
+    }
+
+    /// does, by any of the ways up, nor a path nobody listed in `ASKS`.
+    #[cfg(feature = "msix")]
+    #[tokio::test]
+    async fn an_ask_only_client_asks_and_sends_nothing_up() {
+        let task = serde_json::json!({"id": 1, "region": "asia", "account": 9, "what": "stats"});
+        let answer = serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": "t1", "task": task, "tasks": [task], "recent_none": [7]}).to_string();
+        let urgent = serde_json::json!({"unsupported": false, "accounts": [], "names": {}}).to_string();
+        let (addr, srv) = stand_in([answer.clone(), answer, urgent, "null".into()].map(|b| ("200 OK", b, Duration::ZERO)).into()).await;
+        let (relay, dir) = relay_at(addr, "ask-only");
+        let relay = relay.ask_only();
+        let a = relay.lookup(Region::Asia, vec![7], vec![], vec![], MOST_TASKS).await.unwrap();
+        assert!(a.tasks.is_empty() && a.pulls.is_empty() && !relay.has_task(), "it takes no checks or pulls, sent or not");
+        let ticket = relay.recent(Region::Asia, 7).await.and_then(|h| h.ticket).unwrap();
+        // every way up, while the server would still take three more requests
+        let c = Combat { battles: 10, ..Default::default() };
+        relay.upload(&ticket, vec![(7, Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]) })], vec![], vec![]).await;
+        relay.upload_yuyuko(&ticket, 7, &serde_json::json!({"code": 200})).await;
+        assert!(relay.register(Register::default(), Some(vec![7])).await.is_none());
+        relay.put_result(relay_proto::Settled { battle: "f".into(), start: 1, region: "asia".into(), arena: 1, at: 1, won: 0, players: vec![] }).await;
+        assert!(relay.report(1, Found::Failed).await.is_err());
+        for path in ["/v1/pack", "/v1/again", "/v1/pack/research1"] {
+            assert!(relay.put_bytes(path, "f", 1, vec![1], Duration::from_secs(5)).await.is_err());
+        }
+        assert!(relay.call::<_, ()>("/v1/added-later", &1).await.is_err());
+        assert!(!relay.resting() && !relay.pack_resting(), "a refusal of its own is no failure of the server's");
+        assert!(matches!(relay.urgent(Region::Asia, vec![UrgentPlayer { id: Some(7), name: None, reason: "timeout".into() }]).await, UrgentOutcome::Answer(_)));
+        assert!(relay.beat(None, "0.1.17", Some("zh")).await);
+        let got = srv.await.unwrap();
+        assert_eq!(got.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["/v1/lookup", "/v1/lookup", "/v1/urgent", "/v1/beat"]);
+        let asked: serde_json::Value = serde_json::from_slice(&got[0].1).unwrap();
+        assert_eq!((&asked["help"], &asked["most_tasks"]), (&false.into(), &0.into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A streamed lookup hears `Received` before the answer comes; any region asks; a server from before (one JSON)
@@ -2259,7 +2498,7 @@ mod tests {
         let (relay, dir) = relay_at(addr, "streamed");
         let (tx, rx) = tokio::sync::oneshot::channel();
         let started = std::time::Instant::now();
-        let ask = tokio::spawn(async move { relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx)).await });
+        let ask = tokio::spawn(async move { relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None).await });
         rx.await.expect("Received was not heard");
         assert!(started.elapsed() < Duration::from_millis(400), "heard only with the answer");
         let a = ask.await.unwrap().expect("the answer");
@@ -2270,7 +2509,7 @@ mod tests {
         let (addr, srv) = stand_in(vec![("200 OK", answer, Duration::ZERO)]).await;
         let (relay, dir2) = relay_at(addr, "streamed-old");
         let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Ru, vec![7], vec![], vec![], 0, Some(tx)).await.is_some());
+        assert!(relay.lookup_heard(Region::Ru, vec![7], vec![], vec![], 0, Some(tx), None).await.is_some());
         assert!(rx.await.is_err());
         let sent: serde_json::Value = serde_json::from_slice(&srv.await.unwrap()[0].1).unwrap();
         assert_eq!((sent["region"].as_str(), sent["stream"].as_bool()), (Some("ru"), Some(true)));
@@ -2312,11 +2551,11 @@ mod tests {
 
         let (relay, dir) = relay_at(addr, "r2-c3-streamed-calls");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx)).await.is_some());
+        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None).await.is_some());
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx)).await.is_none());
+        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None).await.is_none());
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx)).await.is_none());
+        assert!(relay.lookup_heard(Region::Eu, vec![7], vec![], vec![], 0, Some(tx), None).await.is_none());
         srv.await.unwrap();
 
         let (tallies, upto) = relay_calls::hour();
@@ -2362,11 +2601,11 @@ mod tests {
         let (relay, dir) = relay_at(addr, "r2-c4-shown-for");
         let players = vec![mk_player(1), mk_player(2), mk_player(3)];
 
-        let cn_got = relay.lookup_heard(Region::Cn, vec![1, 2, 3], vec![], vec![], 0, None).await.unwrap();
+        let cn_got = relay.lookup_heard(Region::Cn, vec![1, 2, 3], vec![], vec![], 0, None, None).await.unwrap();
         let cn_round = round(&cn_got, &players, Options::default());
         assert_eq!(cn_round.shown.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 1]);
 
-        let asia_got = relay.lookup_heard(Region::Asia, vec![1, 2, 3], vec![], vec![], 0, None).await.unwrap();
+        let asia_got = relay.lookup_heard(Region::Asia, vec![1, 2, 3], vec![], vec![], 0, None, None).await.unwrap();
         let asia_round = round(&asia_got, &players, Options::default());
         assert_eq!(asia_round.shown.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0]);
 
@@ -2439,8 +2678,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let (relay, dir) = relay_at(addr, "timed-beat");
-        assert!(relay.beat(Some(Region::Asia), "0.1.15").await);
+        assert!(relay.beat(Some(Region::Asia), "0.1.15", Some("tw")).await);
         let beat: Beat = serde_json::from_slice(&beats.recv().await.unwrap()).unwrap();
+        assert_eq!((beat.version.as_deref(), beat.lang.as_deref()), (Some("0.1.15"), Some("tw")), "{beat:?}");
         let lookup = beat.calls.iter().find(|t| t.kind == "lookup").unwrap_or_else(|| panic!("{beat:?}"));
         assert_eq!((lookup.calls, lookup.refused, lookup.failed, lookup.timed_out), (4, 1, 1, 0), "{lookup:?}");
         // the slow answer; Windows also takes some 2 s to be refused by a closed port, Linux none
@@ -2448,7 +2688,7 @@ mod tests {
         assert!(lookup.max_ms as u64 > HEDGE_MS && lookup.p50_ms < 500, "{lookup:?}");
         assert!(beat.calls.iter().all(CallTally::sound), "{beat:?}");
         // the next beat brings the first beat's own call, not the lookups again
-        assert!(relay.beat(Some(Region::Asia), "0.1.15").await);
+        assert!(relay.beat(Some(Region::Asia), "0.1.15", None).await);
         let beat: Beat = serde_json::from_slice(&beats.recv().await.unwrap()).unwrap();
         assert_eq!(beat.calls.iter().map(|t| (t.kind.as_str(), t.calls)).collect::<Vec<_>>(), [("beat", 1)], "{beat:?}");
         srv.abort();
@@ -2502,6 +2742,13 @@ mod tests {
         assert!(a.latest.is_none() && latest().as_deref() == Some("0.1.14"));
         relay.lookup(Region::Asia, vec![7], vec![], vec![], 0).await.unwrap();
         assert_eq!(latest().as_deref(), Some("0.1.14"));
+        // an older or equal hint arriving out of order must not regress the stored version; a newer one advances it
+        heard_latest(Some("0.1.13".into()));
+        assert_eq!(latest().as_deref(), Some("0.1.14"));
+        heard_latest(Some("0.1.16".into()));
+        assert_eq!(latest().as_deref(), Some("0.1.16"));
+        heard_latest(Some("0.1.15".into()));
+        assert_eq!(latest().as_deref(), Some("0.1.16"));
         set_latest_for_test(None);
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2531,7 +2778,7 @@ mod tests {
         assert_eq!(latest().as_deref(), Some("v0.1.15"));
 
         heard_latest(Some("0.1.15".into()));
-        assert_eq!(latest().as_deref(), Some("0.1.15"));
+        assert_eq!(latest().as_deref(), Some("v0.1.15"));
 
         // Invalid subsequent values (length, non-semver, or disallowed characters) must not overwrite a previously accepted hint.
         for bad in [
@@ -2554,10 +2801,10 @@ mod tests {
             heard_latest(Some(bad));
         }
         heard_latest(None);
-        assert_eq!(latest().as_deref(), Some("0.1.15"));
+        assert_eq!(latest().as_deref(), Some("v0.1.15"));
 
         heard_latest(Some("0.1.15-rc.1+build_2".into()));
-        assert_eq!(latest().as_deref(), Some("0.1.15-rc.1+build_2"));
+        assert_eq!(latest().as_deref(), Some("v0.1.15"));
 
         set_latest_for_test(None);
     }
@@ -2566,7 +2813,7 @@ mod tests {
     async fn a_battle_lookup_asks_for_four_tasks_and_keeps_four_of_its_region_at_most() {
         // a server sending seven batched tasks, two of another region, and the old single one too
         let tasks: Vec<_> = (1..=7).map(|i| task(i, if i == 2 || i == 5 { "eu" } else { "asia" }, "stats")).collect();
-        let body = serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": null, "task": task(9, "asia", "clan"), "tasks": tasks}).to_string();
+        let body = serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": null, "task": task(9, "asia", "clan"), "tasks": tasks, "pulls": [0, 1, 2, 3, 4, 5]}).to_string();
         // a server from before: the single task only, of this region or another
         let old = |region: &str| serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": null, "task": task(8, region, "stats")}).to_string();
         let mut answers = vec![("200 OK", body.clone(), Duration::ZERO), ("200 OK", body, Duration::ZERO), ("200 OK", old("eu"), Duration::ZERO)];
@@ -2578,9 +2825,10 @@ mod tests {
         assert_eq!(kept, vec![(1, "asia"), (3, "asia"), (4, "asia"), (6, "asia")]);
         // a single task beside a batch is not taken as a fifth
         assert!(a.task.is_none() && !relay.has_task());
+        assert_eq!(a.pulls, [1, 2, 3, 4], "four players to pull at most, none of them nobody");
         // a lookup that takes none (the clans' ladders, a replay's import) keeps none, whatever comes
         let a = relay.lookup(Region::Asia, vec![7], vec![], vec![], 0).await.unwrap();
-        assert!(a.tasks.is_empty() && a.task.is_none() && !relay.has_task());
+        assert!(a.tasks.is_empty() && a.pulls.is_empty() && a.task.is_none() && !relay.has_task());
         // the old single task waits for the gap between battles, as before: of this region only, MAX_TASKS queued at most
         relay.lookup(Region::Asia, vec![7], vec![], vec![], MOST_TASKS).await.unwrap();
         assert!(!relay.has_task());
@@ -3963,10 +4211,10 @@ mod tests {
                     relay.upload("ticket", vec![(7, Stats::default())], vec![], vec![]).await;
                 }
                 "beat" => {
-                    assert!(!relay.beat(Some(Region::Asia), "0.1.13").await);
+                    assert!(!relay.beat(Some(Region::Asia), "0.1.13", None).await);
                 }
                 "register" => {
-                    relay.register(Register { battle: "fp".into(), start: 1, mode: "pvp".into(), region: "asia".into(), account: 1001, roster: vec![(1001, 501)] }).await;
+                    relay.register(Register { battle: "fp".into(), start: 1, mode: "pvp".into(), region: "asia".into(), account: 1001, roster: vec![(1001, 501)] }, None).await;
                 }
                 "report" => {
                     assert!(relay.report(1, Found::Clan(None)).await.is_err());
@@ -3997,6 +4245,7 @@ mod tests {
         p4.account_id = Some("4".into());
 
         let answer = Answer {
+            self_prior: None,
             accounts: vec![
                 Hit { id: 1, age: 0, trusted: true, data: sound.clone() },
                 Hit { id: 2, age: 0, trusted: true, data: unsound_wins },
@@ -4009,6 +4258,7 @@ mod tests {
             task: None,
             latest: None,
             tasks: vec![],
+            pulls: vec![],
             recent: vec![],
             recent_none: vec![],
             recent_empty: vec![],
@@ -4230,7 +4480,9 @@ mod tests {
         async fn stand_in_raw(answers: Vec<(&'static str, &'static str)>) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let srv = tokio::spawn(async move {
+            let (expected, arrived) = (answers.len(), Arc::new(AtomicU64::new(0)));
+            let count = arrived.clone();
+            let srv = tokio::spawn(serve_within(STAND_IN_LIMIT, expected, arrived, async move {
                 let mut got = Vec::new();
                 for (status, body) in answers {
                     let (mut s, _) = listener.accept().await.unwrap();
@@ -4238,6 +4490,7 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let head_end = loop {
                         let n = s.read(&mut buf).await.unwrap();
+                        assert_ne!(n, 0, "the client closed before its whole request head had arrived");
                         req.extend_from_slice(&buf[..n]);
                         if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
                             break at + 4;
@@ -4247,15 +4500,17 @@ mod tests {
                     let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
                     while req.len() < head_end + len {
                         let n = s.read(&mut buf).await.unwrap();
+                        assert_ne!(n, 0, "the client closed before its whole request body had arrived");
                         req.extend_from_slice(&buf[..n]);
                     }
                     let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
                     got.push((path, req[head_end..head_end + len].to_vec()));
+                    count.fetch_add(1, Relaxed);
                     let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     s.write_all(reply.as_bytes()).await.unwrap();
                 }
                 got
-            });
+            }));
             (addr, srv)
         }
 
@@ -4415,10 +4670,10 @@ mod tests {
             },
             ships: Ships::from([("1001".into(), Combat { battles: 200, wins: 110, damage: 10_000_000, frags: 175, survived: 80 })]),
         };
-        for (id, s) in [(2_008_067_362, &s1), (2_008_511_299, &s2), (2_004_813_661, &s3)] {
+        for (id, s) in [(2_000_000_970, &s1), (2_000_000_960, &s2), (2_000_000_980, &s3)] {
             assert!(!relay_proto::check::sound(s), "{id} should fail check::sound");
         }
-        [(2_008_067_362, s1), (2_008_511_299, s2), (2_004_813_661, s3)]
+        [(2_000_000_970, s1), (2_000_000_960, s2), (2_000_000_980, s3)]
     }
 
     #[test]
@@ -4837,13 +5092,13 @@ mod tests {
         });
         let account = Account::from_vortex(&zero_json).expect("zero-battle account must parse");
         let stats = Stats { account, ships: Ships::new() };
-        let hit = Hit { id: 2_052_264_044, age: 0, trusted: true, data: stats };
+        let hit = Hit { id: 2_000_000_950, age: 0, trusted: true, data: stats };
         assert!(relay_proto::check::sound(&hit.data));
         assert!(accept_hit(&hit));
 
         let mut players = vec![{
             let mut p = RawPlayer::new("Player_9235170860");
-            p.account_id = Some("2052264044".into());
+            p.account_id = Some("2000000950".into());
             p.status = Status::Unavailable;
             p
         }];
@@ -5456,7 +5711,7 @@ mod tests {
         let (addr, srv) = serve_chunks(vec![first, second]).await;
         let (relay, dir) = relay_at(addr, "stream-cap-total");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        let got = relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx)).await;
+        let got = relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None).await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got.is_none(), "lookup_streamed accepted > MAX_BODY across Received + Answer");
@@ -5469,7 +5724,7 @@ mod tests {
         let (addr, srv) = serve_chunks(vec![long_first, ok_second]).await;
         let (relay, dir) = relay_at(addr, "stream-cap-first");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        let got = relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx)).await;
+        let got = relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None).await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(got.is_none(), "lookup_streamed accepted oversized Received line");
@@ -5511,7 +5766,7 @@ mod tests {
         let (addr, srv) = serve_ndjson(Duration::ZERO, Duration::from_millis(HEDGE_MS + 150)).await;
         let (relay, dir) = relay_at(addr, "late-heard-ok");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx)).await.is_some());
+        assert!(relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None).await.is_some());
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
         let (tallies, _) = relay_calls::hour();
@@ -5523,7 +5778,7 @@ mod tests {
         let (addr, srv) = serve_ndjson(Duration::from_millis(HEDGE_MS + 150), Duration::ZERO).await;
         let (relay, dir) = relay_at(addr, "late-unheard");
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        assert!(relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx)).await.is_some());
+        assert!(relay.lookup_heard(Region::Asia, vec![7], vec![], vec![], 0, Some(tx), None).await.is_some());
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
         let (tallies, _) = relay_calls::hour();
@@ -5852,5 +6107,175 @@ mod tests {
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&got2[1].1).unwrap()["region"], "ru");
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&got2[2].1).unwrap()["region"], "ru");
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn has_key_file_checks_plain_file_format_and_256b_cap() {
+        let dir = std::env::temp_dir().join(format!("radar-relay-has-key-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join(KEY_FILE);
+
+        // Missing file.
+        assert!(!has_key_file(&dir));
+
+        // Invalid contents and files exceeding the 256-byte cap.
+        let too_long_key = format!("1.{}", "a".repeat(MOST_KEY));
+        let padded_over_cap = format!("1.secret\n{}", " ".repeat(MAX_KEY_FILE as usize));
+        let junk_4k = "a".repeat(4096);
+        let bad_cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("whitespace", b"   \r\n\t "),
+            ("no-dot", b"not-a-key\n"),
+            ("empty-secret", b"1.\n"),
+            ("empty-id", b".secret\n"),
+            ("dot-only", b".\n"),
+            ("inner-space", b"1.sec ret\n"),
+            ("nul", b"1.bad\0key"),
+            ("non-utf8", &[0xff, 0xfe]),
+            ("key-over-128", too_long_key.as_bytes()),
+            ("padded-over-256", padded_over_cap.as_bytes()),
+            ("junk-4k", junk_4k.as_bytes()),
+        ];
+        for &(tag, content) in bad_cases {
+            std::fs::write(&key_path, content).unwrap();
+            assert!(!has_key_file(&dir), "{tag} must be rejected");
+        }
+
+        // Exact 256-byte cap with a valid key and trailing whitespace is accepted; 257 bytes is rejected.
+        let exact_256 = format!("1.secret{}", " ".repeat(MAX_KEY_FILE as usize - "1.secret".len()));
+        assert_eq!(exact_256.len(), MAX_KEY_FILE as usize);
+        std::fs::write(&key_path, &exact_256).unwrap();
+        assert!(has_key_file(&dir));
+        let over_257 = format!("{exact_256} ");
+        assert_eq!(over_257.len(), MAX_KEY_FILE as usize + 1);
+        std::fs::write(&key_path, &over_257).unwrap();
+        assert!(!has_key_file(&dir));
+
+        // Normal valid key file.
+        std::fs::write(&key_path, "1.secret\n").unwrap();
+        assert!(has_key_file(&dir));
+        std::fs::remove_file(&key_path).unwrap();
+
+        // Directory is rejected.
+        std::fs::create_dir(&key_path).unwrap();
+        assert!(!has_key_file(&dir));
+        std::fs::remove_dir(&key_path).unwrap();
+
+        // Windows junction is rejected.
+        #[cfg(windows)]
+        {
+            let target = dir.join("outside");
+            std::fs::create_dir(&target).unwrap();
+            crate::own::junction(&key_path, &target).unwrap();
+            assert!(!has_key_file(&dir));
+            let _ = std::fs::remove_dir(&key_path);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_feedback_replies_401_forgets_stale_key_without_pow_registration() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let replies_hits = Arc::new(AtomicUsize::new(0));
+        let challenge_hits = Arc::new(AtomicUsize::new(0));
+        let hello_hits = Arc::new(AtomicUsize::new(0));
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+        let replies_srv = replies_hits.clone();
+        let challenge_srv = challenge_hits.clone();
+        let hello_srv = hello_hits.clone();
+        let auth_srv = seen_auth.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let replies_conn = replies_srv.clone();
+                let challenge_conn = challenge_srv.clone();
+                let hello_conn = hello_srv.clone();
+                let auth_conn = auth_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(at + 4);
+                        }
+                        match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let Some(end) = head_end else { return };
+                    let head = String::from_utf8_lossy(&buf[..end]);
+                    let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                    let auth = head
+                        .lines()
+                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.trim().to_string()));
+                    let (status, body) = match path {
+                        "/v1/feedback/replies" => {
+                            replies_conn.fetch_add(1, Relaxed);
+                            auth_conn.lock().unwrap().push(auth);
+                            ("401 Unauthorized", "")
+                        }
+                        "/v1/challenge" => {
+                            challenge_conn.fetch_add(1, Relaxed);
+                            ("200 OK", r#"{"seed":"0.abc","bits":0}"#)
+                        }
+                        "/v1/hello" => {
+                            hello_conn.fetch_add(1, Relaxed);
+                            ("200 OK", r#"{"key":"2.fresh"}"#)
+                        }
+                        _ => ("404 Not Found", ""),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("radar-relay-replies-401-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(PLACE_FILE),
+            serde_json::to_vec(&Place { urls: vec![format!("http://{addr}")], ca: String::new(), issued: 1, public: false }).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(KEY_FILE), "1.stale\n").unwrap();
+
+        let relay = Relay::new_plain_for_test(&dir).unwrap();
+        assert_eq!(relay.fetch_feedback_replies().await, RepliesFetch::Server(401));
+        assert_eq!(replies_hits.load(Relaxed), 1, "must hit /v1/feedback/replies exactly once");
+        assert_eq!(challenge_hits.load(Relaxed), 0, "401 on replies must never call /v1/challenge");
+        assert_eq!(hello_hits.load(Relaxed), 0, "401 on replies must never call /v1/hello");
+        assert_eq!(*seen_auth.lock().unwrap(), vec![Some("Bearer 1.stale".to_string())]);
+        assert!(relay.key.lock().await.is_none(), "401 must clear cached key in memory");
+        assert!(!dir.join(KEY_FILE).exists(), "401 must forget stale relay-key.txt without writing a new one");
+
+        // Follow-up fetch without a key skips cleanly without contacting the server or creating relay-key.txt.
+        assert_eq!(relay.fetch_feedback_replies().await, RepliesFetch::Ok(Vec::new()));
+        assert_eq!(replies_hits.load(Relaxed), 1);
+        assert_eq!(challenge_hits.load(Relaxed), 0);
+        assert_eq!(hello_hits.load(Relaxed), 0);
+        assert!(!dir.join(KEY_FILE).exists());
+
+        // Oversized (>256B) polluted key file is also rejected without PoW registration.
+        let oversized = format!("1.secret\n{}", " ".repeat(MAX_KEY_FILE as usize));
+        std::fs::write(dir.join(KEY_FILE), &oversized).unwrap();
+        assert_eq!(relay.fetch_feedback_replies().await, RepliesFetch::Ok(Vec::new()));
+        assert_eq!(replies_hits.load(Relaxed), 1);
+        assert_eq!(challenge_hits.load(Relaxed), 0);
+        assert_eq!(hello_hits.load(Relaxed), 0);
+        assert_eq!(std::fs::read_to_string(dir.join(KEY_FILE)).unwrap(), oversized);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

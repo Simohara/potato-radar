@@ -1,9 +1,10 @@
 //! The window edits it (read, change, write back, so an import in between is kept); 导入数据 merges a backup's in;
 //! 导入好友分组 puts the game's contact groups on as tags.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const FILE: &str = "notes.json";
 /// Offered to every player before the user's own (user, 2026-12-17; "骂人的词不用"; "默认标签再加上脏车，白字").
@@ -12,7 +13,9 @@ pub const QUICK: [&str; 8] = ["大佬", "好队友", "海猴", "演员", "坑", 
 pub const TEXT_MAX: usize = 100;
 pub const TAG_MAX: usize = 8;
 
-#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
+static NEXT_REV: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(default)]
 pub struct Notes {
     /// By account id.
@@ -21,6 +24,20 @@ pub struct Notes {
     pub people: BTreeMap<String, Note>,
     /// The tags the user has made (and the game's groups imported), offered after `QUICK`.
     pub custom: Vec<String>,
+    /// The tags offered first, as the user has put them in 标签; None until one is moved, or one of `QUICK` deleted:
+    /// `QUICK`. A tag of `custom` that is not in it comes after.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<String>>,
+    /// Monotonic generation bumped on every mutation/parse so UI caches can invalidate in O(1).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub rev: u64,
+}
+
+impl PartialEq for Notes {
+    fn eq(&self, other: &Self) -> bool {
+        self.people == other.people && self.custom == other.custom && self.order == other.order
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
@@ -53,6 +70,18 @@ pub struct Line {
     /// A Lesta battle's ship: the same id can be another ship there, with Lesta's names.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lesta: bool,
+}
+
+impl Note {
+    /// No two lines quite the same, so that each is found again by itself, whatever the others are by then: the newer
+    /// of two goes a second later. A file read again comes out the same.
+    fn tell_apart(&mut self) {
+        for i in (0..self.lines.len()).rev() {
+            while self.lines[i + 1..].contains(&self.lines[i]) {
+                self.lines[i].at += 1;
+            }
+        }
+    }
 }
 
 /// Where a line is written: the battle on show.
@@ -94,13 +123,23 @@ impl Notes {
             if !text.is_empty() {
                 n.lines.insert(0, Line { at: n.at, text, ..Line::default() });
             }
+            n.tell_apart();
         }
+        notes.bump();
         Ok(notes)
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    fn bump(&mut self) {
+        self.rev = NEXT_REV.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        crate::cache::replace(&dir.join(FILE), serde_json::to_string_pretty(self).map_err(std::io::Error::other)?)
+        crate::cache::replace(&dir.join(FILE), serde_json::to_vec(self).map_err(std::io::Error::other)?)
     }
 
     pub fn get(&self, account: &str) -> Option<&Note> {
@@ -114,9 +153,35 @@ impl Notes {
         all
     }
 
-    /// The tags to offer: the quick ones, then the user's (one he made before it became a quick one, once).
+    /// The tags to offer: in the user's order, or the quick ones; then the user's own not among them.
     pub fn offered(&self) -> impl Iterator<Item = &str> {
-        QUICK.into_iter().chain(self.custom.iter().map(String::as_str).filter(|t| !QUICK.contains(t)))
+        let first: Vec<&str> = self.order.as_ref().map_or_else(|| QUICK.to_vec(), |o| o.iter().map(String::as_str).collect());
+        let rest: Vec<&str> = self.custom.iter().map(String::as_str).filter(|t| !first.contains(t)).collect();
+        first.into_iter().chain(rest)
+    }
+
+    /// The one of his tags that is offered first: what his sticker says. One offered no more only if he has no other.
+    pub fn top_tag<'a>(&'a self, note: &'a Note) -> Option<&'a str> {
+        self.offered().find(|t| note.tags.iter().any(|g| g == t)).or_else(|| note.tags.first().map(String::as_str))
+    }
+
+    /// Offers `tag` right before `before`, or last when that one is not offered (any more).
+    pub fn move_tag(&mut self, tag: &str, before: Option<&str>) {
+        let mut all: Vec<String> = self.offered().map(String::from).collect();
+        let Some(from) = all.iter().position(|t| t == tag) else { return };
+        let tag = all.remove(from);
+        let to = before.and_then(|b| all.iter().position(|t| t == b)).unwrap_or(all.len());
+        all.insert(to, tag);
+        self.order = Some(all);
+        self.bump();
+    }
+
+    /// A tag of the user's own, offered from now on and put on nobody yet. Blank: nothing.
+    pub fn new_tag(&mut self, tag: &str) {
+        let tag = clean(tag, TAG_MAX);
+        if !tag.is_empty() {
+            self.offer(&tag);
+        }
     }
 
     /// The tags shown on him to tick, in this order: the offered ones, then any of his that are neither.
@@ -155,6 +220,7 @@ impl Notes {
     fn offer(&mut self, tag: &str) {
         if !self.offered().any(|t| t == tag) {
             self.custom.push(tag.into());
+            self.bump();
         }
     }
 
@@ -168,17 +234,19 @@ impl Notes {
         self.change(account, name, now, |n| n.lines.insert(0, line));
     }
 
-    /// His line `i` (newest first) said anew; blank takes it away. Its time and battle stay.
-    pub fn edit(&mut self, account: &str, name: &str, i: usize, text: &str, now: u64) {
+    /// His line `old` said anew; blank takes it away. Its time and battle stay. By the line, not its place: the file may
+    /// not have the lines the window showed (a write failed, a backup came in). Not here any more: blank is nothing, and
+    /// what was typed comes in as a line of its own, so it is not lost.
+    pub fn edit(&mut self, account: &str, name: &str, old: &Line, text: &str, now: u64) {
         let text = clean(text, TEXT_MAX);
-        self.change(account, name, now, |n| {
-            if i < n.lines.len() {
-                if text.is_empty() {
-                    n.lines.remove(i);
-                } else {
-                    n.lines[i].text = text;
-                }
-            }
+        let at = self.get(account).and_then(|n| n.lines.iter().position(|l| l == old));
+        if at.is_none() && text.is_empty() {
+            return;
+        }
+        self.change(account, name, now, |n| match at {
+            Some(i) if text.is_empty() => drop(n.lines.remove(i)),
+            Some(i) => n.lines[i].text = text,
+            None => n.lines.insert(n.lines.partition_point(|l| l.at > old.at), Line { text, ..old.clone() }),
         });
     }
 
@@ -186,6 +254,7 @@ impl Notes {
     fn change(&mut self, account: &str, name: &str, now: u64, f: impl FnOnce(&mut Note)) {
         let note = self.people.entry(account.into()).or_default();
         f(note);
+        note.tell_apart();
         if !name.is_empty() {
             note.name = name.into();
         }
@@ -193,17 +262,21 @@ impl Notes {
         if note.tags.is_empty() && note.lines.is_empty() {
             self.people.remove(account);
         }
+        self.bump();
     }
 
     /// Removes a person entirely from 小本本.
     pub fn remove(&mut self, account: &str) {
-        self.people.remove(account);
+        if self.people.remove(account).is_some() {
+            self.bump();
+        }
     }
 
-    /// Drops `tag` from everyone and from `custom`; people left with no tag and no line leave 小本本.
-    /// Returns `(people_who_lost_tag, people_who_left)`.
+    /// Drops `tag` from everyone and offers it no more, a quick one too, until it is made again; people left with no tag
+    /// and no line leave 小本本. Returns `(people_who_lost_tag, people_who_left)`.
     pub fn drop_tag(&mut self, tag: &str) -> (usize, usize) {
         let (mut lost, mut left) = (0, 0);
+        let listed = self.offered().any(|t| t == tag);
         self.people.retain(|_, n| {
             let before = n.tags.len();
             n.tags.retain(|t| t != tag);
@@ -218,13 +291,20 @@ impl Notes {
             !gone
         });
         self.custom.retain(|t| t != tag);
+        if self.offered().any(|t| t == tag) {
+            self.order = Some(self.offered().filter(|t| *t != tag).map(String::from).collect());
+        }
+        if lost > 0 || listed {
+            self.bump();
+        }
         (lost, left)
     }
 
     /// offered from then on. Only adds: one taken off a group in the game keeps the tag until it is taken off here.
     /// Returns how many people changed.
     pub fn import(&mut self, groups: &[Group], now: u64) -> usize {
-        let mut changed = std::collections::BTreeSet::new();
+        let mut changed: HashSet<&str> = HashSet::new();
+        let mut touched = false;
         for g in groups {
             let tag = clean(&g.tag, TAG_MAX);
             if tag.is_empty() {
@@ -232,26 +312,46 @@ impl Notes {
             }
             self.offer(&tag);
             for (account, name) in &g.people {
-                if let Some(n) = self.get(account).filter(|n| n.tags.contains(&tag)) {
-                    // put on before the mod knew the names
-                    if n.name.is_empty() && !name.is_empty() {
-                        self.change(account, name, now, |_| {});
+                if let Some(n) = self.people.get_mut(account) {
+                    if n.tags.contains(&tag) {
+                        // put on before the mod knew the names
+                        if n.name.is_empty() && !name.is_empty() {
+                            n.name = name.clone();
+                            n.at = now;
+                            touched = true;
+                        }
+                        continue;
                     }
-                    continue;
+                    n.tags.push(tag.clone());
+                    if !name.is_empty() {
+                        n.name = name.clone();
+                    }
+                    n.at = now;
+                } else {
+                    self.people.insert(account.clone(), Note { name: name.clone(), tags: vec![tag.clone()], lines: Vec::new(), text: String::new(), at: now });
                 }
-                self.change(account, name, now, |n| n.tags.push(tag.clone()));
-                changed.insert(account.clone());
+                touched = true;
+                changed.insert(account.as_str());
             }
+        }
+        if touched {
+            self.bump();
         }
         changed.len()
     }
 
     /// gain the backup's, his empty name takes the backup's, and its lines that are not here (by time and text) come in,
-    /// in time order. Returns how many people changed, at least 1 when only a tag of the user's own is new (so it is
-    /// written).
+    /// in time order. The tags' order is the backup's only when none was made here. Returns how many people changed, at
+    /// least 1 when only the tags offered did (so it is written).
     pub fn merge(&mut self, theirs: Notes) -> usize {
-        let offered = self.custom.len();
-        for tag in theirs.custom {
+        let (offered, ordered) = (self.custom.len(), self.order.is_some());
+        // before their tags: a quick one deleted there and made again is in their `custom` alone
+        if !ordered {
+            self.order = theirs.order;
+        }
+        // and those worn there: one deleted here would come back on people who are then in no group of 小本本
+        let worn: std::collections::BTreeSet<String> = theirs.people.values().flat_map(|n| n.tags.iter().cloned()).collect();
+        for tag in theirs.custom.into_iter().chain(worn) {
             self.offer(&tag);
         }
         let mut changed = 0;
@@ -281,7 +381,11 @@ impl Notes {
                 changed += 1;
             }
         }
-        changed.max(usize::from(self.custom.len() != offered))
+        let out = changed.max(usize::from(self.custom.len() != offered || self.order.is_some() != ordered));
+        if out > 0 {
+            self.bump();
+        }
+        out
     }
 }
 
@@ -394,14 +498,43 @@ mod tests {
         let back = Notes::parse(&serde_json::to_vec(&l).unwrap()).unwrap();
         assert!(back.get("4").unwrap().lines[0].lesta);
         assert!(!String::from_utf8(serde_json::to_vec(&n).unwrap()).unwrap().contains("lesta"));
-        n.edit("2", "b", 1, "会报点", 30);
+        let line = |n: &Notes, i: usize| n.get("2").unwrap().lines[i].clone();
+        let (newest, oldest) = (line(&n, 0), line(&n, 1));
+        n.edit("2", "b", &oldest, "会报点", 30);
         assert_eq!((n.get("2").unwrap().lines[1].text.as_str(), n.get("2").unwrap().lines[1].at), ("会报点", 13));
-        n.edit("2", "b", 9, "", 31); // past the end: nothing
-        n.edit("2", "b", 0, "", 32);
-        n.edit("2", "b", 0, " ", 33);
+        n.edit("2", "b", &oldest, "", 31); // not there any more: nothing
+        assert_eq!((n.get("2").unwrap().lines.len(), n.get("2").unwrap().at), (2, 30));
+        n.edit("2", "b", &newest, "", 32);
+        n.edit("2", "b", &newest, "改过的", 33); // but what was typed is kept, by its time
+        assert_eq!((line(&n, 0).text.as_str(), line(&n, 0).at, line(&n, 1).at), ("改过的", 20, 13));
+        for l in [line(&n, 0), line(&n, 1)] {
+            n.edit("2", "b", &l, " ", 34);
+        }
         assert!(n.people.is_empty());
         n.add("3", "c", &"字".repeat(150), &at(""), 15);
         assert_eq!(n.get("3").unwrap().lines[0].text.chars().count(), TEXT_MAX);
+    }
+
+    #[test]
+    fn no_two_lines_are_quite_the_same() {
+        let times = |n: &Notes| n.get("1").unwrap().lines.iter().map(|l| (l.text.clone(), l.at)).collect::<Vec<_>>();
+        let same = |at: &[u64]| at.iter().map(|&t| ("x".to_string(), t)).collect::<Vec<_>>();
+        let mut n = Notes::default();
+        for _ in 0..3 {
+            n.add("1", "a", "x", &at(""), 10);
+        }
+        assert_eq!(times(&n), same(&[12, 11, 10]));
+        // one of the same second made to say the same as another
+        n.add("1", "a", "y", &at(""), 12);
+        let y = n.get("1").unwrap().lines[0].clone();
+        n.edit("1", "a", &y, "x", 20);
+        assert_eq!(times(&n), same(&[13, 12, 11, 10]));
+        // a file with the same line three times, as one written before may have: told apart the same at every reading
+        n.people.get_mut("1").unwrap().lines.iter_mut().for_each(|l| l.at = 10);
+        let file = serde_json::to_vec(&n).unwrap();
+        let read = Notes::parse(&file).unwrap();
+        assert_eq!(times(&read), same(&[13, 12, 11, 10]));
+        assert_eq!(read, Notes::parse(&file).unwrap());
     }
 
     #[test]
@@ -424,6 +557,49 @@ mod tests {
         n.custom.push("脏车".into());
         assert_eq!(n.choices("9").iter().filter(|t| **t == "脏车").count(), 1);
         assert_eq!(n.recent().iter().map(|r| r.0).collect::<Vec<_>>(), ["3", "2", "1"]);
+    }
+
+    #[test]
+    fn the_tags_keep_the_users_order_and_a_deleted_one_stays_away() {
+        let said = |n: &Notes| n.offered().map(String::from).collect::<Vec<_>>();
+        let mut n = Notes::default();
+        n.new_tag(" 打野王 ");
+        n.new_tag("  ");
+        n.new_tag("大佬"); // offered already
+        assert!(n.people.is_empty() && !serde_json::to_string(&n).unwrap().contains("order"), "untouched: written as before");
+        n.move_tag("打野王", Some("大佬"));
+        n.move_tag("海猴", None);
+        n.move_tag("没有的", Some("大佬"));
+        assert_eq!(said(&n), ["打野王", "大佬", "好队友", "演员", "坑", "挂机", "脏车", "白字", "海猴"]);
+        // his sticker says the one offered first, whichever went on first
+        for tag in ["坑", "大佬"] {
+            n.toggle("1", "a", tag, 1);
+        }
+        assert_eq!(n.top_tag(n.get("1").unwrap()), Some("大佬"));
+        // a quick one deleted is offered no more, the rest as they were; made again, it comes last
+        assert_eq!(n.drop_tag("大佬"), (1, 0));
+        n.drop_tag("打野王");
+        assert_eq!(n.top_tag(n.get("1").unwrap()), Some("坑"));
+        let back = Notes::parse(&serde_json::to_vec(&n).unwrap()).unwrap();
+        assert_eq!((back == n, said(&back)), (true, ["好队友", "演员", "坑", "挂机", "脏车", "白字", "海猴"].map(String::from).to_vec()));
+        n.make("2", "b", "大佬", 2);
+        assert_eq!(said(&n).last().map(String::as_str), Some("大佬"));
+        // a new machine takes the backup's order; one with an order of its own keeps it, and only gains the tags
+        let mut fresh = Notes::default();
+        fresh.new_tag("自己的");
+        assert!(fresh.merge(Notes { people: BTreeMap::new(), ..n.clone() }) > 0);
+        assert_eq!(said(&fresh), ["好队友", "演员", "坑", "挂机", "脏车", "白字", "海猴", "自己的", "大佬"]);
+        let mut mine = Notes::default();
+        mine.move_tag("坑", Some("大佬"));
+        let before = said(&mine);
+        assert_eq!(mine.merge(Notes { people: BTreeMap::new(), ..back }), 0);
+        assert_eq!(said(&mine), before);
+        // one deleted here that somebody in the backup wears is offered again, or nothing would list him
+        mine.drop_tag("坑");
+        let mut worn = Notes::default();
+        worn.toggle("5", "e", "坑", 1);
+        assert_eq!(mine.merge(worn), 1);
+        assert_eq!(said(&mine).last().map(String::as_str), Some("坑"));
     }
 
     #[test]
@@ -547,14 +723,33 @@ mod tests {
     }
 
     #[test]
+    fn write_10k_notes_is_compact_and_fast() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-notes-10k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let people: Vec<(String, String)> = (100_000..110_000).map(|i| (i.to_string(), format!("player_{i}"))).collect();
+        let groups = [Group { tag: "黑名单".into(), people }];
+        let mut n = Notes::default();
+        assert_eq!(n.import(&groups, 100), 10_000);
+        let t0 = std::time::Instant::now();
+        n.write(&dir).unwrap();
+        let elapsed = t0.elapsed();
+        let raw = std::fs::read(dir.join(FILE)).unwrap();
+        assert!(!raw.contains(&b'\n'), "notes.json should be compact JSON, not pretty-printed ({} bytes)", raw.len());
+        assert!(raw.len() < 1_200_000, "compact 10k notes.json too large: {} bytes", raw.len());
+        assert_eq!(Notes::read(&dir).unwrap(), n);
+        assert!(elapsed < std::time::Duration::from_millis(500), "10k Notes::write took {elapsed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn aperadar_watchlist_parses_statuses_bom_and_imports_into_notes() {
         let json = "\u{feff}{\
             \"RU\": {},\
             \"EU\": {\"100\": {\"name\": \"GoodMate\", \"status\": \"Positive\"}},\
             \"NA\": {\"200\": {\"name\": \"AltSpell\", \"status\": \"Negative\"}},\
             \"ASIA\": {\
-                \"3006189049\": {\"name\": \"reggame_05\", \"status\": \"Cheater\"},\
-                \"2025245964\": {\"name\": \"Poseidon_153\", \"status\": \"Negtive\"},\
+                \"9900000000000002\": {\"name\": \"Made_Up_Two\", \"status\": \"Cheater\"},\
+                \"9900000000000001\": {\"name\": \"Made_Up_One\", \"status\": \"Negtive\"},\
                 \"-1\": {\"name\": \":Bot:\", \"status\": \"Negtive\"},\
                 \"0\": {\"name\": \"Zero\", \"status\": \"Cheater\"},\
                 \"999\": {\"name\": \"Cleared\", \"status\": \"None\"}\
@@ -566,14 +761,14 @@ mod tests {
             groups,
             vec![
                 Group { tag: "正面".into(), people: vec![("100".into(), "GoodMate".into())] },
-                Group { tag: "负面".into(), people: vec![("200".into(), "AltSpell".into()), ("2025245964".into(), "Poseidon_153".into())] },
-                Group { tag: "外挂/脚本".into(), people: vec![("3006189049".into(), "reggame_05".into())] },
+                Group { tag: "负面".into(), people: vec![("200".into(), "AltSpell".into()), ("9900000000000001".into(), "Made_Up_One".into())] },
+                Group { tag: "外挂/脚本".into(), people: vec![("9900000000000002".into(), "Made_Up_Two".into())] },
             ]
         );
         let mut notes = Notes::default();
         assert_eq!(notes.import(&groups, 42), 4);
-        assert_eq!(notes.get("3006189049").unwrap().tags, ["外挂/脚本"]);
-        assert_eq!(notes.get("2025245964").unwrap().tags, ["负面"]);
+        assert_eq!(notes.get("9900000000000002").unwrap().tags, ["外挂/脚本"]);
+        assert_eq!(notes.get("9900000000000001").unwrap().tags, ["负面"]);
         assert_eq!(notes.get("100").unwrap().tags, ["正面"]);
         assert!(notes.get("-1").is_none() && notes.get("0").is_none() && notes.get("999").is_none());
         // re-importing is idempotent

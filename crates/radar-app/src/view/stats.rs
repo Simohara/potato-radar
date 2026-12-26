@@ -14,10 +14,8 @@ pub struct Got {
 pub struct Lists<'a> {
     pub history: Option<&'a [Past]>,
     pub recent: Option<&'a Got>,
-    /// The recording player's name, for the day list: /recent does not carry it.
+    /// The recording player's name, for the day list. With several accounts it has the switch between them instead.
     pub me: Option<&'a str>,
-    /// Active account for the top-bar account switch, set only when more than one account exists.
-    pub account: Option<&'a recent::Account>,
     /// The game installs found, for 设置, and which one the server follows.
     pub games: &'a [GameRow],
     pub game: Option<usize>,
@@ -25,12 +23,16 @@ pub struct Lists<'a> {
     pub game_pick: &'a str,
     /// What 导出数据 and 导入数据 say on their right: that one is running, or how the last one went; empty before any.
     pub backup: [&'a str; 2],
+    /// How the last 导出诊断日志 went; empty before any.
+    pub log_note: &'a str,
     /// The newer release found, for 设置 and the window about it.
     pub release: Option<&'a crate::update::Release>,
     /// 录像回放 (实验): the replayed battle on show, and what its row in 设置 says (that one is being prepared, or why
     /// the last one failed; empty before any).
     pub playback: Option<&'a Playback>,
     pub replay: &'a str,
+    /// How much of it is prepared, in percent: a bar beside the words.
+    pub replay_at: Option<u8>,
     /// the last one went; empty before any.
     pub notes: Option<&'a radar_core::notes::Notes>,
     pub contacts: &'a str,
@@ -51,14 +53,20 @@ pub struct Lists<'a> {
     pub book_open: &'a [Option<String>],
     pub book: Option<&'a (BookSec, u64)>,
     pub drop_tag: Option<&'a str>,
+    /// Whom the right-click menu over 阵容 is about, while it is open.
+    pub quick: Option<&'a super::Quick>,
     /// Whether the release's first answering line is GitHub itself (line 0).
     pub from_github: bool,
     /// Overrides `crate::update::running()` for offscreen shots and tests.
     pub running: Option<&'a str>,
     /// 帮助和反馈: feedback card state when on the help tab.
     pub feedback: Option<FeedbackView<'a>>,
+    /// Author replies cached locally (`feedback-replies.json`), newest first.
+    pub replies: &'a [AuthorReplyView],
     /// Cached `history::hist_rows` so `history` and `mode_segments` don't clone/sort every frame.
     pub hist_days: Option<&'a [(String, Vec<history::Entry>)]>,
+    /// Cached `notebook::BookIndex` so 小本本 avoids per-frame sorting, filtering and row-height scanning.
+    pub(crate) book_index: Option<&'a notebook::BookIndex>,
 }
 
 /// Outcome of the last feedback send, shown in place inside the feedback card.
@@ -79,6 +87,19 @@ pub struct FeedbackView<'a> {
     pub draft: &'a str,
     pub remaining: usize,
     pub status: &'a FeedbackStatus,
+}
+
+/// One author reply as shown in the reply modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorReplyView {
+    pub id: String,
+    pub rev: u32,
+    pub text: String,
+    pub replied_at_utc: String,
+    pub orig_text: Option<String>,
+    pub unread: bool,
+    /// Highlighted as newly read during the modal open session that cleared its unread alert.
+    pub just_read: bool,
 }
 
 /// An install as 设置 lists it: its folder, and where it was found and when it was last played.
@@ -115,6 +136,12 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let summary = a.summary_for(mode.key());
     let week = summary.and_then(|s| s.periods.get("7d").and_then(Option::as_ref));
     let (Some(summary), Some(week), false) = (summary, week, summary.is_none_or(|s| s.days.is_empty())) else {
+        // the way back from an account without battles this week: there is no day list to have it
+        let y = account_label(a).map_or(y, |who| {
+            let x = pen.pane.0 + 2.0;
+            account_switch(pen, v, &who, x, y + 24.75, pen.pane.1 - x);
+            y + 37.5
+        });
         let y = notice(pen, got, y);
         // the first read of old replays is not "no battles yet"
         return if a.syncing || a.import.is_some() { y } else { empty(pen, mode, y) };
@@ -191,14 +218,19 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
     let head = (15.0, 500, MUTE);
     let c = top + 16.0;
     let mode_name = crate::lang::t(mode.label());
-    let me = d.me.map_or_else(|| mode_name.clone().into_owned(), |n| format!("{n} · {mode_name}"));
-    pen.cut(&me, col[0].0, c - head.0 * 0.75 + base(head.0 * 1.5, head.0), col[2].1 - col[0].0, Align::Left, head);
+    pen.tip(Rect::new(left, top, frame.w, 32.0), "days");
+    let (x, room) = (col[0].0, col[2].1 - col[0].0);
+    if let Some(who) = account_label(a) {
+        account_switch(pen, v, &format!("{who} · {mode_name}"), x, c, room);
+    } else {
+        let me = d.me.map_or_else(|| mode_name.clone().into_owned(), |n| format!("{n} · {mode_name}"));
+        pen.cut(&me, x, c - head.0 * 0.75 + base(head.0 * 1.5, head.0), room, Align::Left, head);
+    }
     mid(pen, "胜率", col[3].1, c, Align::Right, head);
     mid(pen, "伤害", col[4].1, c, Align::Right, head);
     if !clan {
         mid(pen, "PR", col[5].1, c, Align::Right, head);
     }
-    pen.tip(Rect::new(left, top, frame.w, 32.0), "days");
     let size = if narrow { 15.0 } else { 16.5 };
     let (vis_top, vis_bot) = (pen.clip.y - 40.0, pen.clip.bottom() + 0.5);
     for (i, key) in keys.iter().enumerate() {

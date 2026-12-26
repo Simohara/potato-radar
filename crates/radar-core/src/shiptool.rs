@@ -3,7 +3,8 @@
 //! `refresh` fetches the current one at every start (the user, 2026-12-12: "船强弱和船表可以在每次启动的时候自己去拉取更新").
 use crate::api::Http;
 use crate::game::Region;
-use crate::rating::{LEVEL_SHARE, SHIP_PAD};
+use radar_model_sys::prepared as model;
+
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -22,11 +23,10 @@ pub struct Table {
     pub ships: HashMap<String, [[u64; 2]; 3]>,
 }
 
-/// Per ship: points of win rate above its peers at low, medium, high skill (None where nobody played it), then the
-/// three weighted the same way for every ship.
+/// Per ship, against its peers: at low, medium, high skill (None where nobody played it), then for everybody.
 pub type Strength = HashMap<String, [Option<f64>; 4]>;
 
-/// `tier_class`: None for a ship the catalogue lacks; tier 0 counts as unknown too. Thin ships are pulled to their peers.
+/// `tier_class`: None for a ship the catalogue lacks; tier 0 counts as unknown too.
 pub fn strength(table: &Table, tier_class: impl Fn(&str) -> Option<(u8, String)>) -> Strength {
     let mut peers: HashMap<(u8, String), Vec<&String>> = HashMap::new();
     for id in table.ships.keys() {
@@ -36,21 +36,20 @@ pub fn strength(table: &Table, tier_class: impl Fn(&str) -> Option<(u8, String)>
     }
     let mut out = Strength::new();
     for group in peers.values() {
-        let rate: Vec<Option<f64>> = (0..3)
-            .map(|lv| {
-                let (games, wins) = group.iter().fold((0u64, 0u64), |(g, w), id| (g + table.ships[*id][lv][0], w + table.ships[*id][lv][1]));
-                (games > 0).then(|| wins as f64 / games as f64)
+        let tot: [[u64; 2]; 3] = std::array::from_fn(|i| {
+            group.iter().fold([0, 0], |[g, w], id| {
+                let [a, b] = table.ships[*id][i];
+                [g + a, w + b]
             })
-            .collect();
+        });
         for id in group {
-            let mut v = [None; 4];
-            for lv in 0..3 {
-                let [games, wins] = table.ships[*id][lv];
-                v[lv] = rate[lv].filter(|_| games > 0).map(|r| 100.0 * ((wins as f64 + SHIP_PAD * r) / (games as f64 + SHIP_PAD) - r));
+            let mut a = [0.; 12];
+            for i in 0..3 {
+                let [g, w] = table.ships[*id][i];
+                a[i * 4..i * 4 + 4].copy_from_slice(&[g as f64, w as f64, tot[i][0] as f64, tot[i][1] as f64]);
             }
-            let (num, den) = (0..3).filter_map(|lv| Some((LEVEL_SHARE[lv], v[lv]?))).fold((0.0, 0.0), |(n, d), (share, x)| (n + share * x, d + share));
-            v[3] = (den > 0.0).then(|| num / den);
-            out.insert((*id).clone(), v);
+            let r = model::run(9, &a, &[]);
+            out.insert((*id).clone(), std::array::from_fn(|i| model::get(r[i])));
         }
     }
     out
@@ -145,7 +144,11 @@ mod tests {
     use super::*;
 
     fn bracket(games: u64, wins: u64, hex: bool) -> String {
-        if hex { format!("{{players:1,games:0x{games:x},games_510:7,xp:5,wins:0x{wins:x},wins_acc:9}}") } else { format!("{{players:1,games:{games},games_510:7,xp:5,wins:{wins},wins_acc:9}}") }
+        if hex {
+            format!("{{players:1,games:0x{games:x},games_510:7,xp:5,wins:0x{wins:x},wins_acc:9}}")
+        } else {
+            format!("{{players:1,games:{games},games_510:7,xp:5,wins:{wins},wins_acc:9}}")
+        }
     }
 
     /// Both builds seen in the wild: backticks with one bracket per level (2026), double quotes with all nine (2025).
@@ -155,14 +158,16 @@ mod tests {
         for (q, nine) in [('`', false), ('"', true)] {
             let one = |id: u64, n: u64| {
                 let b: Vec<String> = [(100 + n, 40), (200, 100), (50, 30)]
-                .into_iter()
-                .map(|(g, w)| if n == 9 { (1000, w) } else { (g, w) }) // ship 9 has 1000 games at every level, written 1e3 below
+                    .into_iter()
+                    .map(|(g, w)| if n == 9 { (1000, w) } else { (g, w) }) // ship 9 has 1000 games at every level, written 1e3 below
                     .flat_map(|(g, w)| [bracket(g, w, true), if nine { bracket(g, w, false) } else { empty.clone() }, empty.clone()])
                     .collect();
                 format!("{{name:{q}Ship {n}{q},id:{id},index:{q}P{n}{q},tier:10,brackets:[{}]}}", b.join(","))
             };
             let ships: Vec<String> = (0..300).map(|n| one(4_000_000_000 + n, n)).collect();
-            let js = format!("var e={q}0.15.10{q},t={q}asia{q},n={q}1{q},r=64995,a=[{}],o={{ships:a}};export{{o as default}};", ships.join(",")).replace("games:0x3e8,", "games:1e3,").replace("games:1000,", "games:1e3,");
+            let js = format!("var e={q}0.15.10{q},t={q}asia{q},n={q}1{q},r=64995,a=[{}],o={{ships:a}};export{{o as default}};", ships.join(","))
+                .replace("games:0x3e8,", "games:1e3,")
+                .replace("games:1000,", "games:1e3,");
             let t = parse(&js, "2026-12-12").unwrap();
             assert_eq!((t.version.as_str(), t.ships.len()), ("0.15.10", 300));
             let k = if nine { 2 } else { 1 };
@@ -172,25 +177,26 @@ mod tests {
         assert!(parse("var a=[{name:`x`,id:1,brackets:[]}]", "2026-12-12").is_err());
     }
 
+    /// Against the ships of its own tier and class alone; a ship the catalogue lacks is left out, a level nobody played is unknown.
     #[test]
-    fn strength_matches_python() {
-        #[derive(Deserialize)]
-        struct Case {
-            levels: HashMap<String, [[u64; 2]; 3]>,
-            tier_class: HashMap<String, (u8, String)>,
-            want: HashMap<String, [Option<f64>; 4]>,
+    fn strength_is_told_among_peers() {
+        if radar_model_sys::is_stub() { return; }
+        let ships = HashMap::from([
+            ("good".to_string(), [[1000, 600], [1000, 600], [1000, 600]]),
+            ("bad".to_string(), [[1000, 400], [1000, 400], [1000, 400]]),
+            ("thin".to_string(), [[10, 6], [0, 0], [10, 6]]),
+            ("other".to_string(), [[1000, 900], [1000, 900], [1000, 900]]),
+            ("unknown".to_string(), [[1000, 500]; 3]),
+        ]);
+        let class = |id: &str| (id != "unknown").then(|| (if id == "other" { 9 } else { 10 }, "Cruiser".to_string()));
+        let got = strength(&Table { ships, ..Default::default() }, class);
+        assert_eq!(got.len(), 4);
+        for i in 0..4 {
+            let of = |id: &str| got[id][i];
+            assert!(of("good").unwrap() > 0.0 && of("bad").unwrap() < 0.0, "{got:?}");
+            assert!(of("other").unwrap().abs() < 1e-9); // alone in its tier
         }
-        let Ok(text) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/win_parity.json")) else { return };
-        let all: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let case: Case = serde_json::from_value(all["strength"].clone()).unwrap();
-        let got = strength(&Table { ships: case.levels, ..Default::default() }, |id| case.tier_class.get(id).cloned());
-        assert_eq!(got.len(), case.want.len());
-        assert!(got.len() > 20 && !got.contains_key("2"));
-        for (id, want) in &case.want {
-            for (g, w) in got[id].iter().zip(want) {
-                assert!(g.is_some() == w.is_some() && (g.unwrap_or(0.0) - w.unwrap_or(0.0)).abs() < 1e-12, "{id}: rust {g:?} python {w:?}");
-            }
-        }
+        assert!(got["thin"][1].is_none() && got["thin"][0].unwrap() < got["good"][0].unwrap());
     }
 
     #[test]

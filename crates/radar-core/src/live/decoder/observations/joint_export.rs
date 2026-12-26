@@ -359,6 +359,14 @@ impl Decoder {
         (self.me, rows)
     }
 
+    /// The accounts whose player has no connection now, and whether the ship is still afloat: whoever sank may leave.
+    pub fn joint_away(&self) -> Vec<(i64, bool)> {
+        let Some(trace) = self.research.as_deref() else { return Vec::new() };
+        let gone = |p: &&super::Player| p.vehicle.and_then(|v| trace.roster.get(&v)).is_some_and(|s| !s.conflict && s.loading.is_some_and(|f| f[0] == Some(0)));
+        let afloat = |p: &super::Player| !self.deaths.iter().any(|d| d.0.is_some() && d.0 == p.vehicle);
+        self.players.iter().take(MAX_SEATS).filter(|p| p.list != 2).filter(gone).filter_map(|p| Some((p.account.filter(|a| *a > 0)?, afloat(p)))).collect()
+    }
+
     pub fn joint_drain_packet(
         &self,
         cursor: &mut JointCursor,

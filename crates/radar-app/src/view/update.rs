@@ -1,8 +1,10 @@
-//! The window about a newer release, over whatever page is on show: Argus-style release log before updating and on the
-//! first start after an update; then the download; then why it failed.
+//! The window about a newer release, over whatever page is on show: Argus-style release log before updating, on the
+//! first start after an update, and to look back at from the left column; then the download; then why it failed.
 use super::*;
 use crate::changelog::{self, Entry, Kind as LogKind, Mark};
 use crate::lang;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 const W: f32 = 420.0;
 const CARD_W: f32 = 600.0;
@@ -21,7 +23,8 @@ const RED_BG: Color = Color::hex(0xfbe9ea, 1.0);
 
 const GROUP_ORDER: [LogKind; 4] = [LogKind::Heed, LogKind::New, LogKind::Better, LogKind::Fix];
 
-static OWN_LOG: LazyLock<Vec<Entry>> = LazyLock::new(|| changelog::parse(changelog::OWN));
+/// The notes built into this exe, the newest first.
+pub(crate) static OWN_LOG: LazyLock<Vec<Entry>> = LazyLock::new(|| changelog::parse(changelog::OWN));
 
 /// Releases shown in the after-update window: after `prev` up to `running`, or just `running` when `prev` is unknown.
 pub(crate) fn news_entries(prev: &str, running: &str) -> Vec<&'static Entry> {
@@ -183,6 +186,31 @@ fn measure_release(pen: &Pen, entry: &Entry, open: bool, box_w: f32) -> Measured
     MeasuredRelease { groups, height: h }
 }
 
+/// `measure_release`, kept from the frames before: every frame of a scroll asks for each open release in two widths,
+/// and laying one out takes tens of milliseconds.
+fn measured_release(pen: &Pen, entry: &Entry, open: bool, box_w: f32) -> Rc<MeasuredRelease> {
+    type Kept = (Entry, (u32, lang::Lang, usize), Rc<MeasuredRelease>);
+    thread_local! {
+        static KEPT: RefCell<Vec<Kept>> = const { RefCell::new(Vec::new()) };
+    }
+    if !open {
+        return Rc::new(measure_release(pen, entry, open, box_w));
+    }
+    let of = (box_w.to_bits(), lang::now(), crate::news::taken());
+    if let Some(m) = KEPT.with_borrow(|k| k.iter().find(|k| k.1 == of && k.0 == *entry).map(|k| k.2.clone())) {
+        return m;
+    }
+    let m = Rc::new(measure_release(pen, entry, open, box_w));
+    KEPT.with_borrow_mut(|k| {
+        // as many as `View::fold` can hold open, in both widths
+        if k.len() >= 128 {
+            k.clear();
+        }
+        k.push((entry.clone(), of, m.clone()));
+    });
+    m
+}
+
 fn draw_item(pen: &mut Pen, item: &LaidItem, hue: Color, x: f32, y: f32) {
     let tx = x + 44.0;
     pen.fill(x + 30.0, y + 8.0, 6.0, 6.0, 3.0, hue);
@@ -198,21 +226,27 @@ fn draw_item(pen: &mut Pen, item: &LaidItem, hue: Color, x: f32, y: f32) {
     }
 }
 
-struct LogDialog<'a> {
-    before: bool,
-    title: String,
-    subtitle: String,
+/// Two version cards side by side, 36px gap with centered → arrow.
+struct Versions<'a> {
     left_label: &'static str,
     left_value: &'a str,
     left_translate: bool,
     right_label: &'static str,
     right_value: &'a str,
+}
+
+struct LogDialog<'a> {
+    before: bool,
+    title: String,
+    subtitle: String,
+    /// None: the log looked back at, of no one update.
+    versions: Option<Versions<'a>>,
     bytes: u64,
     from_github: bool,
     entries: &'a [Entry],
 }
 
-fn modal_fx(v: &View) -> (f32, f32, f32) {
+pub(super) fn modal_fx(v: &View) -> (f32, f32, f32) {
     (
         anim::ease_at(&anim::MODAL_BG, v.fx.modal, anim::MODAL_BG_D),
         anim::ease_at(&anim::MODAL_CARD, v.fx.modal, anim::MODAL_CARD_D),
@@ -222,7 +256,7 @@ fn modal_fx(v: &View) -> (f32, f32, f32) {
 
 fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
     pen.cover();
-    pen.section(if dlg.before { "update" } else { "news" });
+    pen.section(if dlg.before { "update" } else if dlg.versions.is_some() { "news" } else { "past-log" });
     let (w, h) = v.size;
     let (bg_a, card_s, card_a) = modal_fx(v);
     pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45 * bg_a, ..INK });
@@ -263,8 +297,7 @@ fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
         + 26.0
         + if has_sub { 2.0 + 18.0 } else { 0.0 }
         + 12.0
-        + 64.0
-        + 10.0
+        + if dlg.versions.is_some() { 64.0 + 10.0 } else { 0.0 }
         + if dlg.before { 20.0 + 8.0 } else { 0.0 }
         + chips_h
         + 10.0
@@ -274,7 +307,7 @@ fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
     let max_card_h = (h - 16.0).max(chrome_h);
     let avail_list_h = (max_card_h - chrome_h).max(0.0);
 
-    let mut measured: Vec<MeasuredRelease> = dlg.entries.iter().enumerate().map(|(i, e)| measure_release(pen, e, is_open(i), inner)).collect();
+    let mut measured: Vec<Rc<MeasuredRelease>> = dlg.entries.iter().enumerate().map(|(i, e)| measured_release(pen, e, is_open(i), inner)).collect();
     let row_height = |i: usize, m: &MeasuredRelease| {
         if is_open(i) && v.fx.release_fold.0 == Some(i) {
             let t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.release_fold.1, 0.20);
@@ -285,7 +318,7 @@ fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
     };
     let mut content_h: f32 = measured.iter().enumerate().map(|(i, m)| row_height(i, m)).sum();
     if content_h - avail_list_h >= 0.5 && avail_list_h > 0.0 {
-        measured = dlg.entries.iter().enumerate().map(|(i, e)| measure_release(pen, e, is_open(i), inner - BAR)).collect();
+        measured = dlg.entries.iter().enumerate().map(|(i, e)| measured_release(pen, e, is_open(i), inner - BAR)).collect();
         content_h = measured.iter().enumerate().map(|(i, m)| row_height(i, m)).sum();
     }
     let list_h = if dlg.entries.is_empty() { 0.0 } else { content_h.min(avail_list_h) };
@@ -306,28 +339,29 @@ fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
     }
     at += 12.0;
 
-    // Two version cards side by side, 36px gap with centered → arrow
-    let ver_w = (inner - 36.0) / 2.0;
-    let l_rect = Rect::new(x, at, ver_w, 64.0);
-    pen.fill(l_rect.x, l_rect.y, l_rect.w, l_rect.h, 8.0, WHITE);
-    pen.item(Kind::Border { rect: l_rect, radius: 8.0, color: LINE, width: 1.0 });
-    pen.next();
-    pen.text(dlg.left_label, l_rect.x + 14.0, l_rect.y + 10.0 + base(18.0, 13.0), Align::Left, (13.0, 400, MUTE));
-    if dlg.left_translate {
-        pen.ell(dlg.left_value, l_rect.x + 14.0, l_rect.y + 30.0 + base(26.0, 20.0), ver_w - 28.0, Align::Left, (20.0, 600, INK));
-    } else {
-        pen.cut(dlg.left_value, l_rect.x + 14.0, l_rect.y + 30.0 + base(26.0, 20.0), ver_w - 28.0, Align::Left, (20.0, 600, INK));
+    if let Some(ver) = &dlg.versions {
+        let ver_w = (inner - 36.0) / 2.0;
+        let l_rect = Rect::new(x, at, ver_w, 64.0);
+        pen.fill(l_rect.x, l_rect.y, l_rect.w, l_rect.h, 8.0, WHITE);
+        pen.item(Kind::Border { rect: l_rect, radius: 8.0, color: LINE, width: 1.0 });
+        pen.next();
+        pen.text(ver.left_label, l_rect.x + 14.0, l_rect.y + 10.0 + base(18.0, 13.0), Align::Left, (13.0, 400, MUTE));
+        if ver.left_translate {
+            pen.ell(ver.left_value, l_rect.x + 14.0, l_rect.y + 30.0 + base(26.0, 20.0), ver_w - 28.0, Align::Left, (20.0, 600, INK));
+        } else {
+            pen.cut(ver.left_value, l_rect.x + 14.0, l_rect.y + 30.0 + base(26.0, 20.0), ver_w - 28.0, Align::Left, (20.0, 600, INK));
+        }
+
+        pen.put("→", x + ver_w + 18.0, at + base(64.0, 16.0), Align::Center, (16.0, 400, MUTE));
+
+        let r_rect = Rect::new(x + ver_w + 36.0, at, ver_w, 64.0);
+        pen.fill(r_rect.x, r_rect.y, r_rect.w, r_rect.h, 8.0, BLUE_BG);
+        pen.item(Kind::Border { rect: r_rect, radius: 8.0, color: BLUE_LINE, width: 1.0 });
+        pen.next();
+        pen.text(ver.right_label, r_rect.x + 14.0, r_rect.y + 10.0 + base(18.0, 13.0), Align::Left, (13.0, 400, MUTE));
+        pen.cut(ver.right_value, r_rect.x + 14.0, r_rect.y + 30.0 + base(26.0, 20.0), ver_w - 28.0, Align::Left, (20.0, 600, BLUE_FG));
+        at += 64.0 + 10.0;
     }
-
-    pen.put("→", x + ver_w + 18.0, at + base(64.0, 16.0), Align::Center, (16.0, 400, MUTE));
-
-    let r_rect = Rect::new(x + ver_w + 36.0, at, ver_w, 64.0);
-    pen.fill(r_rect.x, r_rect.y, r_rect.w, r_rect.h, 8.0, BLUE_BG);
-    pen.item(Kind::Border { rect: r_rect, radius: 8.0, color: BLUE_LINE, width: 1.0 });
-    pen.next();
-    pen.text(dlg.right_label, r_rect.x + 14.0, r_rect.y + 10.0 + base(18.0, 13.0), Align::Left, (13.0, 400, MUTE));
-    pen.cut(dlg.right_value, r_rect.x + 14.0, r_rect.y + 30.0 + base(26.0, 20.0), ver_w - 28.0, Align::Left, (20.0, 600, BLUE_FG));
-    at += 64.0 + 10.0;
 
     // Meta row (before only)
     if dlg.before {
@@ -481,7 +515,13 @@ fn draw_log_dialog(pen: &mut Pen, v: &View, dlg: LogDialog<'_>) {
     }
     pen.hit(Rect::new(x - 4.0, footer_y, link_w + 8.0, 36.0), Hit::Releases);
 
-    let (main, hit) = if dlg.before { ("重启并更新", Hit::UpdateNow) } else { ("知道了", Hit::Seen) };
+    let (main, hit) = if dlg.before {
+        ("重启并更新", Hit::UpdateNow)
+    } else if dlg.versions.is_some() {
+        ("知道了", Hit::Seen)
+    } else {
+        ("关闭", Hit::FootClose)
+    };
     let ink = (15.0, 600, WHITE);
     let wide = pen.width(main, ink) + 36.0;
     let rect = Rect::new(right - wide, footer_y, wide, 36.0);
@@ -515,11 +555,7 @@ pub(super) fn window(pen: &mut Pen, d: &Lists, v: &View) {
                 before: true,
                 title: lang::fmt("海猴通鉴 v{} 已准备就绪", &[new_ver]),
                 subtitle,
-                left_label: "当前版本",
-                left_value: running_ver,
-                left_translate: false,
-                right_label: "新版本",
-                right_value: new_ver,
+                versions: Some(Versions { left_label: "当前版本", left_value: running_ver, left_translate: false, right_label: "新版本", right_value: new_ver }),
                 bytes: r.bytes(),
                 from_github: d.from_github,
                 entries: &entries,
@@ -614,16 +650,28 @@ pub(super) fn news(pen: &mut Pen, d: &Lists, v: &View) {
             before: false,
             title: lang::fmt("海猴通鉴 v{} 的更新内容", &[running_ver]),
             subtitle,
-            left_label: "更新前",
-            left_value: if prev_ver.is_empty() { "旧版" } else { prev_ver },
-            left_translate: prev_ver.is_empty(),
-            right_label: "当前版本",
-            right_value: running_ver,
+            versions: Some(Versions {
+                left_label: "更新前",
+                left_value: if prev_ver.is_empty() { "旧版" } else { prev_ver },
+                left_translate: prev_ver.is_empty(),
+                right_label: "当前版本",
+                right_value: running_ver,
+            }),
             bytes: 0,
             from_github: false,
             entries: &entries,
         },
     );
+}
+
+/// 更新日志 at the foot of the left column: every release this build has notes of, to look back at (user, 2026-12-24:
+/// "可以回看都更新了什么").
+pub(super) fn past(pen: &mut Pen, v: &View) {
+    if v.foot != Some(Foot::Log) {
+        return;
+    }
+    let title = lang::t("更新日志").into_owned();
+    draw_log_dialog(pen, v, LogDialog { before: false, title, subtitle: String::new(), versions: None, bytes: 0, from_github: false, entries: &OWN_LOG });
 }
 
 /// Once, at the first start of a version that ticked 个人修正 for those who had it unticked (user, 2026-12-16:
@@ -671,9 +719,11 @@ pub(super) fn told(pen: &mut Pen, v: &View) {
 /// What the window about the author's server says (user, 2026-12-17: "下次更新后直接弹框告诉用户有这回事"), a paragraph each.
 pub(super) const SHARE_SAYS: [&str; 3] = [
     "共享公开战绩。所选模式加密上传可关联账号与来源的对局数据，用于模型研究。详情见设置，不上传录像。",
-    "「匿名统计」只记多少人、几点在用，不带名字和账号。",
+    "「匿名统计」只记多少人、几点在用、程序版本和界面语言，不带名字和账号。",
     "「设置」里随时能改。",
 ];
+
+pub(super) const SHARE_SAYS_STORE: &str = "「服务器代查」开局先向作者服务器要现成战绩，自己查不到的由它代查。只发区服、本局玩家编号（没有编号就发名字）和哪位是你，不上传战绩、对局和录像。";
 
 /// Once, until it is answered: what goes to the author's server, and the two tick boxes of 设置 that send it, to choose
 /// here ("把两个复选框都放在窗口里让用户选"). After the other two windows.
@@ -702,7 +752,9 @@ pub(super) fn share(pen: &mut Pen, v: &View) {
     let (w, h) = v.size;
     let (bg_a, card_s, card_a) = modal_fx(v);
     pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45 * bg_a, ..INK });
-    let boxes = [(Toggle::Relay, "收集对局信息帮助进行改进", v.prefs.relay), (Toggle::Stats, "匿名统计", v.prefs.stats)];
+    let (title, first, relay) = if v.store { ("代查与统计", SHARE_SAYS_STORE, "服务器代查") } else { ("对局数据上传", SHARE_SAYS[0], "收集对局信息帮助进行改进") };
+    let says = [first, SHARE_SAYS[1], SHARE_SAYS[2]];
+    let boxes = [(Toggle::Relay, relay, v.prefs.relay), (Toggle::Stats, "匿名统计", v.prefs.stats)];
     let base_w = (w - 32.0).min(560.0);
     let wide = (w - 32.0).clamp(base_w, 688.0);
     let full = (w - 16.0).clamp(base_w, 704.0);
@@ -761,10 +813,10 @@ pub(super) fn share(pen: &mut Pen, v: &View) {
     let measure = |l: &ShareLayout| {
         let room = l.w - 2.0 * l.pad_x;
         let say = (l.body_size, 400, INK);
-        let paragraphs: Vec<Vec<String>> = SHARE_SAYS.iter().map(|s| wrap(&crate::lang::t(s), room, &|t| pen.wide(t, say))).collect();
+        let paragraphs: Vec<Vec<String>> = says.iter().map(|s| wrap(&crate::lang::t(s), room, &|t| pen.wide(t, say))).collect();
         let lines = paragraphs.iter().map(Vec::len).sum::<usize>() as f32;
         let body = l.line_h * lines + l.para_gap * (paragraphs.len() - 1) as f32;
-        let strips = settings::mode_strips(pen, l.mode_size, room - 32.0);
+        let strips = if v.store { 0 } else { settings::mode_strips(pen, l.mode_size, room - 32.0) };
         let height = l.pad_y + l.title_h + l.title_gap + body + l.after_body + l.box_h * boxes.len() as f32 + l.mode_h * strips as f32 + l.btn_gap + 36.0 + l.pad_y;
         (room, paragraphs, strips, height)
     };
@@ -784,7 +836,7 @@ pub(super) fn share(pen: &mut Pen, v: &View) {
     let (x, right) = (left + l.pad_x, left + l.w - l.pad_x);
     pen.with_group(0.0, 10.0 * (1.0 - card_s), 0.96 + 0.04 * card_s, (left + l.w / 2.0, top + height / 2.0), card_a, |pen| {
         pen.fill(left, top, l.w, height, 12.0, WHITE);
-        pen.text("对局数据上传", x, top + l.pad_y + base(l.title_h, l.title_size), Align::Left, (l.title_size, 600, INK));
+        pen.text(title, x, top + l.pad_y + base(l.title_h, l.title_size), Align::Left, (l.title_size, 600, INK));
         let mut at = top + l.pad_y + l.title_h + l.title_gap;
         for (i, lines) in paragraphs.iter().enumerate() {
             let ink = if i == 0 { (l.body_size, 400, INK) } else { (l.body_size, 400, MUTE) };
@@ -803,7 +855,7 @@ pub(super) fn share(pen: &mut Pen, v: &View) {
             pen.check(Rect::new(x, at + (l.box_h - 20.0) / 2.0, 20.0, 20.0), 2.0, on);
             pen.ell(text, x + 32.0, at + base(l.box_h, l.body_size), right - x - 32.0, Align::Left, choice(l.body_size, false, v.hover == Some(Hit::Toggle(which))));
             at += l.box_h;
-            if which == Toggle::Relay {
+            if which == Toggle::Relay && !v.store {
                 settings::modes(pen, x + 32.0, at, l.mode_size, room - 32.0, l.mode_h, v);
                 at += l.mode_h * strips as f32;
             }

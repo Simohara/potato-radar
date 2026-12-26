@@ -166,7 +166,11 @@ impl Contacts {
     /// any other group of the client's own (征募站 and such) not at all.
     pub fn groups(&self, friends: &str, black: &str) -> Vec<Group> {
         let named = |ids: &[u64], names: &[(u64, String)]| -> Vec<(String, String)> {
-            ids.iter().map(|i| (i.to_string(), names.iter().find(|n| n.0 == *i).map(|n| n.1.clone()).unwrap_or_default())).collect()
+            let mut by_id: std::collections::HashMap<u64, &str> = std::collections::HashMap::with_capacity(names.len());
+            for (id, name) in names {
+                by_id.entry(*id).or_insert(name.as_str());
+            }
+            ids.iter().map(|i| (i.to_string(), by_id.get(i).copied().unwrap_or_default().to_string())).collect()
         };
         let mut all = vec![Group { tag: friends.into(), people: named(&self.friends, &self.names) }];
         for g in &self.groups {
@@ -215,6 +219,32 @@ mod tests {
         fs::write(at.join("friends.json"), r#"{"time": 5, "friends": [7], "how": "hub", "error": ""}"#).unwrap();
         assert_eq!(read(&game).unwrap().groups("好友", "黑名单").len(), 1);
         fs::remove_dir_all(&game).unwrap();
+    }
+
+    #[test]
+    fn groups_10k_blacklist_is_not_quadratic() {
+        let n = 20_000u64;
+        let friends: Vec<u64> = (1..=1_000).collect();
+        let names: Vec<(u64, String)> = (1..=1_000).map(|i| (i, format!("friend_{i}"))).collect();
+        let mut black: Vec<(u64, String)> = (100_000..100_000 + n).map(|i| (i, format!("bad_{i}"))).collect();
+        // duplicate id keeps the first name, matching linear find semantics
+        black.push((100_000, "later_name".into()));
+        let c = Contacts {
+            time: 1,
+            friends,
+            names,
+            groups: vec![Read { key: "group_IDS_GROUP_TITLE_IGNOR_LIST".into(), people: black }],
+            how: "hub".into(),
+            error: String::new(),
+        };
+        let t0 = std::time::Instant::now();
+        let got = c.groups("好友", "黑名单");
+        let elapsed = t0.elapsed();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].people.len(), 1_000);
+        assert_eq!(got[1].people.len(), n as usize + 1);
+        assert_eq!(got[1].people.last().unwrap(), &("100000".to_string(), "bad_100000".to_string()));
+        assert!(elapsed < std::time::Duration::from_millis(50), "20k Contacts::groups took {elapsed:?}");
     }
 
     #[cfg(windows)]

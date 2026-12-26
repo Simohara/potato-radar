@@ -1,5 +1,7 @@
 //! The app's log of a battle (`live-log/<id>.jsonl`) -> `Log`.
-use super::Log;
+use super::{BlameSpared, Log, Mistakes, TierRoom};
+use crate::clan::{Kind, Review};
+use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
@@ -14,6 +16,44 @@ pub(crate) fn truthy(v: &Value) -> bool {
     }
 }
 
+/// The mistakes of the player `account` in `told`, a settled clan battle's `live.clan`; None when it does not tell of him.
+fn mistakes(told: &Review, account: i64) -> Option<Mistakes> {
+    let mut out = Mistakes::default();
+    for m in &told.rows.iter().find(|r| r.account == account)?.marks {
+        match m.kind {
+            Kind::Torpedoed => out.torpedoes = out.torpedoes.saturating_add(u32::try_from(m.n.max(1)).unwrap_or(u32::MAX)),
+            Kind::Focused => out.focused += 1,
+            Kind::Ap => out.ap += 1,
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Matchmaking tier spread from the log's first line (`battle` object).
+pub fn room_from_battle(battle: &Value, account: i64) -> Option<TierRoom> {
+    let mut my_tier = None;
+    let mut all = Vec::new();
+    let mut enemies = Vec::new();
+    for (side, ally) in [("allies", true), ("enemies", false)] {
+        for p in battle[side]["players"].as_array().into_iter().flatten() {
+            let t = p["ship"]["tier"].as_u64().unwrap_or(0) as u8;
+            if t == 0 {
+                continue;
+            }
+            all.push(t);
+            if !ally {
+                enemies.push(t);
+            }
+            let acc = p["account_id"].as_str().and_then(|a| a.parse::<i64>().ok()).or_else(|| p["account_id"].as_i64());
+            if p["is_self"] == true || (account > 0 && acc == Some(account)) {
+                my_tier = Some(t);
+            }
+        }
+    }
+    TierRoom::from_tiers(my_tier?, all, enemies)
+}
+
 /// What the log at `path` says about the battle of the player `account`. Lines that cannot be read are skipped; no file,
 /// or a first line that cannot be read, gives an empty `Log`.
 pub fn facts(path: &Path, account: i64) -> Log {
@@ -22,6 +62,7 @@ pub fn facts(path: &Path, account: i64) -> Log {
     let Some(first) = lines.next().and_then(|l| serde_json::from_slice::<Value>(l).ok()) else { return Log::default() };
     let battle = Some(&first["battle"]).filter(|b| truthy(b)).unwrap_or(&first);
     let mut out = Log { margin: battle["win"]["margin"].as_f64(), ..Log::default() };
+    let clan = battle["mode"] == "clan";
     let mut ps = Vec::new();
     let mut m5 = None;
     for frame in lines.filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
@@ -41,6 +82,11 @@ pub fn facts(path: &Path, account: i64) -> Log {
         }
         if let Some(p) = live["players"].as_array().into_iter().flatten().find(|p| p["account"].as_i64() == Some(account)) {
             out.blame = truthy(&p["blame"]);
+            out.spared = serde_json::from_value::<BlameSpared>(p["spared"].clone()).ok();
+        }
+        // the last review that can be read, the one `history::review` opens the battle with
+        if let Some(told) = clan.then(|| Review::deserialize(&live["clan"]).ok()).flatten() {
+            out.mistakes = mistakes(&told, account);
         }
     }
     // the first minutes only repeat the forecast made before the battle
@@ -83,12 +129,89 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // five frames with both: four fifths in is the fifth, (500, 0.9)
         // 开局预判 is the chance of the last frame before 2:00 with `own`, not the margin made before the roster
-        assert_eq!(got[0], Log { margin: Some(0.62), pre: Some(0.25), without: Some(0.55), with: Some(0.62), pmin: Some(0.4), pmax: Some(0.9), late: Some(0.9), p5: Some(0.7), blame: true });
+        assert_eq!(got[0], Log { margin: Some(0.62), pre: Some(0.25), without: Some(0.55), with: Some(0.62), pmin: Some(0.4), pmax: Some(0.9), late: Some(0.9), p5: Some(0.7), blame: true, spared: None, mistakes: None });
         assert_eq!(got[0].forecast(), Some(0.25));
         assert_eq!(got[1], Log { margin: Some(0.4), ..Log::default() });
         assert_eq!(got[2], Log::default());
         assert_eq!(got[3], Log::default());
         assert!(!facts(&std::env::temp_dir().join("potato-radar-no-such-log.jsonl"), 2).blame);
+    }
+
+    #[test]
+    fn a_clan_battle_tells_the_players_own_mistakes_and_no_log_is_not_none_made() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-recent-mistakes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = |kind: &str, n: usize| serde_json::json!({ "kind": kind, "n": n, "share": 0.4 });
+        let log = |mode: &str, marks: Vec<Value>| {
+            // a teammate and an enemy with marks of their own: never the player's
+            let row = |account: i64, own: bool, marks: &[Value]| {
+                let row = crate::clan::Row { account, own, ..Default::default() };
+                let mut row = serde_json::to_value(row).unwrap();
+                row["marks"] = marks.into();
+                row
+            };
+            let others = [mark("torpedoed", 9), mark("focused", 4), mark("ap", 3)];
+            let told = serde_json::json!({ "length": 900.0, "my_team": 0, "offset": 0.0, "torpedoes": [0, 0, 0], "rows": [row(2, true, &others), row(1, true, &marks), row(3, false, &others)] });
+            let settled = serde_json::json!({ "clock": 2, "live": { "sec": 900, "p": 0.4, "settled": true, "clan": told } });
+            format!("{{\"battle\":{{\"mode\":\"{mode}\",\"win\":{{\"margin\":0.6}}}}}}\n{{\"clock\":1,\"live\":{{\"sec\":10,\"p\":0.5}}}}\n{settled}\n")
+        };
+        let read = |text: &str, account: i64| {
+            std::fs::write(dir.join("a.jsonl"), text).unwrap();
+            facts(&dir.join("a.jsonl"), account).mistakes
+        };
+        let made = |torpedoes, focused, ap| Some(Mistakes { torpedoes, focused, ap });
+        // a destroyer focused down twice, a cruiser or battleship, a carrier or submarine
+        assert_eq!(read(&log("clan", vec![mark("torpedoed", 2), mark("focused", 3), mark("focused", 2)]), 1), made(2, 2, 0));
+        assert_eq!(read(&log("clan", vec![mark("torpedoed", 1), mark("ap", 2)]), 1), made(1, 0, 1));
+        assert_eq!(read(&log("clan", vec![mark("torpedoed", 3)]), 1), made(3, 0, 0));
+        // the other marks are no mistakes, and none is not unknown
+        let rest = ["one_ship", "sunk_in_one", "hurt", "early", "fired"].map(|k| mark(k, 2)).to_vec();
+        assert_eq!((read(&log("clan", rest), 1), read(&log("clan", vec![]), 1)), (made(0, 0, 0), made(0, 0, 0)));
+        // unknown: he is not in it, a kind of a later version, another mode, no settled frame, cut off, unreadable
+        let whole = log("clan", vec![mark("ap", 1)]);
+        let open: String = whole.lines().take(2).map(|l| format!("{l}\n")).collect();
+        assert_eq!([read(&whole, 7), read(&log("clan", vec![mark("new", 1)]), 1), read(&log("pvp", vec![mark("ap", 1)]), 1), read(&log("ranked", vec![mark("ap", 1)]), 1)], [None; 4]);
+        assert_eq!([read(&open, 1), read(&whole[..whole.len() - 40], 1), read("{\"batt", 1), read("", 1)], [None; 4]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(facts(&dir.join("a.jsonl"), 1).mistakes, None);
+    }
+
+    /// A log of a clan battle settled once for each of `ns`: the torpedoes in player 1's mark, None for a mark of a kind
+    /// this version does not know.
+    fn settled(ns: &[Option<usize>]) -> String {
+        let mut text = "{\"battle\":{\"mode\":\"clan\",\"win\":{\"margin\":0.6}}}\n".to_string();
+        for n in ns {
+            let mark = serde_json::json!({ "kind": if n.is_some() { "torpedoed" } else { "new" }, "n": n.unwrap_or(5) });
+            let mut row = serde_json::to_value(crate::clan::Row { account: 1, own: true, ..Default::default() }).unwrap();
+            row["marks"] = vec![mark].into();
+            let told = serde_json::json!({ "length": 900.0, "my_team": 0, "offset": 0.0, "torpedoes": [0, 0, 0], "rows": [row] });
+            text += &format!("{}\n", serde_json::json!({ "clock": 2, "live": { "sec": 900, "p": 0.4, "settled": true, "clan": told } }));
+        }
+        text
+    }
+
+    #[test]
+    fn a_review_that_cannot_be_read_leaves_the_mistakes_of_the_one_before() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-recent-unread-review-mistakes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "20261219_200000";
+        let path = dir.join(format!("{id}.jsonl"));
+        // settled again: the later one counts; one that cannot be read does not
+        for (ns, want) in [([Some(2), Some(3)], 3), ([Some(2), None], 2)] {
+            std::fs::write(&path, settled(&ns)).unwrap();
+            let opened = crate::history::review(&dir, id, &[], &dir.join("history-results.json"), &[], None).unwrap().clan.unwrap();
+            assert_eq!((facts(&path, 1).mistakes.map(|m| m.torpedoes), opened.rows[0].marks[0].n), (Some(want), want as usize), "the list and the opened battle");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_torpedo_count_past_u32_is_not_cut_off_in_mistakes() {
+        let path = std::env::temp_dir().join(format!("potato-radar-recent-many-torpedoes-{}.jsonl", std::process::id()));
+        std::fs::write(&path, settled(&[Some(1 << 32)])).unwrap();
+        let got = facts(&path, 1).mistakes;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(got, Some(Mistakes { torpedoes: u32::MAX, ..Mistakes::default() }));
     }
 
     #[test]

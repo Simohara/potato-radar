@@ -2,6 +2,7 @@
 //! (`digest`) and from what the app logged while it ran (`log`), kept in a file of our own because the game
 //! deletes old replays (`store`); `summary` adds them up by day and by period, `verdict` gives each battle and
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub mod digest;
@@ -56,12 +57,109 @@ pub struct Row {
     /// Recording player's account id, region, and in-game name; backfilled on sync for older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<i64>,
+    /// Legacy UI fallback to the most recent owner. Never use that guess to learn another player's skill.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_inferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<crate::game::Region>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Matchmaking tier spread of the battle (`None` for clan battles or older rows without replay/log).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<TierRoom>,
     #[serde(flatten)]
     pub log: Log,
+}
+
+impl Row {
+    /// What /recent tells ships apart by: the id, with an `L` after it for a battle of Lesta's client, where the same
+    /// id can be another ship than WG's (`Catalog::load_for`) and a player of both has rows of both.
+    pub fn ship_key(&self) -> Cow<'_, str> {
+        if crate::live::lesta::is_client(&self.version) { format!("{}L", self.ship).into() } else { self.ship.as_str().into() }
+    }
+}
+
+/// Matchmaking tier spread of a battle from the player's perspective (1..=11, 11 = supership ★).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierRoom {
+    /// Player's ship tier (1..=11).
+    pub my: u8,
+    /// Highest ship tier in the battle (1..=11).
+    pub top: u8,
+    /// Lowest ship tier in the battle (1..=11).
+    pub min: u8,
+    /// Number of enemy ships strictly higher tier than `my`.
+    pub higher: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierRole {
+    /// `top >= my + 3` (fail-division pulled into +3 room).
+    Pulled,
+    /// `top >= my + 2 && higher >= 3` (true big bottom-tier; fewer than 3 higher enemies is mild).
+    BigBottom,
+    /// `top == my + 1 && my == min` (small bottom-tier, including T10 in supership ★ room).
+    SmallBottom,
+    /// `my == top && top >= min + 2` (big top-tier).
+    BigTop,
+    /// `my == top && top == min + 1` (small top-tier).
+    SmallTop,
+    /// Equal-tier room (`top == min`), middle tier (`min < my < top`), or mild +2 with `< 3` higher enemies.
+    Same,
+}
+
+impl TierRoom {
+    pub fn from_tiers(my: u8, all_tiers: impl IntoIterator<Item = u8>, enemy_tiers: impl IntoIterator<Item = u8>) -> Option<Self> {
+        if my == 0 {
+            return None;
+        }
+        let (mut top, mut min) = (my, my);
+        for t in all_tiers.into_iter().filter(|&t| t > 0) {
+            top = top.max(t);
+            min = min.min(t);
+        }
+        let higher = enemy_tiers.into_iter().filter(|&t| t > my).count().min(255) as u8;
+        Some(Self { my, top, min, higher })
+    }
+
+    pub fn role(self) -> TierRole {
+        if self.my == 0 || self.top == 0 || self.min == 0 || self.top == self.min {
+            TierRole::Same
+        } else if self.top >= self.my.saturating_add(3) {
+            TierRole::Pulled
+        } else if self.top >= self.my.saturating_add(2) && self.higher >= 3 {
+            TierRole::BigBottom
+        } else if self.my == self.top && self.top >= self.min.saturating_add(2) {
+            TierRole::BigTop
+        } else if self.my == self.top && self.top == self.min.saturating_add(1) {
+            TierRole::SmallTop
+        } else if self.top == self.my.saturating_add(1) && self.my == self.min {
+            TierRole::SmallBottom
+        } else {
+            TierRole::Same
+        }
+    }
+
+    pub fn is_underdog(self) -> bool {
+        matches!(self.role(), TierRole::Pulled | TierRole::BigBottom)
+    }
+
+    pub fn is_big_top(self) -> bool {
+        self.role() == TierRole::BigTop
+    }
+
+    pub fn is_supership_room(self) -> bool {
+        self.top >= 11
+    }
+}
+
+/// Evidence that a big bottom-tier player's early sinking was caused by focus fire / tanking rather than throwing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlameSpared {
+    /// Distinct enemy ships that damaged this player.
+    pub by: u32,
+    /// Potential damage absorbed.
+    pub potential: f64,
 }
 
 /// What the app's own log of the battle adds (`live-log/<id>.jsonl`); all empty when the app was not running.
@@ -89,11 +187,54 @@ pub struct Log {
     /// The app marked the player as the one to blame in some frame.
     #[serde(default)]
     pub blame: bool,
+    /// Big bottom-tier player spared from blame after settlement due to focus fire / tanking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spared: Option<BlameSpared>,
+    /// 执行 of a clan battle: the player's own mistakes in its settled frame (`live.clan`). None = not known (another
+    /// mode, no log, or a log without that frame), which is not the same as none made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mistakes: Option<Mistakes>,
+}
+
+/// How often the player was marked for each of `clan::Kind::mistake`'s three; 吃雷, marked once for the whole battle,
+/// counts the torpedoes that hit him, as the opened battle tells it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mistakes {
+    pub torpedoes: u32,
+    pub focused: u32,
+    pub ap: u32,
 }
 
 impl Log {
     /// 开局预判 (user, 2026-12-15: one number wherever it is shown).
     pub fn forecast(&self) -> Option<f64> {
         self.pre.or(self.margin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier_room_roles_and_superships() {
+        let mk = |my, top, min, higher| TierRoom { my, top, min, higher };
+        assert_eq!(mk(10, 10, 10, 0).role(), TierRole::Same);
+        assert_eq!(mk(8, 10, 8, 3).role(), TierRole::BigBottom);
+        assert!(!mk(8, 10, 8, 2).is_underdog());
+        assert_eq!(mk(8, 10, 8, 2).role(), TierRole::Same);
+        assert_eq!(mk(7, 10, 7, 1).role(), TierRole::Pulled);
+        assert!(mk(7, 10, 7, 1).is_underdog());
+        assert_eq!(mk(9, 10, 9, 4).role(), TierRole::SmallBottom);
+        assert_eq!(mk(10, 11, 10, 2).role(), TierRole::SmallBottom);
+        assert!(mk(10, 11, 10, 2).is_supership_room());
+        assert_eq!(mk(10, 10, 8, 0).role(), TierRole::BigTop);
+        assert_eq!(mk(11, 11, 9, 0).role(), TierRole::BigTop);
+        assert_eq!(mk(10, 10, 9, 0).role(), TierRole::SmallTop);
+
+        let built = TierRoom::from_tiers(8, [8, 9, 10, 10, 10], [9, 10, 10, 10]).unwrap();
+        assert_eq!(built, mk(8, 10, 8, 4));
+        assert_eq!(TierRoom::from_tiers(0, [8, 10], [10]), None);
     }
 }

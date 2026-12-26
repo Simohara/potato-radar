@@ -16,7 +16,7 @@ use radar_core::{arena, battle, cache, expected, fetch, game, relay, ships};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -39,6 +39,7 @@ pub(crate) struct Cfg {
     pub(crate) blame: Option<Blame>,
     /// `serve`'s lock of history-results.json, which /history and a backup's import write too.
     pub(crate) listing: Arc<Mutex<()>>,
+    pub(crate) uploads: Vec<String>,
     /// One 录像回放 request at a time (`view`).
     pub(crate) view_busy: Mutex<()>,
 }
@@ -52,9 +53,17 @@ pub(crate) struct Status {
     total: AtomicUsize,
     /// The battles of this run without a log yet.
     waiting: Mutex<Vec<String>>,
-    /// How the last run ended: filled, skipped, left for later. A click that finds nothing to do says so here, else
-    /// the row in 设置 looked as if the click had not landed (a user's serve.log, 2026-12-16).
-    last: Mutex<Option<[usize; 3]>>,
+    /// How the last run ended. A click that finds nothing to do says so here, else the row in 设置 looked as if the click
+    /// had not landed (a user's serve.log, 2026-12-16).
+    last: Mutex<Option<Ended>>,
+}
+
+#[derive(Clone, Copy)]
+enum Ended {
+    /// Battles filled, skipped, left for later.
+    Ran([usize; 3]),
+    /// It never ran: its start could not be written (`go`, `start`).
+    Refused,
 }
 
 impl Status {
@@ -72,13 +81,25 @@ impl Status {
         }
     }
 
-    /// `import_last` of /recent: `{filled, skipped, left}` of the last run since the start, else null.
+    /// `import_last` of /recent: `{filled, skipped, left}` of the last run since the start, `{refused}` when it could not
+    /// begin, else null.
     pub(crate) fn last_json(&self) -> Value {
-        self.last.lock().unwrap().map_or(Value::Null, |[filled, skipped, left]| json!({ "filled": filled, "skipped": skipped, "left": left }))
+        match *self.last.lock().unwrap() {
+            Some(Ended::Ran([filled, skipped, left])) => json!({ "filled": filled, "skipped": skipped, "left": left }),
+            Some(Ended::Refused) => json!({ "refused": true }),
+            None => Value::Null,
+        }
+    }
+
+    fn refused(&self) -> bool {
+        matches!(*self.last.lock().unwrap(), Some(Ended::Refused))
     }
 
     /// A click, before `run` gets to it: the /recent the window asks for right after already says that one is running.
     pub(crate) fn begin(&self) {
+        if self.refused() {
+            *self.last.lock().unwrap() = None;
+        }
         let _ = self.phase.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
     }
 
@@ -160,29 +181,114 @@ fn resumes(data: &Path) -> bool {
     radar_core::own::file(&marker(data))
 }
 
+/// Default start cutoff for 「导入录像」 (`DAYS` days before `local_now()`).
+pub(crate) fn default_since() -> i64 {
+    since_from(&local_now().replace(['-', ':'], "").replace('T', "_"))
+}
+
+/// `DAYS` days before `now`, a `replay_id`.
+fn since_from(now: &str) -> i64 {
+    history::parse_battle_time(now).unwrap_or_default() - DAYS * 86_400
+}
+
+/// The start in `import.json`. None: no file, or a damaged one (it does not parse, or its start is no moment a replay can
+/// have). One that cannot be read now is an error: it may hold a start of its own.
+fn marked(data: &Path) -> std::io::Result<Option<i64>> {
+    let bytes = match std::fs::read(marker(data)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        read => read?,
+    };
+    let since = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["since"].as_i64());
+    Ok(since.filter(|s| history::format_battle_time(*s).and_then(|id| history::parse_battle_time(&id)) == Some(*s)))
+}
+
+/// Ensures `import.json` exists with a `since` cutoff (preserving an in-progress run's existing start) and returns it.
+/// Where there is none, or a damaged one, it is written with the start `new`, so that whoever reads it next takes the same.
+fn ensure_marker(data: &Path, new: i64) -> std::io::Result<i64> {
+    let path = marker(data);
+    if !radar_core::own::absent(&path) && !radar_core::own::file(&path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a file of the radar's own", path.display()),
+        ));
+    }
+    if let Some(since) = marked(data)? {
+        return Ok(since);
+    }
+    cache::replace(&path, json!({ "since": new }).to_string())?;
+    Ok(new)
+}
+
+/// What a click on 「导入录像」 leaves on disk before the import runs: its start in `import.json`, and in
+/// `unread-before.txt`, which outlives the import, so no later sync takes in a replay from before it either. On an error
+/// a marker that was not there before is taken away again, or the import refused here would run at the next start. `new`
+/// is the start of an import that has none yet. Whenever this leaves an import waiting on disk, `recent` holds its start.
+fn begin(data: &Path, new: i64, recent: &Recent) -> std::io::Result<i64> {
+    let fresh = radar_core::own::absent(&marker(data));
+    let since = ensure_marker(data, new)?;
+    let cutoff = history::format_battle_time(since);
+    let bound = cutoff.as_deref().map_or(Ok(()), |c| store::move_unread_earlier(data, c));
+    if fresh && bound.is_err() {
+        match radar_core::own::remove_file(&marker(data)) {
+            // nothing waits: what `recent` held before stands, nothing at all for who never imported
+            Ok(()) => return bound.map(|()| since),
+            Err(e) => eprintln!("导入录像：{} 删不掉，下次启动会接着导入: {e}", marker(data).display()),
+        }
+    }
+    recent.hold_from(cutoff);
+    bound.map(|()| since)
+}
+
+/// `begin`, for a click and for `run`: an import goes ahead only with its bound on disk, and the window is told when it
+/// does not. Returns the import's start.
+pub(crate) fn go(data: &Path, status: &Status, recent: &Recent) -> Option<i64> {
+    match begin(data, default_since(), recent) {
+        Ok(since) => {
+            status.begin();
+            Some(since)
+        }
+        Err(e) => {
+            eprintln!("导入录像没开始，起点没写上: {e:#}");
+            *status.last.lock().unwrap() = Some(Ended::Refused);
+            None
+        }
+    }
+}
+
+/// At the start of `serve`, before its first sync: a new install reads the battles played from now on, the older replays
+/// wait for 导入录像; one with an import cut short (by a version that kept no bound, or between the two files of
+/// `begin`) reads from that import's start. When that start cannot be put on disk, `recent` keeps to it from memory and
+/// `run` leaves the import for the next start of `serve`, or a click.
+pub(crate) fn start(data: &Path, now: &str, recent: &Recent, status: &Status) -> std::io::Result<()> {
+    let first = store::start_unread(data, now);
+    if resumes(data) {
+        // held already for the marker that cannot be written, or read, at all: `begin` gets to it only past that
+        let new = since_from(now);
+        recent.hold_from(history::format_battle_time(marked(data).ok().flatten().unwrap_or(new)));
+        if let Err(e) = begin(data, new, recent) {
+            *status.last.lock().unwrap() = Some(Ended::Refused);
+            return Err(e);
+        }
+    }
+    first
+}
+
 /// Runs for as long as `serve` does: an import the marker says was cut short at once, then one per click (`kicked`).
 /// After each import `learner` looks again: the battles it filled now have logs the personal correction learns from.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(cfg: Arc<Cfg>, recent: Arc<Recent>, state: Arc<Mutex<Served>>, status: Arc<Status>, mut kicked: UnboundedReceiver<()>, read: Arc<Read>, fill: Arc<Fill>, learner: Option<crate::learn::Learner>) {
     let marker = marker(&cfg.data);
-    let mut resume = resumes(&cfg.data);
+    let mut resume = resumes(&cfg.data) && !status.refused();
     loop {
-        if !resume {
-            if kicked.recv().await.is_none() {
-                return;
-            }
-            // one that left battles for later keeps its start: a click then goes on with the same month
-            if radar_core::own::absent(&marker) {
-                let now = history::parse_battle_time(&local_now().replace(['-', ':'], "").replace('T', "_")).unwrap_or_default();
-                if let Err(e) = cache::replace(&marker, json!({ "since": now - DAYS * 86_400 }).to_string()) {
-                    eprintln!("导入录像没开始: {e}");
-                    status.phase.store(0, Ordering::Relaxed);
-                    continue;
-                }
-            }
+        if !resume && kicked.recv().await.is_none() {
+            return;
         }
         resume = false;
-        let since = std::fs::read(&marker).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["since"].as_i64()).unwrap_or_default();
+        // one that left battles for later keeps its start: a click then goes on with the same month
+        let Some(since) = go(&cfg.data, &status, &recent) else {
+            status.phase.store(0, Ordering::Relaxed);
+            continue;
+        };
         match once(&cfg, &recent, &state, &status, since, &read, &fill).await {
             // every battle has its log, or never will: the next click starts a new month
             Ok(0) => drop(radar_core::own::remove_file(&marker)),
@@ -227,11 +333,12 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
     let started = Instant::now();
     let logs = cfg.data.join("live-log");
     ensure_own_dir(&logs)?;
-    // the rows first: the sync the server starts with, or one more for the replays written since
+    // the rows first: bounded to `since` so stage 1 never records older replays into recent.jsonl or seen.jsonl
     status.phase.store(1, Ordering::Relaxed);
+    let since_id = (since > 0).then(|| history::format_battle_time(since)).flatten();
     {
         let (recent, replays, logs) = (recent.clone(), cfg.replays.clone(), logs.clone());
-        tokio::task::spawn_blocking(move || recent.sync_now(&replays, &logs)).await?;
+        tokio::task::spawn_blocking(move || recent.sync_now_since(&replays, &logs, since_id.as_deref())).await?;
     }
     let mut files = Vec::new();
     for dir in &cfg.replays {
@@ -252,7 +359,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
     status.phase.store(2, Ordering::Relaxed);
     eprintln!("导入录像：读录像 {:.1}s，{} 局待补", started.elapsed().as_secs_f64(), todo.len());
     if todo.is_empty() {
-        *status.last.lock().unwrap() = Some([0, 0, 0]);
+        *status.last.lock().unwrap() = Some(Ended::Ran([0, 0, 0]));
         return Ok(0);
     }
 
@@ -564,7 +671,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
         status.finished(id);
     }
     eprintln!("导入录像完成：补了 {filled} 局，跳过 {skipped} 局，{} 局没查到战绩，{:.0}s", left.len(), started.elapsed().as_secs_f64());
-    *status.last.lock().unwrap() = Some([filled, skipped, left.len()]);
+    *status.last.lock().unwrap() = Some(Ended::Ran([filled, skipped, left.len()]));
     Ok(left.len())
 }
 
@@ -579,7 +686,7 @@ async fn prepare(
     file: &Path,
     read: &Arc<Read>,
     only_random: bool,
-    relay: Option<&relay::Relay>,
+    viewing: Option<Viewing<'_>>,
     preloaded: Option<(Value, Vec<u8>)>,
     mut shared_cache: Option<&mut Option<cache::PlayerCache>>,
 ) -> Result<Job> {
@@ -629,7 +736,7 @@ async fn prepare(
         let asked = cw::fetch_wg_plan(clients, region, &plan, opts, |i, u| players[i].apply(u)).await;
         (players, asked)
     } else {
-        lookup(clients, region, &plan, opts, id, relay).await
+        lookup(clients, region, &plan, opts, id, viewing).await
     };
     let mut full = None;
     if opts.mode == Mode::Full {
@@ -853,11 +960,23 @@ fn inside(file: &Path, dir: &Path) -> bool {
         || file.parent().and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p.starts_with(&d))
 }
 
+/// The lookups of 录像回放: through the shared cache when there is one, and counted into `VIEWED`.
+#[derive(Clone, Copy)]
+struct Viewing<'a>(Option<&'a relay::Relay>);
+
+/// How much of the 录像回放 being prepared is done, in percent. One is prepared at a time (`Cfg::view_busy`).
+static VIEWED: AtomicU64 = AtomicU64::new(0);
+
+/// For the window's progress bar (`GET /replay-view`).
+pub(crate) fn viewed() -> u64 {
+    VIEWED.load(Ordering::Relaxed)
+}
+
 /// As in a live battle, a fresh shared row saves the direct lookup (录像回放 only).
-async fn lookup(clients: &fetch::Clients, region: game::Region, plan: &fetch::Plan, opts: fetch::Options, id: &str, relay: Option<&relay::Relay>) -> (Vec<fetch::RawPlayer>, usize) {
+async fn lookup(clients: &fetch::Clients, region: game::Region, plan: &fetch::Plan, opts: fetch::Options, id: &str, viewing: Option<Viewing<'_>>) -> (Vec<fetch::RawPlayer>, usize) {
     let mut players = plan.players.clone();
     let mut fetch_plan = plan.clone();
-    if let Some(answer) = match relay {
+    if let Some(answer) = match viewing.and_then(|v| v.0) {
         Some(r) => r.lookup(region, relay::ids(&plan.players).into_iter().map(|(_, id)| id).collect(), Vec::new(), Vec::new(), 0).await,
         None => None,
     } {
@@ -869,7 +988,15 @@ async fn lookup(clients: &fetch::Clients, region: game::Region, plan: &fetch::Pl
         }
     }
     let asked = fetch_plan.need_stats.iter().filter(|n| **n).count();
-    fetch::fetch_progressive(clients, region, &fetch_plan, opts, |i, update| players[i].apply(update)).await;
+    let mut came = 0;
+    fetch::fetch_progressive(clients, region, &fetch_plan, opts, |i, update| {
+        if viewing.is_some() && matches!(update, fetch::Update::Stats(_)) {
+            came += 1;
+            VIEWED.store((30 * came / asked.max(1)).min(30) as u64, Ordering::Relaxed);
+        }
+        players[i].apply(update)
+    })
+    .await;
     (players, asked)
 }
 
@@ -985,10 +1112,10 @@ fn repair_history(cfg: &Cfg, relay: Option<&relay::Relay>, id: &str, header: &Va
         // A historical namesake must never replace the current owner of a cached name.
         let cache = cache::PlayerCache::load(Some(cfg.data.join("players.json")));
         let plan = cache.roster_plan(region, &subset, opts, &ids);
-        let own = relay.and_then(|_| relay::Relay::new(&cfg.data).ok());
+        let own = viewing_relay(&cfg.data, relay, false);
         let clients = fetch::Clients::new()?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let (players, asked) = runtime.block_on(lookup(&clients, region, &plan, opts, id, own.as_ref()));
+        let (players, asked) = runtime.block_on(lookup(&clients, region, &plan, opts, id, Some(Viewing(own.as_ref()))));
         eprintln!("{id}: 国服回放缺 {} 人，录像能补编号 {} 人，直查 {asked} 人", missing.len(), subset.vehicles.len());
         Ok(players)
     })?;
@@ -1004,15 +1131,19 @@ fn repair_history(cfg: &Cfg, relay: Option<&relay::Relay>, id: &str, header: &Va
 
 /// 录像回放 (实验): where the log of one replay is, as {"dir", "id"}, or {"error"}. A battle with a log in the history is
 /// shown from that log (CN can repair missing rows in a copy); any other is run through the live pipeline into `replay-view` beside
-/// live-log, which the next one empties: it never goes into the history or the stats.
+/// live-log, which the next one empties: it never goes into the history or the stats. So is a battle whose log has
+/// nobody's record as of then, for the joint models alone: the page still shows the log.
 pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &Path) -> String {
-    let answer = || -> Result<Value> {
+    // held to the end: the joint models read the log in `replay-view`
+    let mut _busy = None;
+    let mut answer = || -> Result<Value> {
         let cfg = cfg.context("后台还没准备好，稍等再试")?;
-        let _busy = match cfg.view_busy.try_lock() {
+        _busy = Some(match cfg.view_busy.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => anyhow::bail!("上一次回放还在准备"),
-        };
+        });
+        VIEWED.store(0, Ordering::Relaxed);
         let name = file.file_name().and_then(|n| n.to_str()).filter(|_| replay::is_replay(file)).context("不是对局录像")?;
         let src_dir = cfg.data.join("replay-view-src");
         let stage = cfg.data.join("replay-view");
@@ -1086,32 +1217,90 @@ pub(crate) fn view(cfg: Option<&Arc<Cfg>>, relay: Option<&relay::Relay>, file: &
                 (id, copy)
             }
         };
-        if !cn && !wg_clan && history::read_log(&logs, &id).is_some() {
+        let old = history::read_log(&logs, &id).filter(|_| !cn && !wg_clan);
+        if old.as_ref().is_some_and(|old| has_inputs(old) || replay::results(&stream).is_none()) {
             return Ok(json!({ "dir": logs, "id": id }));
         }
         if !cn {
             replay::results(&stream).context("录像里没有结算：对局没打完")?;
         }
-        if !radar_core::own::absent(&stage) && !radar_core::own::dir(&stage) {
-            radar_core::own::remove_dir_all(&stage)?;
-        }
-        let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
         let file = file.as_path();
-        // one battle's lookups, as a battle being played makes them: the slow clients are for imports of dozens (user,
-        // 2026-12-18: a replay of 24 unknown Lesta players took 35 s with them; "怎么这么慢")
-        let clients = fetch::Clients::new()?;
-        // multi-threaded: the full mode's lookups use block_in_place
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        // the shared cache through a client of its own: the server's pooled connections would be driven by this
-        // runtime's tasks, which die with it below
-        let own = relay.and_then(|_| relay::Relay::new(&cfg.data).map_err(|e| eprintln!("共享缓存不可用: {e:#}")).ok());
-        // shown with whoever was found: a replay view goes nowhere, and a later one looks the rest up again
-        let job = runtime.block_on(prepare(cfg, &clients, &id, file, &read, false, own.as_ref(), Some((arena, stream)), None))?;
-        let missed = job.missed.clone();
-        run_through(cfg, &stage, job, true)?;
-        Ok(json!({ "dir": stage, "id": id, "missed": missed }))
+        let rerun = || rerun(cfg, relay, &stage, &id, file, (arena, stream));
+        if old.is_some() {
+            let mut found = json!({ "dir": logs, "id": id });
+            match rerun() {
+                Ok(missed) => (found["joint_dir"], found["missed"]) = (json!(stage), json!(missed)),
+                Err(e) => eprintln!("{id}: 旧局的新模型补算不了，按记录回放: {e:#}"),
+            }
+            return Ok(found);
+        }
+        Ok(json!({ "missed": rerun()?, "dir": stage, "id": id }))
     };
-    answer().unwrap_or_else(|e| json!({ "error": format!("{e:#}") })).to_string()
+    let mut found = answer().unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+    // the joint models' numbers beside the log, which has the original model's alone
+    let from = found.as_object_mut().and_then(|f| f.remove("joint_dir")).unwrap_or_else(|| found["dir"].clone());
+    let joint = || {
+        let (cfg, log) = (cfg?, history::read_log(Path::new(from.as_str()?), found["id"].as_str()?)?);
+        let (header, stream) = replay::read(file).ok()?;
+        let before = viewed();
+        let tell = |part: f64| VIEWED.store(before + ((100 - before) as f64 * part) as u64, Ordering::Relaxed);
+        crate::replay_joint::of_log(&cfg.data, &cfg.models, cfg.plans, &log, &header, &stream, tell)
+    };
+    if let Some(joint) = joint() {
+        found["joint"] = joint;
+    }
+    found.to_string()
+}
+
+/// Builds a dedicated relay client for replay viewing, preserving `ask_only` under MSIX builds.
+fn viewing_relay(data: &Path, relay: Option<&relay::Relay>, log_err: bool) -> Option<relay::Relay> {
+    let own = relay.and_then(|_| {
+        relay::Relay::new(data)
+            .map_err(|e| if log_err { eprintln!("共享缓存不可用: {e:#}"); })
+            .ok()
+    });
+    #[cfg(feature = "msix")]
+    let own = own.map(relay::Relay::ask_only);
+    own
+}
+
+/// Whether a log has the players' records as they were known in its battle (`Capture::recall`).
+fn has_inputs(log: &[u8]) -> bool {
+    let head = log.split(|&b| b == b'\n').next().and_then(|line| serde_json::from_slice::<Value>(line).ok());
+    head.is_some_and(|h| h["research"]["inputs"].as_array().is_some_and(|rows| !rows.is_empty()))
+}
+
+/// One replay through the live pipeline into `stage`, with today's records. Returns who was not found, and why.
+fn rerun(cfg: &Cfg, relay: Option<&relay::Relay>, stage: &Path, id: &str, file: &Path, loaded: (Value, Vec<u8>)) -> Result<Option<String>> {
+    if !radar_core::own::absent(stage) && !radar_core::own::dir(stage) {
+        radar_core::own::remove_dir_all(stage)?;
+    }
+    let read: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+    // one battle's lookups, as a battle being played makes them: the slow clients are for imports of dozens (user,
+    // 2026-12-18: a replay of 24 unknown Lesta players took 35 s with them; "怎么这么慢")
+    let clients = fetch::Clients::new()?;
+    // multi-threaded: the full mode's lookups use block_in_place
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    // the shared cache through a client of its own: the server's pooled connections would be driven by this
+    // runtime's tasks, which die with it below
+    let own = viewing_relay(&cfg.data, relay, true);
+    // the clans are asked for once the players are there, at most one for each of a battle's 24
+    let clans = clients.clans.clone();
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if clans.started() > 0 {
+                VIEWED.fetch_max(30 + clans.started().min(24) * 10 / 24, Ordering::Relaxed);
+            }
+        }
+    });
+    // shown with whoever was found: a replay view goes nowhere, and a later one looks the rest up again
+    let job = runtime.block_on(prepare(cfg, &clients, id, file, &read, false, Some(Viewing(own.as_ref())), Some(loaded), None))?;
+    let missed = job.missed.clone();
+    drop(runtime);
+    VIEWED.store(40, Ordering::Relaxed);
+    run_through(cfg, stage, job, true)?;
+    Ok(missed)
 }
 
 /// One battle's log as `serve` would have written it: the battle with its pre-battle chances (marked `imported`),
@@ -1146,11 +1335,18 @@ fn run_through(cfg: &Cfg, stage: &Path, job: Job, keep_unrecorded: bool) -> Resu
     let source = if again { "again" } else { "import" };
     let mut capture = Capture::new(&arena, job.region, source, mode, cfg.personal, &catalog, &expected);
     capture.snapshot(&seats, stats, view.win.margin, None, 0, branch);
-    feed.capture();
+    feed.capture(arena.match_group.as_ref().is_some_and(|g| cfg.uploads.contains(g)));
     if let Some((inputs, missing)) = job.full {
         feed.full(inputs, missing);
     }
-    let (lines, interrupted) = lines(&mut feed, &stream, &job.id);
+    // a replay to be looked at (`view`) has a frame of every second it can: the joint models' numbers go by them
+    let viewing = keep_unrecorded && !again;
+    let phase = if viewing { mid_second(&cfg.models, &arena, &stream).unwrap_or(0.0) } else { 0.0 };
+    let (lines, interrupted) = lines(&mut feed, &stream, phase, &job.id, |part| {
+        if viewing {
+            VIEWED.store(40 + (20.0 * part) as u64, Ordering::Relaxed);
+        }
+    });
     capture.finish(&mut feed, &catalog, interrupted);
     // Operations have no settlement pass in live-log. The replay is already open on regeneration.
     if arena::operation(arena.match_group.as_deref()) && !capture.data.is_null() {
@@ -1176,10 +1372,12 @@ fn run_through(cfg: &Cfg, stage: &Path, job: Job, keep_unrecorded: bool) -> Resu
 }
 
 /// Every live line of a finished replay's stream, as `one_battle` logs them: one per piece of `pieces`. An error
-/// ends them where the live feed would have stopped.
-fn lines(feed: &mut LiveFeed, stream: &[u8], id: &str) -> (Vec<String>, bool) {
-    let mut out = Vec::new();
-    for piece in pieces(stream) {
+/// ends them where the live feed would have stopped. `tell` hears how much of the stream is through.
+fn lines(feed: &mut LiveFeed, stream: &[u8], phase: f32, id: &str, tell: impl Fn(f64)) -> (Vec<String>, bool) {
+    let (mut out, mut read) = (Vec::new(), 0);
+    for piece in pieces(stream, phase) {
+        read += piece.len();
+        tell(read as f64 / stream.len() as f64);
         match feed.push(piece) {
             Ok(Poll::Line(line)) => out.push(line.to_string()),
             Ok(_) => {}
@@ -1194,19 +1392,40 @@ fn lines(feed: &mut LiveFeed, stream: &[u8], id: &str) -> (Vec<String>, bool) {
 }
 
 /// A packet stream in the pieces the game might have written it in: each ends with the first packet of a new second
-/// of the replay clock, so the feed gives one line per second of battle time.
-fn pieces(stream: &[u8]) -> Vec<&[u8]> {
-    let (mut pos, mut from, mut due, mut out) = (0, 0, 1.0, Vec::new());
+/// of the replay clock, a second beginning `phase` after the full one, so the feed gives one line per second of battle
+/// time.
+fn pieces(stream: &[u8], phase: f32) -> Vec<&[u8]> {
+    let (mut pos, mut from, mut due, mut out) = (0, 0, 1.0 + phase, Vec::new());
     while let Some(p) = replay::next_packet(stream, &mut pos) {
         if p.time >= due {
             out.push(&stream[from..pos]);
-            (from, due) = (pos, p.time.floor() + 1.0);
+            (from, due) = (pos, (p.time - phase).floor() + 1.0 + phase);
         }
     }
     if from < stream.len() {
         out.push(&stream[from..]);
     }
     out
+}
+
+/// Where the replay clock stands, past its full second, halfway between two battle seconds: cut there, no second is
+fn mid_second(models: &Path, arena: &arena::Arena, stream: &[u8]) -> Option<f32> {
+    let defs = live::Defs::load_cached(&models.join("defs"), arena.client_version_from_xml.as_deref()?).ok()?;
+    let mut follower = live::Follower::new(live::Decoder::new_shared(defs));
+    let (mut pos, mut from, mut last) = (0, 0, None);
+    let (mut turns, mut x, mut y) = (0, 0f32, 0f32);
+    // the mean of the first minute's turns, on the circle of one second
+    while let Some(p) = replay::next_packet(stream, &mut pos).filter(|_| turns < 60) {
+        follower.feed(&stream[from..pos]);
+        from = pos;
+        let now = follower.decoder.running_second();
+        if last.is_some() && now > last {
+            let (sin, cos) = (p.time.fract() * std::f32::consts::TAU).sin_cos();
+            (turns, x, y) = (turns + 1, x + cos, y + sin);
+        }
+        last = now;
+    }
+    (turns > 0).then(|| (y.atan2(x) / std::f32::consts::TAU + 0.5).rem_euclid(1.0))
 }
 
 #[cfg(test)]
@@ -1222,14 +1441,17 @@ mod tests {
     fn a_stream_is_cut_once_a_second_of_its_clock() {
         let times = [0.0, 0.4, 1.0, 1.2, 1.9, 2.0, 5.5, 5.6, 6.5, 0.0];
         let stream: Vec<u8> = times.iter().flat_map(|t| packet(*t)).collect();
-        let cut: Vec<usize> = pieces(&stream).iter().map(|p| p.len() / 15).collect();
+        let cut: Vec<usize> = pieces(&stream, 0.0).iter().map(|p| p.len() / 15).collect();
         // ends at 1.0, 2.0, 5.5 and 6.5; the closing packet (time 0) is the rest
         assert_eq!(cut, [3, 3, 1, 2, 1]);
-        assert_eq!(pieces(&stream).concat(), stream);
+        assert_eq!(pieces(&stream, 0.0).concat(), stream);
+        // half a second later: ends at 1.9, 5.5 and 6.5
+        let late: Vec<usize> = pieces(&stream, 0.5).iter().map(|p| p.len() / 15).collect();
+        assert_eq!(late, [5, 2, 2, 1]);
         // half a packet at the end is handed on too: the feed keeps it for later, as with the growing file
         let cut_short = &stream[..stream.len() - 4];
-        assert_eq!(pieces(cut_short).concat(), cut_short);
-        assert!(pieces(&[]).is_empty());
+        assert_eq!(pieces(cut_short, 0.0).concat(), cut_short);
+        assert!(pieces(&[], 0.0).is_empty());
     }
 
     /// A data folder with rows of three battles of today that have a replay (the middle one of a client there are no
@@ -1271,7 +1493,7 @@ mod tests {
         players.store(game::Region::Asia, &plan, &[p], fetch::Options::default(), true);
         players.save().unwrap();
         let recent = Arc::new(Recent::open(store::Store::open(data.join("recent.jsonl"))));
-        let cfg = Cfg { models: data.join("models"), region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: vec![replays], plans: None, blame: None, data, listing: Default::default(), view_busy: Default::default() };
+        let cfg = Cfg { models: data.join("models"), region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: vec![replays], plans: None, blame: None, data, listing: Default::default(), uploads: Vec::new(), view_busy: Default::default() };
         (Arc::new(cfg), recent, ids)
     }
 
@@ -1315,6 +1537,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_import_gives_battle_n_the_session_of_earlier_battles() {
+        if radar_model_sys::is_stub() { return; }
         let (cfg, _recent, _) = folder("parallel_session");
         let _ = std::fs::remove_dir_all(&cfg.data);
         let (logs, replays, defs) = (cfg.data.join("live-log"), cfg.replays[0].clone(), cfg.models.join("defs"));
@@ -1457,6 +1680,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_import_redo_after_failed_predecessor_keeps_committed_session() {
+        if radar_model_sys::is_stub() { return; }
         let (cfg, _recent, _) = folder("parallel_redo_session");
         let _ = std::fs::remove_dir_all(&cfg.data);
         let (logs, replays, defs) = (cfg.data.join("live-log"), cfg.replays[0].clone(), cfg.models.join("defs"));
@@ -1663,6 +1887,7 @@ mod tests {
                 plans: Plans::load(Mode::NoApi).ok(),
                 blame: Blame::load(),
                 listing: Default::default(),
+                uploads: Vec::new(),
                 view_busy: Default::default(),
             });
             (data, cfg, recent)
@@ -1912,6 +2137,7 @@ mod tests {
             plans: None,
             blame: None,
             listing: Default::default(),
+            uploads: Vec::new(),
             view_busy: Default::default(),
         };
         let mut cache = cache::PlayerCache::load(Some(cfg.data.join("players.json")));
@@ -1959,8 +2185,8 @@ mod tests {
             out
         };
         let (eu, asia, none) = (dir.join("eu.wowsreplay"), dir.join("asia.wowsreplay"), dir.join("none.wowsreplay"));
-        std::fs::write(&eu, make(&[b"{}", b"{}", b"676290577.2672910269405981"])).unwrap();
-        std::fs::write(&asia, make(&[b"{}", b"{}", b"2031646775.2257840335098075"])).unwrap();
+        std::fs::write(&eu, make(&[b"{}", b"{}", b"500000901.2672910269405981"])).unwrap();
+        std::fs::write(&asia, make(&[b"{}", b"{}", b"2000000910.2257840335098075"])).unwrap();
         std::fs::write(&none, make(&[b"{}"])).unwrap();
         assert_eq!(replay_region(&eu, game::Region::Asia, false, "eu"), game::Region::Eu);
         assert_eq!(replay_region(&asia, game::Region::Eu, false, "asia"), game::Region::Asia);
@@ -1999,9 +2225,9 @@ mod tests {
         let grown = std::env::temp_dir().join(format!("potato-radar-import-live-{}.wowsreplay", std::process::id()));
         let mut out = std::fs::File::create(&grown).unwrap();
         let mut live = LiveFeed::open(&arena, &view, &models, Some(&grown), &expected_file, plan()).unwrap();
-        live.capture();
+        live.capture(true);
         let mut want = Vec::new();
-        for piece in pieces(&stream) {
+        for piece in pieces(&stream, 0.0) {
             out.write_all(piece).unwrap();
             if let Poll::Line(line) = live.poll().unwrap() {
                 want.push(line.to_string());
@@ -2012,8 +2238,8 @@ mod tests {
         std::fs::remove_file(&grown).unwrap();
 
         let mut feed = LiveFeed::open(&arena, &view, &models, None, &expected_file, plan()).unwrap();
-        feed.capture();
-        let (got, interrupted) = lines(&mut feed, &stream, "test");
+        feed.capture(true);
+        let (got, interrupted) = lines(&mut feed, &stream, 0.0, "test", |_| {});
         assert!(!interrupted);
         assert!(live_trace == feed.take_trace(interrupted).unwrap(), "live and imported observations differ");
         eprintln!("{}: {} 行，{} 字节", file.display(), got.len(), got.iter().map(String::len).sum::<usize>());
@@ -2030,13 +2256,14 @@ mod tests {
 
     /// The logs `run_through` writes for the replays listed in RADAR_COMPARE_REPLAYS (one path a line), each into
     /// The players come from this machine's player cache whatever their age, nobody is looked up; the tables are the
-    /// data folder's.
+    /// data folder's. With RADAR_COMPARE_SIGNALS every mode counts as shared.
     #[test]
     #[ignore = "reads replays, the player cache and the tables of this machine"]
     fn logs_for_comparing_two_builds() {
         let (Some(list), Some(out)) = (std::env::var_os("RADAR_COMPARE_REPLAYS"), std::env::var_os("RADAR_COMPARE_OUT")) else { return };
         let data = radar_core::data::dir();
-        let cfg = Cfg { data: data.clone(), models: crate::models_dir(&data), region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: Vec::new(), plans: Plans::load(Mode::NoApi).ok(), blame: Blame::load(), listing: Default::default(), view_busy: Default::default() };
+        let uploads = std::env::var_os("RADAR_COMPARE_SIGNALS").map_or_else(Vec::new, |_| radar_core::upload::MODES.iter().map(|m| (*m).to_owned()).collect());
+        let cfg = Cfg { data: data.clone(), models: crate::models_dir(&data), region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: Vec::new(), plans: Plans::load(Mode::NoApi).ok(), blame: Blame::load(), listing: Default::default(), uploads, view_busy: Default::default() };
         let players = cache::PlayerCache::load(Some(data.join("players.json")));
         for file in std::fs::read_to_string(list).unwrap().lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from) {
             let id = store::replay_id(file.file_name().unwrap().to_str().unwrap()).unwrap().to_string();
@@ -2061,7 +2288,7 @@ mod tests {
         let cfg = Cfg {
             models: crate::models_dir(&radar_core::data::dir()), data, region: game::Region::Asia,
             opts: fetch::Options::default(), personal: false, replays: Vec::new(), plans: Plans::load(Mode::NoApi).ok(),
-            blame: Blame::load(), listing: Default::default(), view_busy: Default::default(),
+            blame: Blame::load(), listing: Default::default(), uploads: Vec::new(), view_busy: Default::default(),
         };
         let (mut recorded, mut ops) = (0, 0);
         for file in files.lines().filter(|s| !s.is_empty()).map(PathBuf::from) {
@@ -2107,7 +2334,7 @@ mod tests {
         let cfg = Cfg {
             models: crate::models_dir(&radar_core::data::dir()), data: std::env::temp_dir().join("refresh-modes"),
             region: game::Region::Asia, opts: fetch::Options::default(), personal: false, replays: Vec::new(),
-            plans: None, blame: None, listing: Default::default(), view_busy: Default::default(),
+            plans: None, blame: None, listing: Default::default(), uploads: Vec::new(), view_busy: Default::default(),
         };
         let mut seen = HashSet::new();
         for file in files.lines().filter(|s| !s.is_empty()).map(PathBuf::from) {
@@ -2147,7 +2374,7 @@ mod tests {
         let cfg = Cfg {
             models: crate::models_dir(&radar_core::data::dir()), data, region: game::Region::Asia,
             opts: fetch::Options::default(), personal: false, replays: vec![replays.clone()], plans: None,
-            blame: None, listing: Default::default(), view_busy: Default::default(),
+            blame: None, listing: Default::default(), uploads: Vec::new(), view_busy: Default::default(),
         };
         let modes = upload::MODES.map(str::to_owned);
         let (mut paired, mut reused, mut sizes, mut outcomes) = (0, 0, Vec::new(), 0);
@@ -2232,7 +2459,7 @@ mod tests {
                 eprintln!("{name}: no definitions for this client");
                 continue;
             };
-            let (lines, interrupted) = lines(&mut feed, &stream, &name);
+            let (lines, interrupted) = lines(&mut feed, &stream, 0.0, &name, |_| {});
             assert!(!interrupted);
             let frames: Vec<Value> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
             let with = frames.iter().filter(|f| f["live"].get("places").is_some()).count();
@@ -2634,6 +2861,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn once_and_commit_refuse_junction_at_live_log() {
+        if radar_model_sys::is_stub() { return; }
         let (cfg, _recent, _) = folder("once_junc");
         let _ = std::fs::remove_dir_all(&cfg.data);
         let (logs, replays, defs) = (cfg.data.join("live-log"), cfg.replays[0].clone(), cfg.models.join("defs"));
@@ -2699,6 +2927,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cfg.data);
     }
 
+    /// A log without its players' records is run again for the joint models; one that cannot be opens as it was.
+    #[test]
+    fn an_old_log_whose_joint_numbers_fail_is_still_shown() {
+        assert!(has_inputs(b"{\"research\":{\"inputs\":[{}]}}\n{}"));
+        assert!(!has_inputs(b"{\"research\":{\"inputs\":[]}}") && !has_inputs(b"{\"battle\":{}}\n") && !has_inputs(b""));
+        let (cfg, _, _) = folder("view_old_log");
+        // no definitions of this client: the run stops before anybody is looked up
+        let header = json!({ "dateTime": "12.12.2026 18:57:24", "matchGroup": "pvp", "clientVersionFromXml": "14,9,0,1",
+            "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 4279154384u64 }] });
+        let file = cfg.replays[0].join("20261212_185724_x.wowsreplay");
+        std::fs::write(&file, make_replay(&header, Some(&json!({ "accountDBID": 1 })))).unwrap();
+        let logs = cfg.data.join("live-log");
+        std::fs::write(logs.join("20261212_185724.jsonl"), "{\"battle\":{}}\n").unwrap();
+        let answer: Value = serde_json::from_str(&view(Some(&cfg), None, &file)).unwrap();
+        assert_eq!(answer, json!({ "dir": logs, "id": "20261212_185724" }));
+        std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
     #[test]
     fn view_preserves_renamed_replay_in_replay_view() {
         let (cfg, _, _) = folder("view_preserve_rv");
@@ -2738,6 +2984,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn import_tmp_and_again_tmp_junctions_are_not_emptied() {
+        if radar_model_sys::is_stub() { return; }
         let (cfg, _recent, _) = folder("tmp_junc");
         let _ = std::fs::remove_dir_all(&cfg.data);
         let (logs, replays, defs) = (cfg.data.join("live-log"), cfg.replays[0].clone(), cfg.models.join("defs"));
@@ -3039,5 +3286,427 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&cfg.data).unwrap();
+    }
+
+    /// An empty data folder that can import the Lesta replay whose bytes come with it: definitions and its one player known.
+    fn lesta_folder(name: &str) -> (Arc<Cfg>, Vec<u8>) {
+        let (cfg, _, _) = folder(name);
+        let _ = std::fs::remove_dir_all(&cfg.data);
+        let (logs, replays, defs) = (cfg.data.join("live-log"), cfg.replays[0].clone(), cfg.models.join("defs"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&replays).unwrap();
+        std::fs::create_dir_all(&defs).unwrap();
+        std::fs::write(defs.join("26_12_0.json"), r#"{"version":"t","types":[],"entities":[],"hooks":{},"players":{"player":{},"bot":{},"observer":{}}}"#).unwrap();
+
+        let mut players = cache::PlayerCache::load(Some(cfg.data.join("players.json")));
+        let names = ["Player_01".to_string()];
+        let plan = players.plan(game::Region::Ru, &names, fetch::Options::default(), cache::KEEP_SECS);
+        let p = fetch::RawPlayer { account_id: Some("1".into()), status: fetch::Status::Ready, ..fetch::RawPlayer::new("Player_01") };
+        players.store(game::Region::Ru, &plan, &[p], fetch::Options::default(), true);
+        players.save().unwrap();
+
+        let mut row = vec![json!(0); 124];
+        (row[0], row[1], row[6], row[7], row[8], row[20], row[29], row[31], row[32]) = (
+            json!(1),
+            json!("Player_01"),
+            json!(0),
+            json!(3529455312u64),
+            json!(0),
+            json!(700.0),
+            json!(true),
+            json!(1000.0),
+            json!(1500.0),
+        );
+        let mut full = vec![json!(0); 602];
+        full[..124].clone_from_slice(&row);
+        full[127] = json!(50000.0);
+        let res = json!({
+            "arenaUniqueID": 1,
+            "accountDBID": 1,
+            "commonList": [0, 0, 0, 0, 0, 0, 0, 0, 700],
+            "playersPublicInfo": { "1": row },
+            "fullDataList": full
+        });
+        let arena = json!({
+            "vehicles": [{ "id": 1, "name": "Player_01", "relation": 0, "shipId": 3529455312u64 }],
+            "matchGroup": "pvp",
+            "playersPerTeam": 12,
+            "mapName": "spaces/46_Estuary",
+            "dateTime": "18.12.2026 10:00:00",
+            "clientVersionFromExe": "26,12,0,1",
+            "clientVersionFromXml": "26,12,0,1"
+        });
+        (cfg, make_replay(&arena, Some(&res)))
+    }
+
+    /// The import and the ordinary syncs around it, over `lesta_folder`'s replays.
+    async fn import_from(cfg: &Arc<Cfg>, recent: &Arc<Recent>, since: i64) {
+        let (state, status) = (Mutex::new(Served::default()), Arc::new(Status::default()));
+        let read_fn: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+        let fill_fn: Arc<Fill> = Arc::new(|_cfg, _stage, _job| Ok(Staged::Done(Log { margin: Some(0.5), ..Default::default() })));
+        assert_eq!(once(cfg, recent, &state, &status, since, &read_fn, &fill_fn).await.unwrap(), 0);
+    }
+
+    /// `days` before now, as a replay's id.
+    fn days_ago(days: i64) -> String {
+        history::format_battle_time(default_since() + (DAYS - days) * 86_400).unwrap()
+    }
+
+    fn ids(recent: &Recent) -> Vec<String> {
+        recent.rows().into_iter().map(|r| r.id).collect()
+    }
+
+    /// An install from before `unread-before.txt` (rows on disk, no such file): its import's bound outlives the import.
+    #[tokio::test]
+    async fn an_upgraded_installs_import_bounds_every_later_sync() {
+        let (cfg, bytes) = lesta_folder("upgraded_30d");
+        let (logs, replays) = (cfg.data.join("live-log"), cfg.replays[0].clone());
+        let put = |id: &str| std::fs::write(replays.join(format!("{id}_x.korablireplay")), &bytes).unwrap();
+        let open = || Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        let (kept, old, month) = (days_ago(300), days_ago(40), days_ago(10));
+
+        // before any import an upgraded install reads every replay there is, as it always has
+        put(&kept);
+        let recent = open();
+        recent.sync_now(&cfg.replays, &logs);
+        start(&cfg.data, &days_ago(0), &recent, &Status::default()).unwrap();
+        assert_eq!((ids(&recent), store::unread_before(&cfg.data)), (vec![kept.clone()], None));
+
+        // the click, the import, and its marker gone once it is done
+        put(&old);
+        put(&month);
+        let since = begin(&cfg.data, default_since(), &recent).unwrap();
+        import_from(&cfg, &recent, since).await;
+        std::fs::remove_file(marker(&cfg.data)).unwrap();
+        assert_eq!(ids(&recent), [kept.clone(), month.clone()], "the old row stays, the import takes its month");
+        assert_eq!(store::unread_prompt(&cfg.data), None, "the import is done: nothing to nudge for");
+
+        // an ordinary sync, and one after a restart
+        recent.sync_now(&cfg.replays, &logs);
+        assert_eq!(ids(&recent), [kept.clone(), month.clone()], "a replay from before the import's bound came in later");
+        let recent = open();
+        start(&cfg.data, &days_ago(0), &recent, &Status::default()).unwrap();
+        let new = days_ago(0);
+        put(&new);
+        recent.sync_now(&cfg.replays, &logs);
+        assert_eq!(ids(&recent), [kept.clone(), month.clone(), new.clone()]);
+
+        // a wider import moves the bound back; a later one never moves it forward
+        std::fs::write(marker(&cfg.data), json!({ "since": default_since() - 15 * 86_400 }).to_string()).unwrap();
+        let since = begin(&cfg.data, default_since(), &recent).unwrap();
+        import_from(&cfg, &recent, since).await;
+        assert_eq!(ids(&recent), [kept, old, month, new]);
+        std::fs::remove_file(marker(&cfg.data)).unwrap();
+        let floor = store::unread_before(&cfg.data);
+        begin(&cfg.data, default_since(), &recent).unwrap();
+        assert_eq!(store::unread_before(&cfg.data), floor);
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    /// An import cut short by a version that kept no bound: the start's own sync comes before the import carries on.
+    #[tokio::test]
+    async fn a_start_after_an_import_cut_short_syncs_within_its_bound() {
+        let (cfg, bytes) = lesta_folder("resumed_30d");
+        let (old, month) = (days_ago(40), days_ago(10));
+        for id in [&old, &month] {
+            std::fs::write(cfg.replays[0].join(format!("{id}_x.korablireplay")), &bytes).unwrap();
+        }
+        std::fs::write(cfg.data.join("recent.jsonl"), "").unwrap();
+        std::fs::write(marker(&cfg.data), json!({ "since": default_since() }).to_string()).unwrap();
+        let (recent, _, bounded) = started(&cfg);
+        assert!(bounded);
+        recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        assert_eq!(ids(&recent), [month]);
+        assert!(resumes(&cfg.data), "the import still carries on");
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    /// `serve`'s start over `cfg`'s folder: what it opens, and whether an import cut short got its bound on disk.
+    fn started(cfg: &Cfg) -> (Arc<Recent>, Arc<Status>, bool) {
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        let status = Arc::new(Status::default());
+        let bound = start(&cfg.data, &days_ago(0), &recent, &status).is_ok();
+        (recent, status, bound)
+    }
+
+    /// `run` until it waits for a click that never comes.
+    async fn run_out(cfg: &Arc<Cfg>, recent: &Arc<Recent>, status: &Arc<Status>) {
+        let (_, clicks) = tokio::sync::mpsc::unbounded_channel();
+        let fill: Arc<Fill> = Arc::new(|_, _, _| Ok(Staged::Done(Log { margin: Some(0.5), ..Default::default() })));
+        run(cfg.clone(), recent.clone(), Arc::default(), status.clone(), clicks, Arc::new(|p: &Path| replay::read(p)), fill, None).await;
+    }
+
+    /// The bound cannot be moved back for an import cut short: it is not taken for done with nothing to do, the window
+    /// says so, and the next start carries it on.
+    #[tokio::test]
+    async fn an_import_whose_bound_cannot_be_written_waits_for_the_next_start() {
+        let (cfg, bytes) = lesta_folder("refused_bound");
+        let month = days_ago(10);
+        std::fs::write(cfg.replays[0].join(format!("{month}_x.korablireplay")), &bytes).unwrap();
+        std::fs::write(cfg.data.join("recent.jsonl"), "").unwrap();
+        std::fs::write(marker(&cfg.data), json!({ "since": default_since() }).to_string()).unwrap();
+        let bound = cfg.data.join(store::UNREAD_BEFORE);
+        std::fs::write(&bound, format!("{}\nimported", days_ago(0))).unwrap();
+        let writable = std::fs::metadata(&bound).unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&bound, readonly).unwrap();
+
+        let (recent, status, bounded) = started(&cfg);
+        recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        run_out(&cfg, &recent, &status).await;
+        std::fs::set_permissions(&bound, writable).unwrap();
+        assert!(!bounded && resumes(&cfg.data), "the import counted as finished");
+        assert_eq!(status.last_json(), json!({ "refused": true }));
+
+        let (recent, status, bounded) = started(&cfg);
+        recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        run_out(&cfg, &recent, &status).await;
+        assert!(bounded && !resumes(&cfg.data));
+        assert_eq!(ids(&recent), [month]);
+        assert_eq!(status.last_json(), json!({ "filled": 1, "skipped": 0, "left": 0 }));
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    /// No bound can be read or written: the ordinary syncs keep to the waiting import's start all the same.
+    #[test]
+    fn a_start_without_a_readable_bound_keeps_to_the_waiting_imports_start() {
+        let (cfg, bytes) = lesta_folder("no_bound");
+        let (older, month) = (days_ago(50), days_ago(10));
+        for id in [&older, &days_ago(40), &month] {
+            std::fs::write(cfg.replays[0].join(format!("{id}_x.korablireplay")), &bytes).unwrap();
+        }
+        std::fs::write(cfg.data.join("recent.jsonl"), "").unwrap();
+        std::fs::create_dir(cfg.data.join(store::UNREAD_BEFORE)).unwrap();
+        // the start in the marker (45 days here), not a month from today
+        for (since, want) in [(default_since() - 15 * 86_400, vec![days_ago(40), month.clone()]), (-5, vec![month.clone()])] {
+            let _ = std::fs::remove_file(cfg.data.join("recent.jsonl"));
+            std::fs::write(marker(&cfg.data), json!({ "since": since }).to_string()).unwrap();
+            let (recent, _, bounded) = started(&cfg);
+            recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+            let got: Vec<String> = ids(&recent).iter().map(|id| id[..8].into()).collect();
+            assert_eq!((bounded, got), (false, want.iter().map(|id| id[..8].to_string()).collect()), "since {since}");
+        }
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    /// A bound shaped like a date but none lets nothing older in once the waiting import's start is put in its place.
+    #[test]
+    fn a_bound_that_is_no_date_gives_way_to_the_waiting_imports_start() {
+        let (cfg, bytes) = lesta_folder("no_date_bound");
+        let month = days_ago(10);
+        for id in [&days_ago(50), &month] {
+            std::fs::write(cfg.replays[0].join(format!("{id}_x.korablireplay")), &bytes).unwrap();
+        }
+        std::fs::write(cfg.data.join("recent.jsonl"), "").unwrap();
+        std::fs::write(marker(&cfg.data), json!({ "since": default_since() }).to_string()).unwrap();
+        std::fs::write(cfg.data.join(store::UNREAD_BEFORE), "00000000_000000\nimported").unwrap();
+        let (recent, _, bounded) = started(&cfg);
+        recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        assert_eq!((bounded, ids(&recent)), (true, vec![month]));
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    /// The start that replaces a damaged marker's is worked out once, from the start's own `now`: the marker holds it and
+    /// so does the memory the syncs go by while no bound can be written.
+    #[test]
+    fn a_damaged_marker_and_the_memory_get_the_same_new_start() {
+        let (cfg, bytes) = lesta_folder("one_start");
+        let since = history::parse_battle_time("20260601_120000").unwrap() - DAYS * 86_400;
+        let id = |secs| history::format_battle_time(secs).unwrap();
+        for id in [id(since - 1), id(since)] {
+            std::fs::write(cfg.replays[0].join(format!("{id}_x.korablireplay")), &bytes).unwrap();
+        }
+        std::fs::write(cfg.data.join("recent.jsonl"), "").unwrap();
+        std::fs::write(marker(&cfg.data), "{\"since\":").unwrap();
+        std::fs::create_dir(cfg.data.join(store::UNREAD_BEFORE)).unwrap();
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        assert!(start(&cfg.data, "20260601_120000", &recent, &Status::default()).is_err());
+        recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        assert_eq!((marked(&cfg.data).unwrap(), ids(&recent)), (Some(since), vec![id(since)]));
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    /// A start in June that could not write a damaged marker anew, with a battle from after the start it took instead and
+    /// before the one a click today takes; the marker can be written again.
+    fn june_start(name: &str) -> (Arc<Cfg>, Arc<Recent>, Arc<Status>) {
+        let (cfg, bytes) = lesta_folder(name);
+        std::fs::write(cfg.replays[0].join("20260520_120000_x.korablireplay"), &bytes).unwrap();
+        std::fs::write(cfg.data.join("recent.jsonl"), "").unwrap();
+        std::fs::write(marker(&cfg.data), "broken").unwrap();
+        let writable = std::fs::metadata(marker(&cfg.data)).unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(marker(&cfg.data), readonly).unwrap();
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl"))));
+        let status = Arc::new(Status::default());
+        assert!(start(&cfg.data, "20260601_120000", &recent, &status).is_err());
+        std::fs::set_permissions(marker(&cfg.data), writable).unwrap();
+        assert_eq!(marked(&cfg.data).unwrap(), None, "still the damaged one");
+        (cfg, recent, status)
+    }
+
+    /// The click after such a start writes the marker and the bound; the bound cannot be read when `run` gets to it.
+    #[tokio::test]
+    async fn a_click_after_a_failed_start_moves_the_start_in_memory_too() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (cfg, recent, status) = june_start("retry_floor");
+        let since = go(&cfg.data, &status, &recent).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(cfg.data.join(store::UNREAD_BEFORE)).unwrap();
+        run_out(&cfg, &recent, &status).await;
+        recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        drop(held);
+        assert_eq!((status.refused(), marked(&cfg.data).unwrap()), (true, Some(since)), "still waiting");
+        assert!(ids(&recent).is_empty(), "a battle from before the waiting import's start came in");
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    /// The same, with only the marker written by the click: it is refused, but the import that was waiting still is.
+    #[test]
+    fn a_refused_click_on_a_waiting_import_moves_the_start_in_memory_too() {
+        let (cfg, recent, status) = june_start("retry_no_bound");
+        std::fs::create_dir(cfg.data.join(store::UNREAD_BEFORE)).unwrap();
+        assert_eq!(go(&cfg.data, &status, &recent), None);
+        assert!(marked(&cfg.data).unwrap().is_some(), "still waiting, with a start of its own now");
+        recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        assert!(ids(&recent).is_empty(), "a battle from before the waiting import's start came in");
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    /// Nothing waits after a first click that was refused: an install that never imported goes on reading every replay.
+    #[test]
+    fn a_refused_first_click_leaves_no_start_in_memory() {
+        let (cfg, bytes) = lesta_folder("refused_first");
+        let old = days_ago(50);
+        std::fs::write(cfg.replays[0].join(format!("{old}_x.korablireplay")), &bytes).unwrap();
+        std::fs::write(cfg.data.join("recent.jsonl"), "").unwrap();
+        std::fs::create_dir(cfg.data.join(store::UNREAD_BEFORE)).unwrap();
+        let (recent, status, _) = started(&cfg);
+        assert_eq!(go(&cfg.data, &status, &recent), None);
+        recent.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        assert_eq!((resumes(&cfg.data), ids(&recent)), (false, vec![old]));
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    /// A marker another program holds open is not a damaged one: its start is not replaced by a new one.
+    #[test]
+    fn a_marker_that_cannot_be_read_now_keeps_its_start() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (cfg, _) = lesta_folder("held_marker");
+        let text = json!({ "since": default_since() - 15 * 86_400 }).to_string();
+        std::fs::write(marker(&cfg.data), &text).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(marker(&cfg.data)).unwrap();
+        let (_, status, bounded) = started(&cfg);
+        drop(held);
+        assert!(!bounded && status.refused());
+        assert_eq!(std::fs::read_to_string(marker(&cfg.data)).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    #[test]
+    fn two_writers_leave_the_earlier_bound() {
+        let (cfg, _) = lesta_folder("two_writers");
+        for _ in 0..256 {
+            let _ = std::fs::remove_file(cfg.data.join(store::UNREAD_BEFORE));
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                for cutoff in ["20260101_000000", "20261201_000000"] {
+                    s.spawn(|| {
+                        barrier.wait();
+                        store::move_unread_earlier(&cfg.data, cutoff).unwrap();
+                    });
+                }
+            });
+            assert_eq!(store::unread_before(&cfg.data).as_deref(), Some("20260101_000000"), "the later writer undid the earlier bound");
+        }
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    #[test]
+    fn a_marker_with_an_impossible_start_still_leaves_a_bound() {
+        let (cfg, _) = lesta_folder("bad_since");
+        let (recent, _, _) = started(&cfg);
+        for bad in ["{\"since\":-5}", "{\"since\":9223372036854775807}", "{\"since\":"] {
+            let _ = std::fs::remove_file(cfg.data.join(store::UNREAD_BEFORE));
+            std::fs::write(marker(&cfg.data), bad).unwrap();
+            let since = begin(&cfg.data, default_since(), &recent).unwrap();
+            assert!((default_since() - since).abs() < 60, "{bad}: {since}");
+            assert_eq!(store::unread_before(&cfg.data), history::format_battle_time(since), "{bad}");
+            let v: Value = serde_json::from_slice(&std::fs::read(marker(&cfg.data)).unwrap()).unwrap();
+            assert_eq!(v["since"], json!(since), "{bad}: the next reader takes another start");
+        }
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    #[test]
+    fn a_refused_click_is_told_and_leaves_no_marker() {
+        let (cfg, _) = lesta_folder("refused_click");
+        std::fs::create_dir(cfg.data.join(store::UNREAD_BEFORE)).unwrap();
+        let (recent, status, _) = started(&cfg);
+        assert_eq!(go(&cfg.data, &status, &recent), None);
+        assert_eq!((status.last_json(), status.busy()), (json!({ "refused": true }), false), "the window is told");
+        assert!(!resumes(&cfg.data), "the refused import would run at the next start");
+        // the next click, with the folder out of the way, is an import like any other
+        std::fs::remove_dir(cfg.data.join(store::UNREAD_BEFORE)).unwrap();
+        assert!(go(&cfg.data, &status, &recent).is_some());
+        assert_eq!((status.last_json(), status.busy(), resumes(&cfg.data)), (Value::Null, true, true));
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    #[tokio::test]
+    async fn import_once_excludes_replays_older_than_since_from_stage1_and_seen() {
+        let (cfg, bytes) = lesta_folder("cutoff_30d");
+        let (logs, replays) = (cfg.data.join("live-log"), cfg.replays[0].clone());
+
+        // Mix of replays: 1 year old, 40 days old, and within 30 days (cutoff = 2026-11-23 10:00:00).
+        for id in ["20251220_100000", "20261110_100000", "20261218_100000"] {
+            std::fs::write(replays.join(format!("{id}_x.korablireplay")), &bytes).unwrap();
+        }
+        // Simulate a fresh install on 2026-12-23 10:00:00 clicking "补近 30 天"
+        store::start_unread(&cfg.data, "20261223_100000").unwrap();
+        let since = history::parse_battle_time("20261123_100000").unwrap();
+        let cutoff_id = history::format_battle_time(since).unwrap();
+        assert_eq!(cutoff_id, "20261123_100000");
+        store::move_unread_earlier(&cfg.data, &cutoff_id).unwrap();
+        assert_eq!(store::unread_prompt(&cfg.data), None, "/recent prompt clears after clicking import");
+
+        let seen_table = Arc::new(radar_core::seen::Table::open(cfg.data.join(radar_core::seen::FILE)));
+        let recent = Arc::new(Recent::open(store::Store::open(cfg.data.join("recent.jsonl")).with_seen(seen_table.clone())));
+        let (state, status) = (Mutex::new(Served::default()), Arc::new(Status::default()));
+        let read_fn: Arc<Read> = Arc::new(|f: &Path| replay::read(f));
+        let fill_fn: Arc<Fill> = Arc::new(|_cfg, _stage, _job| Ok(Staged::Done(Log { margin: Some(0.5), ..Default::default() })));
+
+        assert_eq!(once(&cfg, &recent, &state, &status, since, &read_fn, &fill_fn).await.unwrap(), 0);
+
+        let row_ids: Vec<String> = recent.rows().into_iter().map(|r| r.id).collect();
+        assert_eq!(row_ids, vec!["20261218_100000"], "stage 1 must not record replays older than since");
+        assert!(seen_table.has("20261218_100000"));
+        assert!(!seen_table.has("20251220_100000") && !seen_table.has("20261110_100000"), "seen table must not record replays older than since");
+
+        // Post-import normal sync must NOT silently re-import the >30d replays, while still accepting new battles.
+        recent.sync_now(&cfg.replays, &logs);
+        assert_eq!(recent.rows().into_iter().map(|r| r.id).collect::<Vec<_>>(), vec!["20261218_100000"]);
+        std::fs::write(replays.join("20261224_100000_new.korablireplay"), &bytes).unwrap();
+        recent.sync_now(&cfg.replays, &logs);
+        assert_eq!(recent.rows().into_iter().map(|r| r.id).collect::<Vec<_>>(), vec!["20261218_100000", "20261224_100000"]);
+
+        // Also verify stage 1 cutoff works even when unread-before.txt is absent (upgraded install).
+        std::fs::remove_file(cfg.data.join(store::UNREAD_BEFORE)).unwrap();
+        let upgraded = Arc::new(Recent::open(store::Store::open(cfg.data.join("upgraded.jsonl"))));
+        assert_eq!(once(&cfg, &upgraded, &state, &status, since, &read_fn, &fill_fn).await.unwrap(), 0);
+        assert_eq!(upgraded.rows().into_iter().map(|r| r.id).collect::<Vec<_>>(), vec!["20261218_100000", "20261224_100000"]);
+        let _ = std::fs::remove_dir_all(&cfg.data);
+    }
+
+    #[test]
+    fn viewing_relay_respects_msix_ask_only() {
+        let dir = std::env::temp_dir().join(format!("potato-import-viewing-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = relay::Relay::new(&dir).unwrap();
+        assert!(viewing_relay(&dir, None, false).is_none());
+        let own = viewing_relay(&dir, Some(&base), false).unwrap();
+        assert_eq!(own.is_ask_only(), cfg!(feature = "msix"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

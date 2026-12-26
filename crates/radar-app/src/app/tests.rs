@@ -1,4 +1,5 @@
 use super::*;
+use crate::view::Foot;
 use crate::view::tests::{Flat, answer, logged, replayed};
 use std::time::Duration;
 
@@ -371,6 +372,10 @@ fn a_click_on_another_install_is_kept_and_followed() {
     assert_eq!((r.view.prefs.model, r.saved.prefs.model, r.view.prefs.personal), (Mode::NoApi, Mode::NoApi, true));
     r.press(Hit::Toggle(Toggle::Personal));
     assert_eq!((r.saved.prefs.model, r.saved.prefs.personal), (Mode::NoApi, false));
+    // 共享个人修正 is off until ticked, and kept
+    assert!(!r.view.prefs.personal_operator);
+    r.press(Hit::Toggle(Toggle::PersonalOperator));
+    assert!(r.view.prefs.personal_operator && r.saved.prefs.personal_operator);
     r.go(Tab::Focus);
     assert!(!r.want_recent.load(Ordering::Relaxed));
 }
@@ -617,6 +622,23 @@ fn the_backup_rows_word_what_the_server_said() {
     r.backup[1] = "导入了 37 局".into();
     assert_eq!(r.lists().backup, ["", "导入了 37 局"]);
 }
+
+/// 导出诊断日志: the row can be clicked, and says how it went.
+#[test]
+fn the_log_row_says_how_the_export_went() {
+    use std::io::{Error, ErrorKind};
+    assert_eq!(log_note(&Ok(())), "已导出");
+    assert_eq!(log_note(&Err(Error::from(ErrorKind::NotFound))), "没导出成：还没有日志");
+    assert_eq!(log_note(&Err(Error::from(ErrorKind::AlreadyExists))), "没导出成：已有同名文件，换个名字");
+    assert_eq!(log_note(&Err(Error::from(ErrorKind::PermissionDenied))), "没导出成：写不进去，换个文件夹");
+    let mut r = radar(1500.0);
+    r.go(Tab::Settings);
+    r.settle();
+    r.press(Hit::ExportLog);
+    assert!(!r.backing.load(Ordering::Acquire) && r.log_note.is_empty());
+    r.log_note = "已导出".into();
+    assert_eq!(r.lists().log_note, "已导出");
+}
 /// A release newer than this program, as a look for one brings it.
 fn release() -> Release {
     serde_json::from_value(serde_json::json!({"version": "9.9.9", "exe": "radar-app.exe", "size": 8_000_000, "sha256": "", "notes": ["修了一个问题"], "sig": ""})).unwrap()
@@ -636,15 +658,14 @@ fn a_newer_release_asks_once_and_never_over_a_battle() {
     r.live = Model { battle: Some(crate::view::tests::fixture()), ..Default::default() };
     hear(&mut r, News::Checked(Ok(Some((vec![1], release())))));
     assert_eq!((r.view.update, r.owed, r.at(Hit::UpdateNow)), (Update::Found, true, None));
-    // nor does it open in the small window, where it has no room
-    (r.live.ended, r.saved.mini) = (true, true);
-    r.frame();
-    assert_eq!(r.view.update, Update::Found);
-    r.saved.mini = false;
+    // once it ends the window opens, whether or not the mini window is there
+    r.mini(true);
+    r.live.ended = true;
     r.frame();
     r.frame();
-    assert!(r.view.update == Update::Asking && r.at(Hit::UpdateNow).is_some());
+    assert!(r.saved.mini && r.view.update == Update::Asking && r.at(Hit::UpdateNow).is_some());
     assert!(r.at(Hit::Tab(Tab::Settings)).is_none(), "nothing under the window answers");
+    r.mini(false);
     // 以后再说: not again while the program runs, but 设置 still opens it
     r.press(Hit::UpdateLater);
     assert_eq!((r.view.update, r.owed, r.at(Hit::UpdateNow)), (Update::Found, false, None));
@@ -718,6 +739,55 @@ fn the_servers_hint_looks_for_a_newer_release_once() {
     assert!(!r.hint_wanted("10.0.0"));
 }
 
+/// The Store version looks for no release, whoever asks: a start (`check`), the server's hint or a click; the ordinary
+#[test]
+fn the_store_version_never_looks_for_a_release() {
+    for store in [false, true] {
+        let (_tell, news) = channel();
+        let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+        (r.check_hook, r.view.store) = (true, store);
+        assert_eq!(r.hint_wanted("999.0.0"), !store);
+        r.check();
+        assert_eq!(r.checks, usize::from(!store));
+        r.view.update = Update::Idle;
+        r.click(Hit::Check);
+        assert_eq!(r.checks, 2 * usize::from(!store));
+    }
+}
+
+/// Its first window has 服务器代查 ticked and 匿名统计 not (user, 2026-12-24: "代查默认勾上"); an answer given is kept.
+#[test]
+fn the_store_version_starts_with_the_lookup_alone() {
+    let fresh = Saved::default().for_store();
+    assert!(fresh.prefs.relay && !fresh.prefs.stats && !fresh.prefs.share_asked);
+    assert!(fresh.mod_purged, "its first start takes no mod out of the game: that one is the ordinary version's");
+    let mut answered = Saved::default();
+    (answered.prefs.share_asked, answered.prefs.relay) = (true, false);
+    let kept = answered.for_store().prefs;
+    assert!(kept.stats && !kept.relay);
+}
+
+/// Startup settings and self-update gate match the `msix` Cargo feature: default builds auto-update and purge old mods,
+/// while `--features msix` starts in Store mode with no self-update and leaves ordinary mods alone.
+#[test]
+fn startup_mode_matches_msix_feature() {
+    let store = radar_core::data::store();
+    assert_eq!(store, cfg!(feature = "msix"));
+    let saved = if store { Saved::default().for_store() } else { Saved::default() };
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, saved);
+    r.view.store = store;
+    if cfg!(feature = "msix") {
+        assert!(!r.can_check());
+        assert!(r.saved.mod_purged);
+        assert!(r.view.prefs.relay && !r.view.prefs.stats);
+    } else {
+        assert!(r.can_check());
+        assert!(!r.saved.mod_purged);
+        assert!(r.view.prefs.relay && r.view.prefs.stats);
+    }
+}
+
 #[test]
 fn news_hint_drives_check_keeps_failed_state_and_clears_owed_on_manual_ask() {
     let (tell, news) = channel();
@@ -725,19 +795,55 @@ fn news_hint_drives_check_keeps_failed_state_and_clears_owed_on_manual_ask() {
     r.view.prefs.update = true;
     r.check_hook = true;
 
-    // 1. Live News::Hint through woken() sets hinted, hint_at, hint_from, Update::Checking, and invokes check().
+    // 1. Live News::Hint through woken() passes want to check_for(), stamps hint_at/hint_from/hint_want, and does NOT
+    // permanently lock `hinted` before a signed >= want release arrives.
     tell.send(News::Hint("999.0.1".into())).unwrap();
     r.woken();
     assert_eq!(r.checks, 1);
     assert_eq!(r.view.update, Update::Checking);
-    assert_eq!(r.hinted.as_deref(), Some("999.0.1"));
+    assert_eq!(r.last_check_want.as_deref(), Some("999.0.1"));
+    assert_eq!(r.hint_want.as_deref(), Some("999.0.1"));
+    assert_eq!(r.hinted, None, "must not lock hinted before the target release is actually confirmed");
     let first_at = r.hint_at.expect("News::Hint must stamp monotonic hint_at");
     assert_eq!(r.hint_from, Some(Update::Idle));
 
+    // When stale mirrors only return Ok(None), prior state returns and the same version may retry after HINT_GAP.
     tell.send(News::Checked(Ok(None))).unwrap();
     r.woken();
     assert_eq!(r.view.update, Update::Idle);
     assert_eq!(r.hint_from, None);
+    assert_eq!(r.hint_want, None);
+    assert_eq!(r.hinted, None);
+    assert!(!r.hint_wanted_at("999.0.1", first_at + HINT_GAP - std::time::Duration::from_millis(1)));
+    assert!(r.hint_wanted_at("999.0.1", first_at + HINT_GAP), "same hinted version must retry after HINT_GAP when stale/failed");
+
+    // Same for network errors: still rate-limited by HINT_GAP, then retryable.
+    r.hint_at = None;
+    tell.send(News::Hint("999.0.1".into())).unwrap();
+    r.woken();
+    assert_eq!(r.checks, 2);
+    let err_at = r.hint_at.unwrap();
+    tell.send(News::Checked(Err(update::DOWN))).unwrap();
+    r.woken();
+    assert_eq!(r.view.update, Update::Idle);
+    assert_eq!(r.hinted, None);
+    assert!(!r.hint_wanted_at("999.0.1", err_at + HINT_GAP - std::time::Duration::from_millis(1)));
+    assert!(r.hint_wanted_at("999.0.1", err_at + HINT_GAP));
+
+    // Once a signed release >= want actually arrives, hinted locks out repeat checks for that version.
+    r.hint_at = None;
+    let confirmed: Release = serde_json::from_value(serde_json::json!({"version": "999.0.1", "exe": "radar-app.exe", "size": 1, "sha256": "", "notes": [], "sig": ""})).unwrap();
+    tell.send(News::Hint("999.0.1".into())).unwrap();
+    r.woken();
+    assert_eq!(r.checks, 3);
+    let ok_at = r.hint_at.unwrap();
+    tell.send(News::Checked(Ok(Some((vec![1], confirmed))))).unwrap();
+    r.woken();
+    assert_eq!(r.hinted.as_deref(), Some("999.0.1"));
+    assert_eq!(r.view.update, Update::Found);
+    assert!(!r.hint_wanted_at("999.0.1", ok_at + HINT_GAP), "confirmed version must not re-check after HINT_GAP");
+    // reset for the remaining checks below
+    (r.release, r.owed, r.hinted, r.hint_at, r.view.update, r.checks) = (None, false, None, Some(first_at), Update::Idle, 1);
 
     // 2. Advancing r.now via tick() (minimize/restore jump) must NOT bypass monotonic HINT_GAP.
     r.tick(1000.0, SIZE, 1.0);
@@ -935,9 +1041,11 @@ fn a_note_is_kept_on_the_opened_player() {
     let (_, _, place) = r.noted().unwrap();
     assert_eq!((place.map.as_str(), place.ship.as_str()), (r.live.battle.as_ref().unwrap().map.as_str(), r.live.battle.as_ref().unwrap().enemies.players[0].ship.id.as_str()));
     tell.send(News::Noted("2001".into(), "x".into(), Typed::Add(place.clone()), "会报点".into())).unwrap();
+    r.woken();
+    let first = r.notes.get("2001").unwrap().lines[0].clone();
     tell.send(News::Noted("2001".into(), "x".into(), Typed::Add(place), "又遇到了".into())).unwrap();
     tell.send(News::Noted("2001".into(), "x".into(), Typed::Tag, "打野王".into())).unwrap();
-    tell.send(News::Noted("2001".into(), "x".into(), Typed::Edit(1), "很会报点".into())).unwrap();
+    tell.send(News::Noted("2001".into(), "x".into(), Typed::Edit(first), "很会报点".into())).unwrap();
     r.woken();
     let n = r.notes.get("2001").unwrap();
     assert_eq!(n.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["又遇到了", "很会报点"]);
@@ -958,6 +1066,115 @@ fn a_note_is_kept_on_the_opened_player() {
 }
 
 const QUICK_LEN: usize = radar_core::notes::QUICK.len();
+
+/// 阵容's right-click menu: the first tags offered, put on and taken off; another right click goes on to the next player.
+#[test]
+fn a_right_click_on_a_player_offers_the_first_tags() {
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    b.enemies.players[0].account_id = Some("2001".into());
+    b.enemies.players[1].account_id = Some("2002".into());
+    b.enemies.players[2].account_id = None;
+    r.live = Model { battle: Some(b), ..Default::default() };
+    (r.view.tab, r.view.size) = (Tab::Roster, (1060.0, 800.0));
+    r.settle();
+    let right = |r: &mut Radar, i: usize| {
+        let at = r.at(Hit::Player(true, i)).unwrap();
+        // not under a menu opened on the row above
+        r.right_click(at.x + 4.0, at.y + at.h - 2.0);
+        r.settle();
+    };
+    right(&mut r, 0);
+    assert_eq!((0..9).filter(|i| r.at(Hit::QuickTag(*i)).is_some()).count(), 5);
+    r.press(Hit::QuickTag(1));
+    assert_eq!(r.notes.get("2001").unwrap().tags, [radar_core::notes::QUICK[1]]);
+    assert!(r.quick.is_none() && r.at(Hit::QuickTag(0)).is_none() && r.view.open.is_none(), "closed, and nobody opened under it");
+    right(&mut r, 0);
+    r.press(Hit::QuickTag(1));
+    assert!(r.notes.people.is_empty(), "ticked off again");
+    // the order is the one of 标签
+    r.notes.move_tag("挂机", Some("大佬"));
+    right(&mut r, 0);
+    let row = r.at(Hit::Player(true, 1)).unwrap();
+    r.right_click(row.right() - 2.0, row.y + 2.0);
+    assert_eq!(r.quick.as_ref().map(|q| q.account.as_str()), Some("2002"), "on to the next player with one click");
+    r.settle();
+    r.press(Hit::QuickTag(0));
+    assert_eq!(r.notes.get("2002").unwrap().tags, ["挂机"]);
+    // closed by a click beside it, Esc, the wheel, another window; not opened for one with no account, or under a window
+    right(&mut r, 0);
+    r.pointer(Pointer::Down, 2.0, r.view.size.1 - 2.0);
+    r.pointer(Pointer::Up, 2.0, r.view.size.1 - 2.0);
+    assert!(r.quick.is_none());
+    right(&mut r, 0);
+    assert!(r.key_down(0x1B, 0) && r.quick.is_none() && !r.key_down(0x1B, 0));
+    right(&mut r, 0);
+    r.wheel(2.0, 2.0, 1.0);
+    assert!(r.quick.is_none());
+    right(&mut r, 0);
+    r.focus_lost();
+    assert!(r.quick.is_none());
+    right(&mut r, 2);
+    assert!(r.quick.is_none());
+    let at = r.at(Hit::Player(true, 0)).unwrap();
+    r.view.mod_ask = Some(Ask::NotSaved);
+    r.settle();
+    r.right_click(at.x + 4.0, at.y + 4.0);
+    assert!(r.quick.is_none());
+}
+
+/// 标签: a row dragged goes where it is let go, a click alone moves nothing, and a deleted tag is offered no more.
+#[test]
+fn a_tag_is_dragged_to_its_place() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let said = |r: &Radar| r.notes.offered().map(String::from).collect::<Vec<_>>();
+    r.go(Tab::Notebook);
+    r.settle();
+    r.press(Hit::BookTags(true));
+    let was = said(&r);
+    r.press(Hit::TagRow(3));
+    assert!(r.notes.order.is_none() && said(&r) == was);
+    let row = |r: &Radar, i: usize| {
+        let at = r.at(Hit::TagRow(i)).unwrap();
+        (at.x + 60.0, at.y + at.h / 2.0)
+    };
+    // the last one up to the second place, over the line between the menu's and the rest
+    let ((x, from), (_, to)) = (row(&r, 7), row(&r, 1));
+    r.pointer(Pointer::Down, x, from);
+    r.pointer(Pointer::Move, x, (from + to) / 2.0);
+    r.pointer(Pointer::Leave, 0.0, 0.0); // out of the window: it stays where it was last seen
+    r.settle();
+    assert!(r.view.tag_drag.is_some_and(|d| d.0 == 7 && d.1 < 0.0));
+    r.pointer(Pointer::Move, x, to);
+    r.pointer(Pointer::Up, x, to);
+    r.settle();
+    let mut want = was.clone();
+    let last = want.remove(7);
+    want.insert(1, last);
+    assert_eq!((said(&r), r.view.tag_drag, r.tag_drag.is_none()), (want.clone(), None, true));
+    // and the first one down past the end
+    let (x, from) = row(&r, 0);
+    r.pointer(Pointer::Down, x, from);
+    r.pointer(Pointer::Up, x, from + 5000.0);
+    r.settle();
+    want.rotate_left(1);
+    assert_eq!(said(&r), want);
+    // a new one comes last, with nobody noted for it
+    tell.send(News::Noted(String::new(), String::new(), Typed::NewTag, "打野王".into())).unwrap();
+    r.woken();
+    r.settle();
+    assert!(r.notes.people.is_empty() && said(&r).last().map(String::as_str) == Some("打野王"));
+    // a quick one deleted, once asked
+    r.press(Hit::TagDrop(0));
+    assert_eq!((r.view.mod_ask, r.drop_tag.as_deref()), (Some(Ask::DropTag), Some(want[0].as_str())));
+    r.press(Hit::ModYes);
+    assert!(!said(&r).contains(&want[0]));
+    r.press(Hit::Tab(Tab::Focus));
+    r.press(Hit::Tab(Tab::Notebook));
+    assert!(!r.view.book_tags);
+}
 
 /// 导入好友分组: the groups the mod wrote go on as tags, and the page says how many.
 #[test]
@@ -989,7 +1206,7 @@ fn the_games_groups_are_put_on() {
 fn aperadar_watchlist_groups_are_picked_and_imported() {
     let (tell, news) = channel();
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
-    let json = br#"{"RU":{},"ASIA":{"3006189049":{"name":"reggame_05","status":"Cheater"},"2025245964":{"name":"Poseidon_153","status":"Negtive"},"100":{"name":"GoodMate","status":"Positive"}}}"#;
+    let json = br#"{"RU":{},"ASIA":{"9900000000000002":{"name":"Made_Up_Two","status":"Cheater"},"9900000000000001":{"name":"Made_Up_One","status":"Negtive"},"100":{"name":"GoodMate","status":"Positive"}}}"#;
     let groups = radar_core::notes::parse_aperadar_watchlist(json, "正面", "负面", "外挂/脚本").unwrap();
     tell.send(News::WatchList(Ok(groups))).unwrap();
     r.woken();
@@ -1001,15 +1218,70 @@ fn aperadar_watchlist_groups_are_picked_and_imported() {
     r.click(Hit::Group(2));
     r.click(Hit::Take);
     assert_eq!(r.notes.people.len(), 2);
-    assert_eq!(r.notes.get("2025245964").unwrap().tags, ["负面"]);
-    assert_eq!(r.notes.get("3006189049").unwrap().tags, ["外挂/脚本"]);
+    assert_eq!(r.notes.get("9900000000000001").unwrap().tags, ["负面"]);
+    assert_eq!(r.notes.get("9900000000000002").unwrap().tags, ["外挂/脚本"]);
     assert!(r.notes.get("100").is_none());
     assert_eq!(r.watchlist, "新贴了 2 人 · 负面 1 · 外挂/脚本 1");
     assert!(r.contacts.is_empty() && r.found.is_empty() && r.view.pick == 0);
-    // error message clears stale picker and lands on watchlist row
+    // the error message lands on the watchlist row
     tell.send(News::WatchList(Err("文件格式不对，请选 ApeRadar 的 WatchList.json".into()))).unwrap();
     r.woken();
     assert_eq!(r.watchlist, "文件格式不对，请选 ApeRadar 的 WatchList.json");
+}
+
+/// A list file that cannot be read only says so on its row: what waits to be imported stays, with its ticks, its tags
+/// and the panel open on it (reading the friends again would take the mod and a restart of the game).
+#[test]
+fn a_watchlist_that_cannot_be_read_leaves_the_groups_waiting() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.found(vec![watch_group("好友")]);
+    r.click(Hit::Group(0));
+    tell.send(News::WatchList(Err("文件没读出来".into()))).unwrap();
+    r.woken();
+    assert_eq!((r.found.len(), r.view.pick), (1, 1), "the friend groups went with a file that is not theirs");
+    assert_eq!([r.contacts.as_str(), r.watchlist.as_str()], ["读到了，选要导入的分组", "文件没读出来"]);
+    r.click(Hit::Take);
+    assert_eq!(r.notes.get("7").unwrap().tags, ["好友"]);
+    // a list read before the one that failed stays too
+    r.found_watchlist(vec![watch_group("负面"), watch_group("外挂/脚本")]);
+    r.found_targets[0] = "黑名单".into();
+    r.click(Hit::Group(0));
+    r.click(Hit::MapTag(1));
+    tell.send(News::WatchList(Err("文件没读出来".into()))).unwrap();
+    r.woken();
+    assert_eq!((r.found.len(), r.view.pick, r.view.map_open), (2, 1, Some(1)));
+    assert_eq!(r.found_targets, ["黑名单", "外挂/脚本"]);
+}
+
+/// 删除 mod takes the friend groups the mod read with it (user, 2026-12-18: "加上"), not an ApeRadar list, which never
+/// came from the mod: that stays with its ticks, its tags and the panel open on it.
+#[test]
+fn taking_the_mod_out_leaves_an_aperadar_list_waiting() {
+    let game = std::env::temp_dir().join(format!("potato-radar-drop-mod-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&game);
+    std::fs::create_dir_all(game.join("bin").join("1")).unwrap();
+    let ours = game.join(r"bin\1\res_mods\PnFMods\PotatoRadarFriends");
+    let mut r = radar(1110.0);
+    r.games = vec![Found { path: game.clone(), source: Source::GameCenter, played: None }];
+    radar_core::contacts::install(&game).unwrap();
+    r.found_watchlist(vec![watch_group("负面"), watch_group("外挂/脚本")]);
+    r.found_targets[0] = "黑名单".into();
+    r.click(Hit::Group(0));
+    r.click(Hit::MapTag(1));
+    r.click(Hit::DropMod);
+    assert!(!ours.exists() && !r.mod_in && !r.drop_failed, "setup: the mod went");
+    assert_eq!((r.found.len(), r.view.pick, r.view.map_open), (2, 1, Some(1)), "the ApeRadar list went with the mod");
+    assert_eq!(r.found_targets, ["黑名单", "外挂/脚本"]);
+    r.click(Hit::Take);
+    assert_eq!(r.notes.get("7").unwrap().tags, ["黑名单"]);
+    // the friend groups still go, and leave no tags behind
+    radar_core::contacts::install(&game).unwrap();
+    r.found(vec![watch_group("好友")]);
+    r.click(Hit::Group(0));
+    r.click(Hit::DropMod);
+    assert!(r.found.is_empty() && r.found_targets.is_empty() && r.view.pick == 0 && r.view.map_open.is_none());
+    let _ = std::fs::remove_dir_all(&game);
 }
 
 /// WatchList import can remap a category to an existing QUICK/custom tag or a newly typed custom tag.
@@ -1041,7 +1313,7 @@ fn aperadar_watchlist_can_remap_target_tags() {
     assert_eq!(r.found_targets[1], "黑名单");
 
     // remap 外挂/脚本 (2) -> newly typed custom tag 挂哥 via News::Noted(Typed::MapTag(2))
-    tell.send(News::Noted(String::new(), String::new(), crate::app::client::Typed::MapTag(2), " 挂哥 ".into())).unwrap();
+    tell.send(News::Noted(String::new(), String::new(), typed_target(&r, 2), " 挂哥 ".into())).unwrap();
     r.woken();
     assert_eq!(r.found_targets[2], "挂哥");
 
@@ -1060,24 +1332,24 @@ fn an_account_is_counted_once_and_only_with_the_switch_on() {
     let (tell, news) = channel();
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
     let mut b = crate::view::tests::fixture();
-    b.allies.players.iter_mut().find(|p| p.is_self).unwrap().account_id = Some("2007854337".into());
+    b.allies.players.iter_mut().find(|p| p.is_self).unwrap().account_id = Some("2000000901".into());
     r.live = Model { battle: Some(b), ..Default::default() };
     // not before the window about the author's server is answered
     r.woken();
     assert!(r.counting.is_empty());
     r.view.prefs.share_asked = true;
     r.woken();
-    assert_eq!(r.counting, ["2007854337"]);
+    assert_eq!(r.counting, ["2000000901"]);
     // no line took it: not kept, and not asked again before the next start
-    tell.send(News::Counted("2007854337".into(), false)).unwrap();
+    tell.send(News::Counted("2000000901".into(), false)).unwrap();
     r.woken();
     assert!(r.saved.counted.is_empty() && r.counting.len() == 1);
     // the next start asks again; a line takes it, and it is kept for good
     r.counting.clear();
     r.woken();
-    tell.send(News::Counted("2007854337".into(), true)).unwrap();
+    tell.send(News::Counted("2000000901".into(), true)).unwrap();
     r.woken();
-    assert_eq!(r.saved.counted, ["2007854337"]);
+    assert_eq!(r.saved.counted, ["2000000901"]);
     r.counting.clear();
     r.woken();
     assert!(r.counting.is_empty());
@@ -1119,6 +1391,25 @@ fn the_personal_correction_is_ticked_once_for_a_file_from_before() {
     assert!(Saved::default().upgraded().prefs.personal);
 }
 
+/// 小窗's 不透明度 saved on the layout page is taken over with the rest of the file (`sync_mini` draws by it); the
+/// settings' own ways of writing the file keep it.
+#[test]
+fn a_new_opacity_is_taken_over_and_kept_by_the_migration() {
+    use crate::view::Band;
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let four = [Some(Band::Target1), Some(Band::Target2), Some(Band::Goal), Some(Band::Alert), None, None, None];
+    let layout = Some(Layout { mini: four, mini_opacity: 25, ..Layout::default() });
+    tell.send(News::Layout { epoch: r.layout_epoch, at: None, layout }).unwrap();
+    r.woken();
+    assert_eq!(r.view.prefs.mini_opacity, 25);
+    r.saved.ape_default_v1 = false;
+    r.migrate_ape_default();
+    assert!(r.saved.ape_default_v1);
+    r.write_layout();
+    assert_eq!(r.view.prefs.mini_opacity, 25);
+}
+
 #[test]
 fn ape_default_migration_runs_once_and_preserves_custom_layout() {
     use crate::view::{Band, Fig};
@@ -1137,7 +1428,7 @@ fn ape_default_migration_runs_once_and_preserves_custom_layout() {
     r.view.prefs.group = Some(true);
     r.view.prefs.figs = [Some(Fig::Pr), Some(Fig::Dealt), None, None, None, None];
     r.view.prefs.figs_live = Some([Some(Fig::Hp), None, None, None, None, None]);
-    r.view.prefs.mini = [Some(Band::Goal), None, None, None, None, None];
+    r.view.prefs.mini = [Some(Band::Goal), None, None, None, None, None, None];
     r.migrate_ape_default();
     assert!(r.saved.ape_default_v1);
     assert!(r.view.prefs.ape);
@@ -1145,7 +1436,7 @@ fn ape_default_migration_runs_once_and_preserves_custom_layout() {
     assert!(r.view.prefs.together());
     assert_eq!(r.view.prefs.figs, [Some(Fig::Pr), Some(Fig::Dealt), None, None, None, None]);
     assert_eq!(r.view.prefs.figs_live, Some([Some(Fig::Hp), None, None, None, None, None]));
-    assert_eq!(r.view.prefs.mini, [Some(Band::Goal), None, None, None, None, None]);
+    assert_eq!(r.view.prefs.mini, [Some(Band::Goal), None, None, None, None, None, None]);
 
     // existing user with `ape: false, group: None` gets `ape: true, group: None, together() == true`
     let mut r_none = radar(900.0);
@@ -1176,22 +1467,78 @@ fn clicking_account_switch_cycles_accounts_and_resets_stats_day() {
     let mut r = radar(900.0);
     let got = r.recent.as_mut().unwrap();
     got.answer.accounts = vec![
-        recent::Account { id: 2_031_646_775, region: "ASIA".into(), name: "gabale".into() },
-        recent::Account { id: 676_290_577, region: "EU".into(), name: "gabaleuro".into() },
+        recent::Account { id: 2_000_000_910, region: "ASIA".into(), name: "gasome".into() },
+        recent::Account { id: 500_000_901, region: "EU".into(), name: "gasomeeuro".into() },
     ];
-    got.answer.account = Some(2_031_646_775);
+    got.answer.account = Some(2_000_000_910); // unasked, the server answers for the one last played
     let day = Day::of(got.answer.summary.days.keys().next().unwrap());
     r.view.stats.day = Some(day);
     r.view.stats.shown = Some(day);
     r.frame();
-    assert_eq!(r.lists().account.map(|a| a.id), Some(2_031_646_775));
+    let said = |r: &Radar| crate::view::account_label(&r.recent.as_ref().unwrap().answer).unwrap();
+    assert_eq!((said(&r).as_str(), r.account), ("亚服 · gasome", None));
     r.press(Hit::Account);
-    assert_eq!(r.account, Some(676_290_577));
-    assert_eq!(r.chosen_account.load(Ordering::Relaxed), 676_290_577);
+    assert_eq!(r.account, Some(500_000_901));
+    assert_eq!(r.chosen_account.load(Ordering::Relaxed), 500_000_901);
     assert_eq!((r.view.stats.day, r.view.stats.shown), (None, None));
-    assert_eq!(r.lists().account.map(|a| a.id), Some(676_290_577));
+    assert_eq!(said(&r), "亚服 · gasome", "the battles on show are still gasome's: the switch must not name the account just picked");
+    r.recent.as_mut().unwrap().answer.account = Some(500_000_901); // its answer is in
+    assert_eq!(said(&r), "欧服 · gasomeeuro");
+    // the next start: 全部账号 is remembered, one account is not (the account played since would stay out of sight)
+    let restarted = |r: &Radar| Radar::bare(0, Box::new(Flat), channel().1, None, serde_json::from_str(&serde_json::to_string(&r.saved).unwrap()).unwrap()).account;
+    assert_eq!(restarted(&r), None);
     r.press(Hit::Account);
-    assert_eq!(r.account, Some(2_031_646_775));
+    assert_eq!((r.account, r.chosen_account.load(Ordering::Relaxed)), (Some(ALL), ALL));
+    assert_eq!(restarted(&r), Some(ALL));
+    r.press(Hit::Account);
+    assert_eq!((r.account, r.chosen_account.load(Ordering::Relaxed)), (None, 0));
+    assert_eq!(restarted(&r), None);
+}
+
+#[test]
+fn recent_opens_on_the_account_last_played_and_answers_for_another_are_dropped() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let acc_a = recent::Account { id: 1001, region: "ASIA".into(), name: "alpha".into() };
+    let acc_b = recent::Account { id: 2002, region: "EU".into(), name: "beta".into() };
+    let mut all = crate::view::tests::answer().answer;
+    all.accounts = vec![acc_a.clone(), acc_b.clone()];
+    all.account = None;
+    let mut filtered_a = all.clone();
+    filtered_a.account = Some(acc_a.id);
+
+    let mut filtered_b = all.clone();
+    filtered_b.account = Some(acc_b.id);
+    let hear = |r: &mut Radar, answer: &recent::Answer| {
+        tell.send(News::Recent(Some(answer.clone()))).unwrap();
+        r.woken();
+        r.recent.as_ref().map(|g| g.answer.account)
+    };
+
+    // Unpicked, only the answer for the account last played (the first listed) is taken.
+    assert_eq!(hear(&mut r, &all), None, "everyone's battles were not asked for");
+    assert_eq!(hear(&mut r, &filtered_b), None, "nor those of the other account");
+    assert_eq!(hear(&mut r, &filtered_a), Some(Some(acc_a.id)));
+    // Another account played since is the first listed from then on, and is followed.
+    let mut played_b = filtered_b.clone();
+    played_b.accounts.reverse();
+    assert_eq!(hear(&mut r, &played_b), Some(Some(acc_b.id)));
+
+    r.account = Some(ALL);
+    r.chosen_account.store(ALL, Ordering::Relaxed);
+    assert_eq!(hear(&mut r, &filtered_a), Some(Some(acc_b.id)), "one account's answer is stale now");
+    assert_eq!(hear(&mut r, &all), Some(None));
+
+    r.account = Some(acc_b.id);
+    r.chosen_account.store(acc_b.id, Ordering::Relaxed);
+    assert_eq!(hear(&mut r, &all), Some(None), "the answer for all accounts is stale now");
+    assert_eq!(hear(&mut r, &filtered_b), Some(Some(acc_b.id)));
+
+    // An account picked that is gone from the records: back to the one last played, which is what the server answers.
+    r.account = Some(9999);
+    r.chosen_account.store(9999, Ordering::Relaxed);
+    assert_eq!(hear(&mut r, &filtered_a), Some(Some(acc_a.id)));
+    assert_eq!((r.account, r.chosen_account.load(Ordering::Relaxed)), (None, 0));
 }
 
 #[test]
@@ -1297,6 +1644,8 @@ fn review_mt1_7_account_click_with_two_account_history_falls_back_mode() {
         Past { id: "20261211_190000".into(), account: Some(acc_a.id), battle: cb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0) },
         Past { id: "20261212_042900".into(), account: Some(acc_b.id), battle: pb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0) },
     ];
+    r.account = Some(acc_a.id);
+    r.chosen_account.store(acc_a.id, Ordering::Relaxed);
     tell.send(News::History(hist)).unwrap();
     tell.send(News::Recent(Some(ans_a))).unwrap();
     r.woken();
@@ -1728,6 +2077,7 @@ fn feedback_r1_6_dismisses_floating_input_on_scroll_resize_tab_and_modal() {
 
     // 3. Modal open (Update::Asking) clears it.
     r.feedback_hwnd.store(0x1234, Ordering::Release);
+    r.release = Some((vec![0], release()));
     r.view.update = Update::Found;
     r.owed = true;
     r.tick(r.now + 0.1, (900.0, 900.0), 1.25);
@@ -2687,6 +3037,32 @@ fn feature14_scale_and_height_persistence() {
     assert_eq!(restored.height, Some(560.0));
 }
 
+/// A global hotkey takes its key from every program: a bare letter bound to one could not be typed anywhere, in game chat
+/// or out.
+#[test]
+fn audit_pr9_1_a_key_one_types_with_is_no_hotkey_alone() {
+    let [alt, ctrl, shift] = [1, 2, 4];
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.set_capturing_hotkey(Some(0));
+    r.take_ops();
+    for (vk, modifiers) in [(0x41, 0), (0x41, shift), (0x31, 0), (0x20, 0), (0x0D, 0), (0xBC, shift)] {
+        assert!(r.key_down(vk, modifiers));
+        assert_eq!((r.view.capturing_hotkey, r.saved.hotkey_toggle), (Some(0), None), "{vk:#x} with {modifiers}");
+    }
+    assert!(r.take_ops().is_empty());
+    // with Ctrl or Alt they do, and the keys that type nothing do alone
+    for (vk, modifiers) in [(0x41, ctrl), (0x31, alt | shift), (0x70, 0), (0x2D, 0), (0x65, 0)] {
+        r.set_capturing_hotkey(Some(0));
+        assert!(r.key_down(vk, modifiers));
+        assert_eq!(r.saved.hotkey_toggle, Some(HotkeyBind { modifiers, vk }));
+    }
+    // one bound before goes when it is read back, and only that one
+    let read = r#"{"hotkey_toggle": {"modifiers": 0, "vk": 65}, "hotkey_switch": {"modifiers": 0, "vk": 45}}"#;
+    let read = serde_json::from_str::<Saved>(read).unwrap().upgraded();
+    assert_eq!((read.hotkey_toggle, read.hotkey_switch), (None, Some(HotkeyBind { modifiers: 0, vk: 45 })));
+}
+
 #[test]
 fn feature15_hotkey_state_machine_capture_and_conflict() {
     let saved = Saved::default();
@@ -2714,24 +3090,29 @@ fn feature15_hotkey_state_machine_capture_and_conflict() {
     r.hotkey_registered(HK_TOGGLE, true);
     assert!(!r.view.hotkey_conflict[0]);
 
-    // Switch Focus <-> Roster via HK_SWITCH, and remember last battle tab when expanding from Settings
+    // The big window called up in a battle is on that battle: the tab last on show there, and no old battle over it.
+    // Out of a battle it is as it was left.
     r.go(Tab::Roster);
     assert_eq!(r.last_battle_tab, Tab::Roster);
     r.go(Tab::Settings);
     r.hotkey(HK_TOGGLE);
-    assert!(r.overlay_open);
+    assert_eq!(r.view.tab, Tab::Settings);
+    r.live = Model { battle: Some(crate::view::tests::fixture()), ..Default::default() };
+    r.hotkey(HK_TOGGLE);
     assert_eq!(r.view.tab, Tab::Roster);
-    assert!(r.take_ops().iter().any(|op| matches!(op, Op::OverlayExpand { from_mini: false, .. })));
+    r.opened = Some(("old".into(), Model::default()));
+    r.hotkey(HK_TOGGLE);
+    assert!(r.opened.is_none() && r.view.tab == Tab::Roster);
+    r.go(Tab::Numbers);
+    r.hotkey(HK_TOGGLE);
+    assert_eq!(r.view.tab, Tab::Numbers, "the battle's own pages stay");
+    r.live = Model::default();
+    r.go(Tab::Roster);
 
     // HK_SWITCH toggles Roster -> Focus
     r.hotkey(HK_SWITCH);
     assert_eq!(r.view.tab, Tab::Focus);
     assert_eq!(r.last_battle_tab, Tab::Focus);
-
-    // Pressing HK_TOGGLE again collapses
-    r.hotkey(HK_TOGGLE);
-    assert!(!r.overlay_open);
-    assert!(r.take_ops().iter().any(|op| matches!(op, Op::OverlayCollapse { to_mini: false, .. })));
 
     // Clear hotkey
     r.view.size = (1060.0, 1800.0);
@@ -2748,6 +3129,40 @@ fn feature15_hotkey_state_machine_capture_and_conflict() {
     r.hotkey(HK_SWITCH);
     assert_eq!(r.view.capturing_hotkey, None);
     assert_eq!(r.pending, None);
+}
+
+/// User, 2026-12-21: "大窗永远有标题栏"; 2026-12-23: "改成独立的吧，这样快捷键改成呼出大窗，小窗锁定了直接穿透就行，大窗和小窗
+/// 不用联动了".
+#[test]
+fn audit_b0116_3_the_two_windows_leave_each_other_alone() {
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.take_ops();
+    r.view.size = (1060.0, 720.0);
+    r.frame();
+    // what would make the big window a panel, take its title bar or let the mouse through it
+    let changed = |r: &mut Radar| r.take_ops().iter().any(|op| matches!(op, Op::Panel(..) | Op::Framed(..) | Op::Through(_) | Op::OverlayExpand { .. } | Op::OverlayCollapse { .. }));
+
+    // the hotkey is the big window's: no mini window opens or closes by it
+    r.hotkey(HK_TOGGLE);
+    assert!(!r.saved.mini && !changed(&mut r));
+    r.press(Hit::Mini);
+    assert!(r.saved.mini && !changed(&mut r));
+    r.hotkey(HK_TOGGLE);
+    r.hotkey(HK_TOGGLE);
+    r.click(Hit::Big);
+    assert!(r.saved.mini && !changed(&mut r));
+
+    // the padlock is the mini window's: none in the tab bar, and all of the big window still answers
+    r.click(Hit::Lock);
+    r.frame();
+    assert!(r.saved.locked && !changed(&mut r) && r.at(Hit::Lock).is_none());
+    r.press(Hit::Tab(Tab::Roster));
+    assert_eq!(r.view.tab, Tab::Roster);
+
+    // and closing one leaves the other, and the lock, as they were
+    r.press(Hit::Mini);
+    assert!(!r.saved.mini && r.saved.locked && r.view.tab == Tab::Roster && !changed(&mut r));
 }
 
 #[test]
@@ -2935,7 +3350,7 @@ fn h3_nav_underline_glides_to_new_tab_and_clears_on_resize_or_layout_change() {
     assert!(compact_focus.x < 100.0, "expected compact layout x, got {}", compact_focus.x);
     assert!((compact_bar.x - compact_focus.x).abs() < 0.01 && (compact_bar.w - compact_focus.w).abs() < 0.01);
 
-    // Changing layout mode (layout.json, mini panel, overlay toggle) clears an active nav glide.
+    // Changing the layout, or 小窗 to 隐藏小窗 in the tab bar, clears an active nav glide.
     let now = r.now + 1.0 / 60.0;
     r.tick(now, (1060.0, 720.0), 1.0);
     r.settle();
@@ -2954,32 +3369,9 @@ fn h3_nav_underline_glides_to_new_tab_and_clears_on_resize_or_layout_change() {
     r.mini(true);
     assert!(r.view.fx.nav_from.is_none() && r.marks.nav.is_none() && r.nav_bar.get().is_none());
 
-    r.mini(false);
-    r.settle();
-    r.click(Hit::Tab(Tab::Roster));
-    r.frame();
-    assert!(r.view.fx.nav_from.is_some());
-    r.hotkey(HK_TOGGLE);
-    assert!(r.view.fx.nav_from.is_none() && r.marks.nav.is_none() && r.nav_bar.get().is_none());
-
-    // Settled framed-mode HK_TOGGLE must invalidate scene_cache so nav_bar repopulates and subsequent switches glide.
-    r.settle();
-    assert!(r.scene_cache.borrow().is_some() && !r.saved.mini && r.overlay_open);
-    r.hotkey(HK_TOGGLE);
-    assert!(r.nav_bar.get().is_none());
+    // and the underline is back with the next frame
     r.frame();
     assert!(r.nav_bar.get().is_some(), "scene_cache must not leave nav_bar stuck at None");
-    r.settle();
-    assert!(r.scene_cache.borrow().is_some() && !r.overlay_open);
-    r.hotkey(HK_TOGGLE);
-    assert!(r.nav_bar.get().is_none());
-    r.frame();
-    assert!(r.nav_bar.get().is_some());
-    r.click(Hit::Tab(Tab::Focus));
-    r.frame();
-    let after_toggle = nav_underline(&r);
-    assert!(r.view.fx.nav_from.is_some());
-    assert!(after_toggle.x < roster.x - 1.0 && after_toggle.x > focus.x, "expected glide after HK_TOGGLE, got {}", after_toggle.x);
 }
 
 #[test]
@@ -3003,22 +3395,41 @@ fn m5_zoomed_tick_and_mini_preserve_last_framed_size() {
     assert_eq!((r.saved.width, r.saved.height), (920.0, Some(580.0)));
     assert!(r.dirty_save_at.is_none());
 
-    // Switching to mini mode while maximized must persist last_framed_size instead of maximized size.
+    // Opening the mini window meanwhile keeps the size from before too.
     r.mini(true);
-    assert!(r.saved.mini);
     assert_eq!((r.saved.width, r.saved.height), (920.0, Some(580.0)));
-    assert!(r.take_ops().iter().any(|op| matches!(op, Op::Panel(..))));
-
-    // Restoring from mini returns to the saved framed size.
-    r.mini(false);
-    assert!(!r.saved.mini);
-    assert!(r.take_ops().iter().any(|op| matches!(op, Op::Framed(w, h) if (w - 920.0).abs() < 0.01 && (h - 580.0).abs() < 0.01)));
 
     // Unzoomed framed resize followed by mini(true) persists the new normal size.
     r.zoomed_override = Some(false);
     r.tick(3.0, (1000.0, 640.0), 1.0);
     r.mini(true);
     assert_eq!((r.saved.width, r.saved.height), (1000.0, Some(640.0)));
+}
+
+/// Its place, size and lock are as they were left, over a close and a restart.
+#[test]
+fn the_mini_window_is_kept_in_ui_json() {
+    // a ui.json from before it was a window of its own
+    let old: Saved = serde_json::from_str(r#"{"mini":true,"locked":true,"width":1060.0}"#).unwrap();
+    assert!(old.mini && old.locked && old.mini_pos.is_none());
+    assert_eq!((old.mini_width(), old.mini_scale()), (MINI.0, 1.0));
+    // and one edited out of bounds
+    let wild: Saved = serde_json::from_str(r#"{"mini_width":9000.0,"mini_scale":0.0}"#).unwrap();
+    assert_eq!((wild.mini_width(), wild.mini_scale()), (view::MINI_MAX_W, view::MINI_MIN_SCALE));
+
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, old);
+    assert!(r.view.mini_open && r.take_ops().iter().any(|op| matches!(op, Op::Framed(..))), "the big window comes framed beside it");
+    let say = |r: &mut Radar, ev: MiniEvent| {
+        tell.send(News::Mini(ev)).unwrap();
+        r.woken();
+    };
+    say(&mut r, MiniEvent::Sizing { width: 380.0, scale: 1.4 });
+    say(&mut r, MiniEvent::Settled((500, 300)));
+    say(&mut r, MiniEvent::Click(Hit::MiniClose));
+    assert!(!r.saved.mini && !r.view.mini_open && r.saved.locked);
+    let r: Saved = serde_json::from_str(&serde_json::to_string(&r.saved).unwrap()).unwrap();
+    assert_eq!((r.mini_pos, r.mini_width(), r.mini_scale(), r.locked), (Some((500, 300)), 380.0, 1.4, true));
 }
 
 #[test]
@@ -3283,12 +3694,14 @@ fn wr_pre_woken_drops_stale_generation_live_news_and_keeps_current_and_past_swin
         active: true,
         lib_id: "m".into(),
         p: Some(0.6),
+        display_p: Some(0.6),
         opening: Some(0.55),
         five: Some(0.58),
         has_credit: false,
         curve: Vec::new(),
         damage_est: Vec::new(),
         d19_stop: None,
+        ..Default::default()
     };
     let mk_swing = |to| Swing { to, p0: 0.5, p1: 0.65, causes: Vec::new(), score: Vec::new() };
 
@@ -3325,6 +3738,64 @@ fn wr_pre_woken_drops_stale_generation_live_news_and_keeps_current_and_past_swin
     assert_eq!(r.live.joint.as_ref().unwrap().rev, 7);
     assert_eq!(r.live.swings.len(), 1);
     assert_eq!(r.live.swings[0].to, 240.0);
+}
+
+/// The history lists the battle being played: opened from there its sunk ships are grey as in the live roster, and get
+/// their colour when it ends. Every other battle without a result was left early or cut off: it is over.
+#[test]
+fn the_running_battle_opened_from_the_history_keeps_its_sunk_grey() {
+    use crate::battle::{Frame, Outcome, Past, PlayerNow};
+    use kit::scene::{Color, Kind};
+    let frames: Vec<Frame> = include_str!("../../../../ui/fixtures/live-watch-sample.jsonl").lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let running = crate::view::tests::fixture();
+    let id = running.id().unwrap();
+    let old = "20250101_120000";
+    let next = Battle { date_time: "01.01.2027 12:00:00".into(), ..running.clone() };
+    let past = |id: &str, result, duration| Past { id: id.into(), battle: running.clone(), result, duration, account: None };
+    let account = running.allies.players[0].account_id.as_ref().unwrap().parse().unwrap();
+    let did = vec![PlayerNow { account, damage: 50_000.0, exact: true, band: Some(3), sunk: Some(200.0), ..Default::default() }];
+    // the page as the window paints it: is the block of the sunk one grey?
+    let grey = |r: &mut Radar| {
+        r.view.tab = Tab::Roster;
+        let page = view::page(r.model(), &r.lists(), &r.view, &Flat);
+        let blocks = |hex| page.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, .. } if color == Color::hex(hex, 1.0)));
+        assert_ne!(blocks(0x6b737b), blocks(0x24804a), "grey or the green of band 3");
+        blocks(0x6b737b)
+    };
+    let mut ended = frames.last().unwrap().clone();
+    (ended.live.p, ended.live.sec, ended.clock) = (None, None, ended.clock + 1.0);
+    // how the page of the running battle gets its colour: the battle ends, the next one takes its place (left early), or
+    // the list has its result or its length without a live end frame
+    let listed = |result, duration| News::History(vec![past(&id, result, duration)]);
+    for over in [News::Frame(1, ended), News::Battle(1, next, Vec::new()), listed(Some(Outcome::Win), None), listed(None, Some(600.0))] {
+        let (tell, news) = channel();
+        let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+        r.starts_override = Some(1);
+        r.view.size = (1060.0, 1500.0);
+        r.history = Some(vec![past(&id, None, None), past(old, None, None)]);
+        tell.send(News::Battle(1, running.clone(), frames.clone())).ok().unwrap();
+        r.woken();
+        let open = |r: &mut Radar, id: &str| {
+            r.open(Id::of(id));
+            tell.send(News::Did(id.into(), did.clone())).ok().unwrap();
+            r.woken();
+            grey(r)
+        };
+        // an old log without a settlement, while another battle runs; then the running one
+        assert!(!open(&mut r, old), "an old log without a result is over");
+        assert!(open(&mut r, &id), "the running battle is not");
+        tell.send(over).ok().unwrap();
+        r.woken();
+        assert!(!grey(&mut r), "over, with the page open");
+        assert!(!open(&mut r, &id), "over, opened again");
+    }
+    // its result is in, whatever the live frames say (a one-sided battle never says it has ended)
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.live = Model { battle: Some(running.clone()), ..Default::default() };
+    r.history = Some(vec![past(&id, Some(Outcome::Win), Some(600.0))]);
+    r.open(Id::of(&id));
+    assert!(!r.opened.as_ref().unwrap().1.playing);
 }
 
 #[test]
@@ -3416,23 +3887,2181 @@ fn l2_collapsing_drawers_resets_bar_hint() {
 }
 
 #[test]
-fn toggle_new_win_model_updates_pref_without_restarting_server() {
+fn the_sinking_switch_is_kept_and_restarts_nothing() {
     let mut r = radar(1600.0);
     r.own = true;
     r.live = Model { battle: Some(crate::view::tests::fixture()), ..Default::default() };
     let starts_before = crate::STARTS.load(std::sync::atomic::Ordering::Acquire);
-    assert!(r.view.prefs.new_win_model);
-    if radar_cli::linked_external() {
-        r.go(Tab::Settings);
-        r.settle();
-        r.press(Hit::Toggle(Toggle::NewModel));
-    } else {
-        r.click(Hit::Toggle(Toggle::NewModel));
-    }
-    assert!(!r.view.prefs.new_win_model);
-    assert!(r.live.battle.is_some(), "toggling NewModel must not clear live battle state");
-    assert_eq!(crate::STARTS.load(std::sync::atomic::Ordering::Acquire), starts_before, "toggling NewModel must not restart serve");
-    r.click(Hit::Toggle(Toggle::NewModel));
-    assert!(r.view.prefs.new_win_model);
+    assert!(r.view.prefs.sink, "on at first");
+    r.click(Hit::Toggle(Toggle::Sink));
+    assert!(!r.view.prefs.sink && !r.saved.prefs.sink && r.live.battle.is_some());
+    assert_eq!(crate::STARTS.load(std::sync::atomic::Ordering::Acquire), starts_before);
+    // a ui.json from before the switch has it on; one with the old model switch still reads
+    let old: Saved = serde_json::from_str(r#"{"prefs": {"personal": true, "new_win_model": false}}"#).unwrap();
+    assert!(old.prefs.sink);
 }
 
+#[test]
+fn the_podium_shows_medals_at_first_and_keeps_what_was_picked() {
+    let mut r = radar(1600.0);
+    // open, in medals (user, 2026-12-23: "默认显示吧", "默认是徽章的样式即可"), in a ui.json from before the switch too
+    assert!(r.view.prefs.podium && r.view.prefs.medals);
+    let old: Saved = serde_json::from_str(r#"{"prefs": {"personal": true}}"#).unwrap();
+    assert!(old.prefs.podium && old.prefs.medals);
+    r.click(Hit::Toggle(Toggle::Medals));
+    assert!(r.saved.prefs.podium && !r.saved.prefs.medals);
+    // it turns to the other look, and shut there is nothing to turn
+    r.sample(r.now + 0.3);
+    assert!(r.view.fx.moving() && (r.view.fx.podium - 0.3).abs() < 1e-3);
+    // shut it is still in pennants
+    r.click(Hit::Toggle(Toggle::Podium));
+    assert!(!r.saved.prefs.podium && !r.saved.prefs.medals);
+    r.sample(r.now + 0.3);
+    assert!(!r.view.fx.moving());
+    // and at the next start (user, 2026-12-23: "切换到其他样式下次还是")
+    let next: Saved = serde_json::from_str(&serde_json::to_string(&r.saved).unwrap()).unwrap();
+    assert!(!next.prefs.podium && !next.prefs.medals);
+}
+
+/// 局势易变 blinks for as long as it is high (user, 2026-12-24: "高的时候变色闪烁"): two frames a second and no more, over
+/// a running game. It stops when it comes down or is out of date.
+#[test]
+fn a_high_volatility_blinks_twice_a_second_and_no_faster() {
+    use crate::battle::JointDisplay;
+    use crate::joint::Volatility;
+    let mut r = radar(900.0);
+    r.live = Model { battle: Some(crate::view::tests::fixture()), ..Default::default() };
+    let mut say = |level: u8, second: i32, now: f64| {
+        let volatility = Some(Volatility { second: 125, probability: 0.8, level, first_alert: true });
+        r.live.take_joint(JointDisplay { active: true, display_p: Some(0.5), curve: vec![(second, 0, 0.5, 0.5)], volatility, ..Default::default() });
+        r.tick(now, r.view.size, 1.0);
+        assert!(!r.view.fx.moving());
+        (r.view.fx.blink(), r.view.fx.volatile.is_finite() && r.next_wake().is_some_and(|s| s <= f64::from(view::BLINK)))
+    };
+    assert_eq!(say(1, 125, 100.0), (false, false));
+    assert_eq!([100.0, 100.4, 100.6, 101.1, 101.7].map(|now| say(2, 126, now)), [(true, true), (true, true), (false, true), (true, true), (false, true)]);
+    assert_eq!(say(3, 127, 102.1), (true, true), "very high goes on in step");
+    assert_eq!(say(3, 131, 103.1), (false, false), "out of date");
+    assert_eq!(say(0, 125, 104.1), (false, false));
+}
+
+#[test]
+fn the_sinking_band_is_added_once() {
+    use crate::view::{BANDS_MINI, Band};
+    let four = [Some(Band::Target1), Some(Band::Target2), Some(Band::Goal), Some(Band::Alert), None, None, None];
+    let moved = |mini| {
+        let mut r = radar(900.0);
+        (r.saved.sink_band_v1, r.view.prefs.mini) = (false, mini);
+        r.migrate_sink_band();
+        assert!(r.saved.sink_band_v1);
+        r
+    };
+    let mut r = moved(four);
+    assert_eq!(r.view.prefs.mini, BANDS_MINI);
+    // taken out by the user, it stays out
+    r.view.prefs.mini = four;
+    r.migrate_sink_band();
+    assert_eq!(r.view.prefs.mini, four);
+    // a full panel, and one that has it already, are left as they are
+    let mut seven = [Some(Band::Target1), Some(Band::Target2), Some(Band::Goal), Some(Band::Alert), Some(Band::Mate1), Some(Band::Why), Some(Band::Carry)];
+    assert_eq!(moved(seven).view.prefs.mini, seven);
+    let has = [Some(Band::Sink), Some(Band::Goal), None, None, None, None, None];
+    assert_eq!(moved(has).view.prefs.mini, has);
+    // the last free place is taken
+    seven[6] = None;
+    let got = moved(seven).view.prefs.mini;
+    seven[6] = Some(Band::Sink);
+    assert_eq!(got, seven);
+}
+
+/// The mini panel's 沉没风险 row pulses when another ship comes on it, not while the same one stays.
+#[test]
+fn another_ship_about_to_sink_pulses_its_row() {
+    let mut r = radar(900.0);
+    r.live = crate::view::tests::sinking(&[(0, 0.7, 1), (1, 0.8, 1)]);
+    let step = |r: &mut Radar, now: f64, first: f64| {
+        r.now = now;
+        r.live.joint.as_mut().unwrap().sink_rows[0].probability = first;
+        r.note_alert();
+        r.sample(now);
+        r.view.fx.sinker
+    };
+    assert_eq!(step(&mut r, 100.0, 0.7), 0.0);
+    assert_eq!(step(&mut r, 105.0, 0.75), 5.0, "the same ship");
+    assert_eq!(step(&mut r, 110.0, 0.9), 0.0, "the other one");
+    r.view.prefs.sink = false;
+    assert_eq!(step(&mut r, 115.0, 0.9), f32::INFINITY);
+}
+
+/// Each first warning of a battle lights up once; a ship back on the list does not, nor does a stream taken up again;
+/// a new battle counts from 1. What a battle's first snapshot brings is old.
+#[test]
+fn a_first_warning_lights_up_once_a_battle() {
+    use crate::battle::{JointDisplay, SinkRow};
+    let mut r = radar(900.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    r.news = rx;
+    let begin = |r: &mut Radar, at: &str| {
+        let b = Battle { date_time: at.into(), ..crate::view::tests::fixture() };
+        tx.send(News::Battle(r.live_starts(), b, Vec::new())).unwrap();
+        r.woken();
+    };
+    let clock = std::cell::Cell::new(100.0);
+    let tell = |r: &mut Radar, j: JointDisplay| {
+        tx.send(News::Joint(r.live_starts(), j)).unwrap();
+        clock.set(clock.get() + 5.0);
+        r.tick(clock.get(), r.view.size, 1.0);
+        r.woken();
+        r.tick(clock.get() + 0.1, r.view.size, 1.0);
+        r.view.fx
+    };
+    let say = |r: &mut Radar, alerts: &[u64]| {
+        let sink_rows = alerts.iter().map(|&alert| SinkRow { alert, probability: 0.6, ..Default::default() }).collect();
+        tell(r, JointDisplay { sink_rows, ..Default::default() }).sink
+    };
+    begin(&mut r, "10.12.2026 06:47:16");
+    assert_eq!(say(&mut r, &[]).0, 0);
+    let first = say(&mut r, &[1]);
+    assert!(first.0 == 1 && first.1 < view::SINK_GLOW.0, "{first:?}");
+    assert!(say(&mut r, &[1]).1 >= view::SINK_GLOW.0);
+    assert!(say(&mut r, &[1, 2]).1 < view::SINK_GLOW.0);
+    say(&mut r, &[]);
+    assert!(say(&mut r, &[1]).1 >= view::SINK_GLOW.0, "back on the list");
+    // the same battle again after a break: nothing said before it lights up, what is new does
+    begin(&mut r, "10.12.2026 06:47:16");
+    assert!(say(&mut r, &[1, 2]).1 >= view::SINK_GLOW.0);
+    assert!(say(&mut r, &[2, 3]).1 < view::SINK_GLOW.0);
+    // the next battle counts again from 1
+    begin(&mut r, "10.12.2026 07:10:00");
+    assert_eq!(say(&mut r, &[]).0, 0);
+    let next = say(&mut r, &[1]);
+    assert!(next.0 == 1 && next.1 < view::SINK_GLOW.0, "the next battle: {next:?}");
+    // looked at from the middle on: what its first snapshot names is old
+    begin(&mut r, "10.12.2026 07:40:00");
+    assert!(say(&mut r, &[4]).1 >= view::SINK_GLOW.0 && say(&mut r, &[4, 5]).1 < view::SINK_GLOW.0);
+}
+
+/// No frame for ten seconds: the stream stands still, the window wakes to say so, and the next frame takes it back.
+#[test]
+fn a_stream_that_stands_still_is_noticed() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (900.0, 600.0);
+    let lines: Vec<crate::battle::Frame> = include_str!("../../../../ui/fixtures/live-watch-sample.jsonl").lines().take(2).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let starts = r.live_starts();
+    tell.send(News::Battle(starts, crate::view::tests::fixture(), Vec::new())).ok().unwrap();
+    r.woken();
+    for t in [10.0, 40.0] {
+        r.tick(t, r.view.size, 1.0);
+        assert!(!r.live.stalled, "no frame yet: nothing runs");
+    }
+    tell.send(News::Frame(starts, lines[0].clone())).ok().unwrap();
+    r.woken();
+    r.tick(50.0, r.view.size, 1.0);
+    assert!(!r.live.stalled, "counted from the frame, however long the window slept");
+    r.tick(59.0, r.view.size, 1.0);
+    assert!(!r.live.stalled && r.next_wake().is_some_and(|s| s <= 1.01), "{:?}", r.next_wake());
+    r.tick(60.0, r.view.size, 1.0);
+    assert!(r.live.stalled);
+    tell.send(News::Frame(starts, lines[1].clone())).ok().unwrap();
+    r.woken();
+    assert!(!r.live.stalled);
+}
+
+#[test]
+fn a_battle_just_ended_gets_its_line_of_the_recent_battles() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.live = Model { battle: Some(crate::view::tests::fixture()), ended: true, ..Default::default() };
+    let id = r.live.battle.as_ref().and_then(Battle::id).unwrap();
+    let wants = |r: &Radar| r.want_recent.load(Ordering::Relaxed);
+    let review = |settled| News::Review(id.clone(), crate::review::Review { settled, ..Default::default() });
+    let mut without = answer().answer;
+    without.battles.remove(&id);
+    let recent = |battles: bool| {
+        let mut a = without.clone();
+        if battles {
+            let line = a.battles.values().next().unwrap().clone();
+            a.battles.insert(id.clone(), line);
+        }
+        News::Recent(Some(a))
+    };
+
+    // before the results nothing is asked for; from then on until the line is there, whatever page is on show
+    tell.send(review(false)).ok().unwrap();
+    r.woken();
+    assert!(!wants(&r));
+    tell.send(review(true)).ok().unwrap();
+    tell.send(recent(false)).ok().unwrap();
+    r.woken();
+    assert!(wants(&r) && r.live.brief.is_none());
+    r.go(Tab::Roster);
+    assert!(wants(&r));
+    tell.send(recent(true)).ok().unwrap();
+    r.woken();
+    assert!(!wants(&r) && r.live.brief.is_some());
+
+    // a battle that never gets one is given up on
+    r.live.brief = None;
+    r.now = r.brief_until + 1.0;
+    tell.send(recent(false)).ok().unwrap();
+    r.woken();
+    assert!(!wants(&r) && r.live.brief.is_none());
+}
+
+/// 命中 and 存活 have their 平时 only in a review told after the battle's line is in recent.jsonl, and the first review,
+/// asked for as soon as the results are in, comes before it ("平时 –" on 重点, user 2026-12-24).
+#[test]
+fn a_review_told_before_the_battles_line_was_there_is_asked_for_again_once() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.live = Model { battle: Some(crate::view::tests::fixture()), ended: true, ..Default::default() };
+    let live = r.live.battle.as_ref().and_then(Battle::id).unwrap();
+    r.opened = Some(("20261224_161335".into(), Model::default()));
+    let mut without = answer().answer;
+    without.battles.remove(&live);
+    let mut with = without.clone();
+    let line = with.battles.values().next().unwrap().clone();
+    with.battles.extend([(live.clone(), line.clone()), ("20261224_161335".into(), line)]);
+    let mut asked = |answer: &recent::Answer| {
+        tell.send(News::Recent(Some(answer.clone()))).ok().unwrap();
+        r.woken();
+        let mut all = r.asked.take();
+        all.sort();
+        all
+    };
+    assert_eq!(asked(&without), [""; 0]);
+    let mut both = [format!("{live}/review"), "20261224_161335/review".into()];
+    both.sort();
+    assert_eq!(asked(&with), both);
+    assert_eq!(asked(&with), [""; 0], "asked for again though the line was there");
+}
+
+#[test]
+fn notebook_10k_expanded_scrolling_stays_fast() {
+    use radar_core::notes::Group;
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 720.0);
+    let black: Vec<(String, String)> = (100_000..110_000).map(|i| (i.to_string(), format!("Bad_{i}"))).collect();
+    let mut groups = vec![Group { tag: "黑名单".into(), people: black }];
+    for g in 0..10 {
+        groups.push(Group { tag: format!("分组{g}"), people: vec![((200_000 + g).to_string(), format!("Friend_{g}"))] });
+    }
+    r.notes.import(&groups, 1_700_000_000);
+    r.go(Tab::Notebook);
+    r.settle();
+    let black_idx = crate::view::notebook_sections(&r.notes).iter().position(|k| k.as_deref() == Some("黑名单")).unwrap();
+    r.press(Hit::BookFold(black_idx));
+    assert!(r.book_open.contains(&Some("黑名单".to_string())));
+
+    let t0 = std::time::Instant::now();
+    for step in 1..=120 {
+        r.view.pane.jump(step as f32 * 400.0);
+        r.scene();
+    }
+    let elapsed = t0.elapsed();
+    assert!(r.view.pane.offset() > 10_000.0, "pane did not scroll: {}", r.view.pane.offset());
+    assert!(elapsed < Duration::from_millis(50), "120 scrolled frames with 10k expanded notebook rows took {elapsed:?}");
+}
+
+#[test]
+fn note_import_10k_does_not_block_ui_thread_on_disk_lock() {
+    use radar_core::notes::Group;
+    let dir = std::env::temp_dir().join(format!("potato-radar-note-bg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Pre-populate disk with one backup-merged note that UI memory doesn't have yet.
+    let mut existing = Notes::default();
+    existing.toggle("999999", "FromBackup", "大佬", 10);
+    existing.write(&dir).unwrap();
+
+    let (post, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.note_writer = Some(NoteWriter::new(dir.clone(), post, Box::new(|| {})));
+
+    // Hold notes.lock on a background thread for 350ms to simulate contention / slow disk I/O.
+    let lock = Notes::lock(&dir).unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        drop(lock);
+    });
+
+    let black: Vec<(String, String)> = (100_000..110_000).map(|i| (i.to_string(), format!("Bad_{i}"))).collect();
+    let t0 = std::time::Instant::now();
+    r.took(vec![Group { tag: "黑名单".into(), people: black }]);
+    let ui_elapsed = t0.elapsed();
+    assert!(ui_elapsed < Duration::from_millis(150), "UI thread blocked for {ui_elapsed:?} during 10k import while notes.lock was held");
+    assert_eq!(r.notes.people.len(), 10_000);
+
+    // Follow up with a single-player edit while the 10k write is still queued behind the lock.
+    r.note("100000", "Bad_100000", |n, now| n.toggle("100000", "Bad_100000", "坑", now));
+    assert!(r.notes.get("100000").unwrap().tags.contains(&"坑".to_string()));
+
+    releaser.join().unwrap();
+    // Dropping NoteWriter drains both queued writes cleanly in FIFO order.
+    r.note_writer.take();
+    r.woken();
+
+    let on_disk = Notes::read(&dir).unwrap();
+    assert_eq!(on_disk.people.len(), 10_001, "disk must preserve backup note + 10k imported notes");
+    assert!(on_disk.get("999999").is_some(), "existing on-disk note must not be lost");
+    assert!(on_disk.get("100000").unwrap().tags.contains(&"坑".to_string()));
+    assert_eq!(r.notes.people.len(), 10_001, "UI must sync merged on-disk state after background write");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window with `writer` on `dir`, player 2001 of the live battle opened, showing what `dir` has.
+fn noting_in(dir: &std::path::Path) -> (Radar, Sender<News>) {
+    let (post, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    b.enemies.players[0].account_id = Some("2001".into());
+    r.live = Model { battle: Some(b), ..Default::default() };
+    r.click(Hit::Player(true, 0));
+    r.notes = Notes::read(dir).unwrap();
+    r.note_writer = Some(NoteWriter::new(dir.into(), post.clone(), Box::new(|| {})));
+    (r, post)
+}
+
+/// Every write queued so far is done with (a new writer takes the next ones); what it posted is not read yet.
+fn written(r: &mut Radar, dir: &std::path::Path, post: &Sender<News>) {
+    r.note_writer.take();
+    r.note_writer = Some(NoteWriter::new(dir.into(), post.clone(), Box::new(|| {})));
+}
+
+fn note_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("potato-radar-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut n = Notes::default();
+    n.add("2001", "x", "B", &Place::default(), 10);
+    n.add("2001", "x", "A", &Place::default(), 20);
+    n.write(&dir).unwrap();
+    dir
+}
+
+fn lines_of(n: &Notes) -> Vec<String> {
+    n.get("2001").map(|n| n.lines.iter().map(|l| l.text.clone()).collect()).unwrap_or_default()
+}
+
+/// `notes.json` cannot be read while `f` runs: a folder stands in its place.
+fn unreadable(dir: &std::path::Path, f: impl FnOnce()) {
+    let (file, aside) = (dir.join("notes.json"), dir.join("aside"));
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    f();
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+}
+
+fn read_only(path: &std::path::Path) -> impl FnOnce() + use<> {
+    let (path, was) = (path.to_path_buf(), std::fs::metadata(path).unwrap().permissions());
+    let mut ro = was.clone();
+    ro.set_readonly(true);
+    std::fs::set_permissions(&path, ro).unwrap();
+    move || std::fs::set_permissions(&path, was).unwrap()
+}
+
+/// 2026-12-23 review, 1: the read failed, C stayed on show, and A's ✕ took B out of the file.
+#[test]
+fn a_note_whose_read_failed_goes_from_the_window_and_the_next_delete_takes_its_own_line() {
+    let dir = note_dir("note-read-fails");
+    let (mut r, post) = noting_in(&dir);
+    unreadable(&dir, || {
+        post.send(News::Noted("2001".into(), "x".into(), Typed::Add(Place::default()), "C".into())).unwrap();
+        r.woken();
+        assert_eq!(lines_of(&r.notes), ["C", "A", "B"], "setup: on show at once");
+        written(&mut r, &dir, &post);
+    });
+    r.woken();
+    let (shown, told) = (lines_of(&r.notes), r.view.mod_ask.is_some());
+    r.click(Hit::ModYes);
+    r.click(Hit::NoteDel(shown.iter().position(|l| l == "A").unwrap()));
+    written(&mut r, &dir, &post);
+    r.woken();
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["B"], "deleting A took another line");
+    assert_eq!(shown, ["A", "B"], "C is not in the file and must not stay on show");
+    assert!(told, "the user is not told");
+    assert_eq!(lines_of(&r.notes), ["B"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same, the later edits made before the window has heard of the failure: they name the line and the tag's state.
+#[test]
+fn edits_queued_behind_a_failed_note_change_only_what_they_were_made_on() {
+    let dir = note_dir("note-queued");
+    let (mut r, post) = noting_in(&dir);
+    unreadable(&dir, || {
+        post.send(News::Noted("2001".into(), "x".into(), Typed::Add(Place::default()), "C".into())).unwrap();
+        r.woken();
+        r.click(Hit::NoteTag(0));
+        written(&mut r, &dir, &post);
+    });
+    r.click(Hit::NoteDel(1));
+    r.click(Hit::NoteTag(0)); // on show it is on: this takes it off
+    written(&mut r, &dir, &post);
+    r.woken();
+    let disk = Notes::read(&dir).unwrap();
+    assert_eq!(lines_of(&disk), ["B"], "deleting A took another line");
+    assert!(disk.get("2001").unwrap().tags.is_empty(), "taking the tag off put it on");
+    assert_eq!(r.notes, disk);
+    assert!(r.view.mod_ask.is_some(), "the user is not told");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2026-12-23 review, 2: without the lock the writer read and wrote all the same, under an import holding it.
+#[test]
+fn a_note_is_not_written_without_the_lock() {
+    let dir = note_dir("note-no-lock");
+    let (mut r, post) = noting_in(&dir);
+    let held = Notes::lock(&dir).unwrap();
+    let again = read_only(&dir.join("notes.lock"));
+    r.click(Hit::NoteTag(0));
+    written(&mut r, &dir, &post);
+    r.woken();
+    let disk = Notes::read(&dir).unwrap();
+    again();
+    drop(held);
+    assert!(disk.get("2001").unwrap().tags.is_empty(), "written without the lock");
+    assert_eq!(r.notes, disk, "an unsaved tag stays on show");
+    assert!(r.view.mod_ask.is_some(), "the user is not told");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2026-12-23 review, 3: the replace failed and the window was told it was saved.
+#[test]
+fn an_import_that_cannot_be_written_is_not_shown_as_saved() {
+    let dir = note_dir("note-no-write");
+    let (mut r, post) = noting_in(&dir);
+    let again = read_only(&dir.join("notes.json"));
+    r.took(vec![radar_core::notes::Group { tag: "黑名单".into(), people: vec![("7".into(), "bad".into())] }]);
+    assert!(r.notes.get("7").is_some(), "setup: on show at once");
+    written(&mut r, &dir, &post);
+    r.woken();
+    again();
+    assert_eq!(r.notes, Notes::read(&dir).unwrap(), "unsaved notes stay on show");
+    assert!(r.view.mod_ask.is_some(), "the user is not told");
+    assert!(!r.contacts.contains("新贴了"), "the import still claims its people: {}", r.contacts);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2026-12-23 review, 4: an export begun behind queued notes read the file before they were in it.
+#[test]
+fn an_export_waits_for_the_notes_before_it_or_is_not_made() {
+    let dir = note_dir("note-export");
+    let (mut r, post) = noting_in(&dir);
+    let export = |r: &Radar, wait: u64| {
+        let made = Cell::new(false);
+        let news = run_backup(false, r.notes_saved(), Duration::from_millis(wait), || {
+            made.set(true);
+            News::Backup(false, format!("{}", Notes::read(&dir).unwrap().people.len()), false)
+        });
+        let News::Backup(false, said, false) = news else { panic!("not a backup row") };
+        (made.get(), said)
+    };
+    let held = Notes::lock(&dir).unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    r.took(vec![radar_core::notes::Group { tag: "黑名单".into(), people: vec![("7".into(), "bad".into())] }]);
+    assert_eq!(export(&r, 20_000), (true, "2".into()), "the export went without the note queued before it");
+    releaser.join().unwrap();
+    r.woken();
+
+    // still not written when the wait runs out: no backup, and it says why
+    let held = Notes::lock(&dir).unwrap();
+    r.click(Hit::NoteTag(0));
+    let (made, said) = export(&r, 50);
+    assert!(!made && said.contains("没导出成") && said.contains("小本本"), "{said}");
+    drop(held);
+    written(&mut r, &dir, &post);
+    r.woken();
+
+    // failed, and the window has not heard yet: the same; once it has, it shows what is in the file, and exports it
+    let again = read_only(&dir.join("notes.json"));
+    r.click(Hit::NoteTag(1));
+    let (made, said) = export(&r, 20_000);
+    assert!(!made && said.contains("没导出成"), "{said}");
+    r.woken();
+    again();
+    assert_eq!(export(&r, 20_000), (true, "2".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// [C,A,B] on show with C not saved and a later change still behind the lock, the window told of the failure; and
+/// where A's ✕ is drawn. Letting the lock go puts [A,B] on show.
+fn behind_a_failed_note(dir: &std::path::Path) -> (Radar, Sender<News>, std::fs::File, (f32, f32)) {
+    let (mut r, post) = noting_in(dir);
+    let again = read_only(&dir.join("notes.json"));
+    r.note("2001", "x", |n, t| n.add("2001", "x", "C", &Place::default(), t));
+    assert_eq!(r.notes_saved().unwrap().recv_timeout(Duration::from_secs(20)), Ok(false));
+    again();
+    let held = Notes::lock(dir).unwrap();
+    r.note("2001", "x", |n, t| n.make("2001", "x", "坑", t));
+    r.woken();
+    r.click(Hit::ModYes);
+    let cross = shown_cross(&mut r, "A");
+    assert_eq!(lines_of(&r.notes), ["C", "A", "B"], "setup");
+    (r, post, held, cross)
+}
+
+/// The middle of the ✕ of `text`'s line in 阵容, as drawn now.
+fn shown_cross(r: &mut Radar, text: &str) -> (f32, f32) {
+    (r.view.tab, r.view.size) = (Tab::Roster, (1060.0, 1500.0));
+    r.settle();
+    let at = r.at(Hit::NoteDel(lines_of(&r.notes).iter().position(|l| l == text).unwrap())).unwrap();
+    (at.x + at.w / 2.0, at.y + at.h / 2.0)
+}
+
+/// Every change queued so far is in the file, and the window has heard so.
+fn all_saved(r: &mut Radar) {
+    assert_eq!(r.notes_saved().unwrap().recv_timeout(Duration::from_secs(20)), Ok(true));
+    r.woken();
+}
+
+/// 2026-12-23 second review, P1 (a): the click comes after the lines changed under it, before they are drawn again.
+#[test]
+fn a_click_on_a_line_drawn_before_a_late_roll_back_deletes_nothing() {
+    let dir = note_dir("note-stale-hit");
+    let (mut r, _post, held, (x, y)) = behind_a_failed_note(&dir);
+    drop(held);
+    all_saved(&mut r);
+    assert_eq!(lines_of(&r.notes), ["A", "B"], "setup");
+    r.pointer(Pointer::Down, x, y);
+    r.pointer(Pointer::Up, x, y);
+    all_saved(&mut r);
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["A", "B"], "A's cross as drawn took B out");
+    // drawn again, it works
+    let (x, y) = shown_cross(&mut r, "A");
+    r.pointer(Pointer::Down, x, y);
+    r.pointer(Pointer::Up, x, y);
+    all_saved(&mut r);
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["B"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P1 (b): pressed before, let go after the lines have changed and been drawn again.
+#[test]
+fn a_press_held_over_a_late_roll_back_deletes_nothing() {
+    let dir = note_dir("note-held-press");
+    let (mut r, _post, held, (x, y)) = behind_a_failed_note(&dir);
+    r.pointer(Pointer::Down, x, y);
+    drop(held);
+    all_saved(&mut r);
+    r.settle();
+    assert!(r.hits.borrow().iter().any(|h| h.1 == Hit::NoteDel(1) && h.0.contains(x, y)), "setup: B's cross is there now");
+    r.pointer(Pointer::Up, x, y);
+    all_saved(&mut r);
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["A", "B"], "a press on A took B out");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same with no failure: what was typed in the box comes in as a line above.
+#[test]
+fn a_click_on_a_line_drawn_before_a_typed_one_came_in_deletes_nothing() {
+    let dir = note_dir("note-typed-hit");
+    let (mut r, post) = noting_in(&dir);
+    let (x, y) = shown_cross(&mut r, "A");
+    post.send(News::Noted("2001".into(), "x".into(), Typed::Add(Place::default()), "C".into())).unwrap();
+    r.woken();
+    r.pointer(Pointer::Down, x, y);
+    r.pointer(Pointer::Up, x, y);
+    all_saved(&mut r);
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["C", "A", "B"], "A's cross as drawn took C out");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2001 has [same, middle, same], all of one second, as a file written before 2026-12-23 may: the first and the last
+/// cannot be told apart by what they say.
+fn same_twice(name: &str) -> PathBuf {
+    let dir = note_dir(name);
+    let mut n = Notes::default();
+    for text in ["same", "middle", "same"] {
+        n.add("2001", "x", text, &Place::default(), 100);
+    }
+    n.people.get_mut("2001").unwrap().lines.iter_mut().for_each(|l| l.at = 100);
+    n.write(&dir).unwrap();
+    dir
+}
+
+fn typed_edit(r: &Radar, i: usize) -> Typed {
+    Typed::Edit(r.notes.get("2001").unwrap().lines[i].clone())
+}
+
+/// 2026-12-23 second review, P2.
+#[test]
+fn deleting_one_of_two_equal_lines_takes_the_one_clicked() {
+    let dir = same_twice("note-equal-delete");
+    let (mut r, _post) = noting_in(&dir);
+    r.click(Hit::NoteDel(2));
+    all_saved(&mut r);
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["same", "middle"]);
+    r.click(Hit::NoteDel(0));
+    all_saved(&mut r);
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["middle"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editing_one_of_two_equal_lines_changes_the_one_opened() {
+    let dir = same_twice("note-equal-edit");
+    let (mut r, post) = noting_in(&dir);
+    post.send(News::Noted("2001".into(), "x".into(), typed_edit(&r, 2), "edited-bottom".into())).unwrap();
+    r.woken();
+    all_saved(&mut r);
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["same", "middle", "edited-bottom"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The copy on show that was never saved is above the saved one: deleting it leaves the saved one.
+#[test]
+fn deleting_an_unsaved_copy_of_a_line_leaves_the_saved_one() {
+    let dir = note_dir("note-equal-unsaved");
+    let (mut r, post) = noting_in(&dir);
+    let again = read_only(&dir.join("notes.json"));
+    r.note("2001", "x", |n, _| n.add("2001", "x", "A", &Place::default(), 20));
+    written(&mut r, &dir, &post);
+    again();
+    assert_eq!(lines_of(&r.notes), ["A", "A", "B"], "setup");
+    r.click(Hit::NoteDel(0));
+    written(&mut r, &dir, &post);
+    r.woken();
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["A", "B"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2026-12-23 final review: the lower one's delete was not saved, the window had not heard, and the upper one's ✕ took
+/// the lower one out of the file.
+#[test]
+fn deleting_the_upper_equal_line_after_the_lower_ones_delete_failed_leaves_the_lower() {
+    let dir = same_twice("note-equal-failed");
+    let (mut r, post) = noting_in(&dir);
+    let again = read_only(&dir.join("notes.json"));
+    r.click(Hit::NoteDel(2));
+    written(&mut r, &dir, &post);
+    again();
+    assert_eq!(lines_of(&r.notes), ["same", "middle"], "setup: not heard yet");
+    r.click(Hit::NoteDel(0));
+    written(&mut r, &dir, &post);
+    r.woken();
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["middle", "same"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same words written twice within a second, the first not saved: the first one's ✕ leaves the second in the file.
+#[test]
+fn deleting_an_unsaved_line_leaves_the_same_one_written_after_it() {
+    let dir = note_dir("note-equal-written");
+    let (mut r, post) = noting_in(&dir);
+    let add = |r: &mut Radar| r.note("2001", "x", |n, t| n.add("2001", "x", "C", &Place::default(), t));
+    let again = read_only(&dir.join("notes.json"));
+    add(&mut r);
+    written(&mut r, &dir, &post);
+    again();
+    add(&mut r);
+    assert_eq!(lines_of(&r.notes), ["C", "C", "A", "B"], "setup: not heard yet");
+    r.click(Hit::NoteDel(1));
+    written(&mut r, &dir, &post);
+    r.woken();
+    assert_eq!(lines_of(&Notes::read(&dir).unwrap()), ["C", "A", "B"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn watch_group(tag: &str) -> radar_core::notes::Group {
+    radar_core::notes::Group { tag: tag.into(), people: vec![("7".into(), "bad".into())] }
+}
+
+fn middle(r: &Radar, hit: Hit) -> (f32, f32) {
+    let at = r.at(hit).unwrap_or_else(|| panic!("{hit:?} is not on the page"));
+    (at.x + at.w / 2.0, at.y + at.h / 2.0)
+}
+
+/// 导入 ApeRadar 名单 puts a tag of its own before those only he has: his chip as drawn is another tag's by then.
+#[test]
+fn a_click_on_a_tag_drawn_before_a_watchlist_import_changes_no_other_tag() {
+    let dir = note_dir("note-watchlist-hit");
+    let mut n = Notes::read(&dir).unwrap();
+    n.toggle("2001", "x", "旧标签", 30); // his, and not offered to others
+    n.write(&dir).unwrap();
+    let (mut r, post) = noting_in(&dir);
+    (r.view.tab, r.view.size, r.book) = (Tab::Notebook, (1060.0, 1800.0), Some((BookSec::Recent, 2001)));
+    post.send(News::WatchList(Ok(vec![watch_group("负面")]))).unwrap();
+    r.woken();
+    r.click(Hit::Group(0));
+    r.settle();
+    let place = |r: &Radar, tag: &str| r.notes.choices("2001").iter().position(|t| *t == tag).unwrap();
+    let old = place(&r, "旧标签");
+    let ((x, y), (tx, ty)) = (middle(&r, Hit::NoteTag(old)), middle(&r, Hit::Take));
+    r.pointer(Pointer::Down, tx, ty);
+    r.pointer(Pointer::Up, tx, ty);
+    assert_eq!(place(&r, "负面"), old, "setup: the imported tag is in its place now");
+    r.pointer(Pointer::Down, x, y);
+    r.pointer(Pointer::Up, x, y);
+    all_saved(&mut r);
+    let disk = Notes::read(&dir).unwrap();
+    assert_eq!(disk.get("7").unwrap().tags, ["负面"], "setup: imported");
+    assert_eq!(disk.get("2001").unwrap().tags, ["旧标签"], "his chip as drawn put the imported tag on him");
+    // drawn again, it works
+    r.settle();
+    let hit = Hit::NoteTag(place(&r, "旧标签"));
+    r.press(hit);
+    all_saved(&mut r);
+    assert!(Notes::read(&dir).unwrap().get("2001").unwrap().tags.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tag a WatchList group goes on as is picked by its place among the notebook's: 甲, never saved, goes from the list
+/// between the picture and the click (or the press and its release), and 乙 has its place.
+fn pick_target_over_a_late_roll_back(name: &str, held_down: bool) {
+    let dir = note_dir(name);
+    let (mut r, post) = noting_in(&dir);
+    let again = read_only(&dir.join("notes.json"));
+    r.note("2001", "x", |n, t| n.make("2001", "x", "甲", t));
+    assert_eq!(r.notes_saved().unwrap().recv_timeout(Duration::from_secs(20)), Ok(false));
+    again();
+    let held = Notes::lock(&dir).unwrap();
+    r.note("2001", "x", |n, t| n.make("2001", "x", "乙", t));
+    r.woken();
+    r.click(Hit::ModYes);
+    (r.view.tab, r.view.size) = (Tab::Notebook, (1060.0, 1800.0));
+    post.send(News::WatchList(Ok(vec![watch_group("负面")]))).unwrap();
+    r.woken();
+    r.click(Hit::MapTag(0));
+    r.settle();
+    let place = |r: &Radar, tag: &str| crate::view::watchlist_target_choices(&r.notes, "负面", "负面").iter().position(|t| *t == tag).unwrap();
+    let was = place(&r, "甲");
+    let (x, y) = middle(&r, Hit::PickTarget(0, was));
+    if held_down {
+        r.pointer(Pointer::Down, x, y);
+    }
+    drop(held);
+    all_saved(&mut r);
+    assert_eq!(place(&r, "乙"), was, "setup: 乙 is in its place now");
+    if held_down {
+        r.settle();
+        assert_eq!(r.hit(x, y), Some(Hit::PickTarget(0, was)), "setup: and drawn there");
+    } else {
+        r.pointer(Pointer::Down, x, y);
+    }
+    r.pointer(Pointer::Up, x, y);
+    r.view.pick = 1;
+    r.click(Hit::Take);
+    all_saved(&mut r);
+    assert_eq!(Notes::read(&dir).unwrap().get("7").unwrap().tags, ["负面"], "a click on 甲 imported them as 乙");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_click_on_a_watchlist_target_drawn_before_a_late_roll_back_picks_no_other_tag() {
+    pick_target_over_a_late_roll_back("note-target-hit", false);
+}
+
+#[test]
+fn a_press_held_on_a_watchlist_target_over_a_late_roll_back_picks_no_other_tag() {
+    pick_target_over_a_late_roll_back("note-target-press", true);
+}
+
+/// Each import row owns up to its own change, whichever was made last.
+#[test]
+fn both_import_rows_say_so_when_neither_could_be_written() {
+    let dir = note_dir("note-two-imports");
+    let (mut r, post) = noting_in(&dir);
+    let again = read_only(&dir.join("notes.json"));
+    r.took(vec![watch_group("黑名单")]);
+    r.found_watchlist(vec![watch_group("负面")]);
+    r.click(Hit::Group(0));
+    r.click(Hit::Take);
+    assert!(r.contacts.contains("新贴了") && r.watchlist.contains("新贴了"), "setup: {} / {}", r.contacts, r.watchlist);
+    written(&mut r, &dir, &post);
+    r.woken();
+    again();
+    assert_eq!([r.contacts.as_str(), r.watchlist.as_str()], ["没导入成：小本本没存上"; 2]);
+    assert!(r.notes.get("7").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const READY: &str = "读到了，选要导入的分组";
+
+/// A made-up install for `r`, with the friends mod in it and 主播模式 on, so a read leaves the mod there; and the mod's
+/// folder.
+fn friends_game(r: &mut Radar, name: &str) -> (PathBuf, PathBuf) {
+    let game = std::env::temp_dir().join(format!("potato-radar-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&game);
+    std::fs::create_dir_all(game.join("bin").join("1")).unwrap();
+    let ours = radar_core::contacts::install(&game).unwrap();
+    r.games = vec![Found { path: game.clone(), source: Source::GameCenter, played: None }];
+    r.view.prefs.streamer = true;
+    (game, ours)
+}
+
+/// 导入好友分组 clicked with these friends in the mod's file.
+fn read_friends(r: &mut Radar, ours: &std::path::Path, friends: &str) {
+    std::fs::write(ours.join("friends.json"), format!(r#"{{"time": 1, "friends": [{friends}], "groups": [], "how": "hub", "error": ""}}"#)).unwrap();
+    r.click(Hit::Contacts);
+}
+
+fn read_list(r: &mut Radar, tell: &Sender<News>, groups: Vec<radar_core::notes::Group>) {
+    tell.send(News::WatchList(Ok(groups))).unwrap();
+    r.woken();
+}
+
+/// The list that waits: its groups, their tags, whose it is, the ticks and the panel open.
+fn waiting(r: &Radar) -> (Vec<radar_core::notes::Group>, Vec<String>, usize, u32, Option<usize>) {
+    (r.found.clone(), r.found_targets.clone(), r.found_from as usize, r.view.pick, r.view.map_open)
+}
+
+fn rows(r: &Radar) -> [&str; 2] {
+    [&r.contacts, &r.watchlist]
+}
+
+/// Two groups read from a WatchList, the first ticked and going on as 黑名单, the panel open on the second.
+fn list_half_picked(r: &mut Radar, tell: &Sender<News>) {
+    read_list(r, tell, vec![watch_group("负面"), watch_group("外挂/脚本")]);
+    r.found_targets[0] = "黑名单".into();
+    r.click(Hit::Group(0));
+    r.click(Hit::MapTag(1));
+}
+
+/// A file or a game with nobody in it only says so on its own row: what waits stays, the other kind's and its own.
+#[test]
+fn a_read_with_nobody_in_it_leaves_what_waits() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let (game, ours) = friends_game(&mut r, "empty-read");
+    let nobody = || radar_core::notes::parse_aperadar_watchlist(br#"{"ASIA":{"7":{"name":"x","status":"None"}}}"#, "正面", "负面", "外挂/脚本").unwrap();
+    // friends wait
+    read_friends(&mut r, &ours, "8");
+    r.click(Hit::Group(0));
+    let was = waiting(&r);
+    read_list(&mut r, &tell, nobody());
+    assert_eq!(waiting(&r), was, "an empty file took the friend groups");
+    assert_eq!(rows(&r), [READY, "文件里没有可导入的名单"]);
+    read_friends(&mut r, &ours, "");
+    assert_eq!(waiting(&r), was, "an empty second read took the friend groups");
+    assert_eq!(rows(&r), ["游戏里没读到好友和分组", "文件里没有可导入的名单"]);
+    r.click(Hit::Take);
+    assert_eq!(r.notes.get("8").unwrap().tags, ["好友"]);
+    // a WatchList waits
+    list_half_picked(&mut r, &tell);
+    let was = waiting(&r);
+    read_friends(&mut r, &ours, "");
+    assert_eq!(waiting(&r), was, "an empty friends list took the WatchList");
+    assert_eq!(rows(&r), ["游戏里没读到好友和分组", READY]);
+    read_list(&mut r, &tell, nobody());
+    assert_eq!(waiting(&r), was, "an empty second file took the first");
+    r.click(Hit::Take);
+    assert_eq!(r.notes.get("7").unwrap().tags, ["黑名单"]);
+    let _ = std::fs::remove_dir_all(&game);
+}
+
+/// What the box over ＋自定义 of group `idx` comes back with, opened now (`Radar::type_target`).
+fn typed_target(r: &Radar, idx: usize) -> Typed {
+    Typed::MapTag(r.found_rev, idx)
+}
+
+/// A tag typed for a list that another has replaced since changes nothing in the new one.
+#[test]
+fn a_tag_typed_for_a_replaced_list_changes_nothing_in_the_new_one() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    read_list(&mut r, &tell, vec![watch_group("负面")]);
+    let what = typed_target(&r, 0);
+    read_list(&mut r, &tell, vec![watch_group("正面"), watch_group("外挂/脚本")]);
+    r.click(Hit::MapTag(1));
+    let was = waiting(&r);
+    tell.send(News::Noted(String::new(), String::new(), what, "给旧名单的".into())).unwrap();
+    r.woken();
+    assert_eq!(waiting(&r), was, "the old list's tag went on the new one");
+}
+
+/// What leaves the list on show leaves the box open on it good too: a read that failed, an empty one of either kind,
+/// 删除 mod.
+#[test]
+fn a_tag_typed_over_reads_that_replace_nothing_still_goes_on() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let (game, ours) = friends_game(&mut r, "typed-over");
+    read_list(&mut r, &tell, vec![watch_group("负面")]);
+    let what = typed_target(&r, 0);
+    tell.send(News::WatchList(Err("文件没读出来".into()))).unwrap();
+    r.woken();
+    read_list(&mut r, &tell, vec![]);
+    read_friends(&mut r, &ours, "");
+    r.click(Hit::DropMod);
+    assert!(!r.mod_in, "setup: the mod went");
+    tell.send(News::Noted(String::new(), String::new(), what, "挂哥".into())).unwrap();
+    r.woken();
+    assert_eq!((r.found_targets.clone(), r.view.pick), (vec!["挂哥".to_string()], 1));
+    let _ = std::fs::remove_dir_all(&game);
+}
+
+/// Only one list waits: when the other kind's takes its place, the first one's row no longer says it does. Anything else
+/// on that row stays.
+#[test]
+fn a_replaced_lists_row_no_longer_says_it_waits() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let (game, ours) = friends_game(&mut r, "replaced-row");
+    read_friends(&mut r, &ours, "8");
+    read_list(&mut r, &tell, vec![watch_group("负面")]);
+    assert_eq!(rows(&r), ["", READY]);
+    read_friends(&mut r, &ours, "8");
+    assert_eq!(rows(&r), [READY, ""]);
+    // read, the mod not taken out (主播模式 off): "先导入" goes with the groups it means; 设置 goes on saying the rest
+    r.view.prefs.streamer = false;
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(ours.join("friends.json.tmp")).unwrap()
+    };
+    read_friends(&mut r, &ours, "8");
+    assert!(r.contacts.contains("先导入") && r.drop_failed, "setup: {}", r.contacts);
+    read_list(&mut r, &tell, vec![watch_group("负面")]);
+    assert_eq!(rows(&r), ["", READY]);
+    assert!(r.drop_failed);
+    drop(held);
+    // an error stays, and so does what an import did
+    tell.send(News::WatchList(Err("文件没读出来".into()))).unwrap();
+    r.woken();
+    r.view.prefs.streamer = true;
+    radar_core::contacts::install(&game).unwrap();
+    read_friends(&mut r, &ours, "8");
+    assert_eq!(rows(&r), [READY, "文件没读出来"]);
+    r.click(Hit::Group(0));
+    r.click(Hit::Take);
+    read_list(&mut r, &tell, vec![watch_group("负面")]);
+    assert_eq!(rows(&r), ["新贴了 1 人 · 好友 1", READY]);
+    let _ = std::fs::remove_dir_all(&game);
+}
+
+/// 删除 mod takes the friend groups that wait, and their row no longer says they do; what else a row says stays.
+#[test]
+fn the_friends_row_no_longer_says_they_wait_once_the_mod_is_out() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let (game, ours) = friends_game(&mut r, "mod-row");
+    read_friends(&mut r, &ours, "8");
+    r.click(Hit::DropMod);
+    assert!(r.found.is_empty() && !r.mod_in, "setup: gone");
+    assert_eq!(rows(&r), ["", ""]);
+    // told to import first, then the mod taken out all the same
+    radar_core::contacts::install(&game).unwrap();
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(ours.join("friends.json.tmp")).unwrap()
+    };
+    read_friends(&mut r, &ours, "8");
+    assert!(r.contacts.contains("先导入"), "setup: {}", r.contacts);
+    // it will not go: the groups stay, and so does the row
+    r.click(Hit::DropMod);
+    assert!(r.drop_failed && r.found.len() == 1 && r.contacts.contains("先导入"));
+    drop(held);
+    r.click(Hit::DropMod);
+    assert!(r.found.is_empty() && !r.mod_in, "setup: gone");
+    assert_eq!(rows(&r), ["", ""]);
+    // what an import did stays, and so does a WatchList with its row
+    r.view.prefs.streamer = true;
+    radar_core::contacts::install(&game).unwrap();
+    read_friends(&mut r, &ours, "8");
+    r.click(Hit::Group(0));
+    r.click(Hit::Take);
+    r.click(Hit::DropMod);
+    assert_eq!(rows(&r), ["新贴了 1 人 · 好友 1", ""]);
+    r.view.prefs.streamer = true;
+    radar_core::contacts::install(&game).unwrap();
+    read_list(&mut r, &tell, vec![watch_group("负面")]);
+    r.click(Hit::DropMod);
+    assert_eq!((rows(&r), r.found.len()), (["新贴了 1 人 · 好友 1", READY], 1));
+    let _ = std::fs::remove_dir_all(&game);
+}
+
+const NOT_SAVED: &str = "没导入成：小本本没存上";
+
+/// 导入选中的 clicked on what waits and the save bound to fail, held up until `meanwhile` is over; then the window hears
+/// of the failure.
+fn import_fails_after(r: &mut Radar, dir: &std::path::Path, post: &Sender<News>, meanwhile: impl FnOnce(&mut Radar)) {
+    let again = read_only(&dir.join("notes.json"));
+    let held = Notes::lock(dir).unwrap();
+    let was = r.found_rev;
+    r.click(Hit::Take);
+    assert!(r.found.is_empty() && r.found_targets.is_empty() && r.view.pick == 0 && r.view.map_open.is_none() || r.found_rev != was, "setup: taken");
+    meanwhile(r);
+    assert!(r.view.mod_ask.is_none(), "setup: still being saved");
+    drop(held);
+    written(r, dir, post);
+    r.woken();
+    again();
+    assert!(r.view.mod_ask.is_some(), "setup: not saved");
+    r.click(Hit::ModYes);
+}
+
+/// The list goes for good only once it is in the file: an import that was not saved puts it back as it was, to try again.
+#[test]
+fn an_import_that_was_not_saved_puts_its_list_back() {
+    let dir = note_dir("import-back");
+    let (mut r, post) = noting_in(&dir);
+    list_half_picked(&mut r, &post);
+    let was = waiting(&r);
+    import_fails_after(&mut r, &dir, &post, |_| {});
+    assert_eq!(waiting(&r), was, "the list went with an import that was not made");
+    assert_eq!(rows(&r), ["", NOT_SAVED]);
+    // again, and this time it is written: gone, and a later change that fails does not bring it back
+    r.click(Hit::Take);
+    all_saved(&mut r);
+    assert_eq!(Notes::read(&dir).unwrap().get("7").unwrap().tags, ["黑名单"]);
+    let again = read_only(&dir.join("notes.json"));
+    r.click(Hit::NoteTag(0));
+    written(&mut r, &dir, &post);
+    r.woken();
+    again();
+    assert!(r.view.mod_ask.is_some(), "setup: not saved");
+    assert!(r.found.is_empty() && r.found_targets.is_empty() && r.view.pick == 0 && r.view.map_open.is_none());
+    assert_eq!(rows(&r), ["", "新贴了 1 人 · 黑名单 1"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An empty or a failed read while the import is being saved is no newer list.
+#[test]
+fn an_empty_read_during_the_save_does_not_keep_the_list_from_coming_back() {
+    let dir = note_dir("import-back-empty");
+    let (mut r, post) = noting_in(&dir);
+    let (game, ours) = friends_game(&mut r, "import-back-empty-game");
+    list_half_picked(&mut r, &post);
+    let was = waiting(&r);
+    import_fails_after(&mut r, &dir, &post, |r| {
+        read_friends(r, &ours, "");
+        read_list(r, &post, vec![]);
+        post.send(News::WatchList(Err("文件没读出来".into()))).unwrap();
+        r.woken();
+    });
+    assert_eq!(waiting(&r), was);
+    assert_eq!(rows(&r), ["游戏里没读到好友和分组", NOT_SAVED]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&game);
+}
+
+/// A list read while the import is being saved is the newer one: it stays as it is, of either kind.
+#[test]
+fn a_newer_list_stays_when_the_import_before_it_was_not_saved() {
+    let dir = note_dir("import-newer");
+    let (mut r, post) = noting_in(&dir);
+    let (game, ours) = friends_game(&mut r, "import-newer-game");
+    list_half_picked(&mut r, &post);
+    let mut newer = None;
+    import_fails_after(&mut r, &dir, &post, |r| {
+        read_friends(r, &ours, "8");
+        r.click(Hit::Group(0));
+        newer = Some(waiting(r));
+    });
+    assert_eq!(Some(waiting(&r)), newer, "the older list came back over the newer");
+    assert_eq!(rows(&r), [READY, NOT_SAVED]);
+    // the friends' own import now, a WatchList read meanwhile
+    import_fails_after(&mut r, &dir, &post, |r| {
+        list_half_picked(r, &post);
+        newer = Some(waiting(r));
+    });
+    assert_eq!(Some(waiting(&r)), newer, "the older list came back over the newer");
+    assert_eq!(rows(&r), [NOT_SAVED, READY]);
+    // and imported as well before either is heard of: the friends that failed before them are on show, the same ones
+    import_fails_after(&mut r, &dir, &post, |r| {
+        read_friends(r, &ours, "8");
+        r.click(Hit::Group(0));
+        newer = Some(waiting(r));
+        r.click(Hit::Take);
+    });
+    assert_eq!(Some(waiting(&r)), newer);
+    assert_eq!(rows(&r), [NOT_SAVED; 2]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&game);
+}
+
+/// 删除 mod takes the groups not asked for; these were: they come back though the mod is gone, as reading them again
+/// takes the mod and a restart of the game.
+#[test]
+fn friend_groups_not_saved_come_back_though_the_mod_is_out() {
+    let dir = note_dir("import-mod-out");
+    let (mut r, post) = noting_in(&dir);
+    let (game, ours) = friends_game(&mut r, "import-mod-out-game");
+    read_friends(&mut r, &ours, "8");
+    r.click(Hit::Group(0));
+    let was = waiting(&r);
+    import_fails_after(&mut r, &dir, &post, |r| {
+        r.click(Hit::DropMod);
+        assert!(!r.mod_in && !ours.exists(), "setup: the mod went");
+        assert_eq!(rows(r), ["新贴了 1 人 · 好友 1", ""]);
+    });
+    assert_eq!(waiting(&r), was, "the groups the user asked for went with the mod");
+    assert_eq!(rows(&r), [NOT_SAVED, ""]);
+    r.click(Hit::Take);
+    all_saved(&mut r);
+    assert_eq!(Notes::read(&dir).unwrap().get("8").unwrap().tags, ["好友"]);
+    // groups read during the save and gone with the mod before it failed are in no one's way
+    let (_, ours) = friends_game(&mut r, "import-mod-out-game");
+    list_half_picked(&mut r, &post);
+    let was = waiting(&r);
+    import_fails_after(&mut r, &dir, &post, |r| {
+        read_friends(r, &ours, "8");
+        r.click(Hit::DropMod);
+        assert!(r.found.is_empty(), "setup: gone with the mod");
+    });
+    assert_eq!(waiting(&r), was);
+    assert_eq!(rows(&r), ["", NOT_SAVED]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&game);
+}
+
+/// A tag typed for the list an import took: while it is being saved there is no list to put it on; put back, the list is
+/// the same one, and the box open on it since before is good for it.
+#[test]
+fn a_tag_typed_for_a_list_that_came_back_goes_on_it() {
+    let dir = note_dir("import-typed");
+    let (mut r, post) = noting_in(&dir);
+    list_half_picked(&mut r, &post);
+    let was = waiting(&r);
+    let (early, late) = (typed_target(&r, 1), typed_target(&r, 1));
+    import_fails_after(&mut r, &dir, &post, |r| {
+        post.send(News::Noted(String::new(), String::new(), early, "早的".into())).unwrap();
+        r.woken();
+    });
+    assert_eq!(waiting(&r), was, "it comes back as it was when 导入选中的 was clicked");
+    post.send(News::Noted(String::new(), String::new(), late, "晚的".into())).unwrap();
+    r.woken();
+    assert_eq!((r.found_targets.clone(), r.view.pick, r.view.map_open), (vec!["黑名单".to_string(), "晚的".into()], 3, None));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One group with one player in it.
+fn one(id: &str, tag: &str) -> radar_core::notes::Group {
+    radar_core::notes::Group { tag: tag.into(), people: vec![(id.into(), format!("p{id}"))] }
+}
+
+/// What waits in short: whose accounts, and the ticks.
+fn offered(r: &Radar) -> (Vec<&str>, u32) {
+    (r.found.iter().map(|g| g.people[0].0.as_str()).collect(), r.view.pick)
+}
+
+/// 2026-12-24 review, 1: the first import could not be written, the second could, and the first was in neither place.
+#[test]
+fn an_import_that_failed_is_offered_again_though_a_later_one_was_saved() {
+    let dir = note_dir("import-first-fails");
+    let (mut r, post) = noting_in(&dir);
+    let held = Notes::lock(&dir).unwrap();
+    let again = read_only(&dir.join("notes.json"));
+    r.found(vec![one("101", "甲")]);
+    r.click(Hit::Group(0));
+    r.click(Hit::Take);
+    // the writer stops in this change, the first already refused, until the file can be written again
+    let (entered, at) = channel();
+    let (go, wait) = channel();
+    let (wait, calls) = (std::sync::Mutex::new(wait), std::sync::atomic::AtomicUsize::new(0));
+    r.note("", "", move |n, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+        n.new_tag("随后建的");
+    });
+    read_list(&mut r, &post, vec![one("202", "第二份")]);
+    r.found_targets[0] = "乙".into();
+    r.click(Hit::Group(0));
+    r.click(Hit::Take);
+    drop(held);
+    at.recv_timeout(Duration::from_secs(20)).unwrap();
+    again();
+    go.send(()).unwrap();
+    written(&mut r, &dir, &post);
+    r.woken();
+    let disk = Notes::read(&dir).unwrap();
+    assert_eq!((disk.get("101").is_none(), &disk.get("202").unwrap().tags[..]), (true, &["乙".to_string()][..]), "setup: only the first failed");
+    assert_eq!(offered(&r), (vec!["101"], 1), "the first import is in neither place");
+    assert_eq!(rows(&r), [NOT_SAVED, "新贴了 1 人 · 乙 1"]);
+    r.click(Hit::ModYes);
+    r.click(Hit::Take);
+    all_saved(&mut r);
+    let disk = Notes::read(&dir).unwrap();
+    assert_eq!([&disk.get("101").unwrap().tags[..], &disk.get("202").unwrap().tags[..]], [["甲".to_string()], ["乙".to_string()]]);
+    assert!(r.found.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 2026-12-24 review, 2: nothing picked, nothing written, and the list took the answer to the import before it.
+#[test]
+fn a_tick_on_no_group_imports_nothing_and_leaves_the_list() {
+    let dir = note_dir("import-no-group");
+    let (mut r, post) = noting_in(&dir);
+    read_list(&mut r, &post, vec![one("101", "甲")]);
+    r.click(Hit::Group(0));
+    import_fails_after(&mut r, &dir, &post, |r| {
+        read_list(r, &post, vec![one("404", "丁")]);
+        r.click(Hit::Group(1)); // a row it does not have
+        r.click(Hit::Take);
+        assert_eq!(offered(r), (vec!["404"], 0), "the list went though none of it was picked");
+        assert_eq!(rows(r), ["", READY]);
+    });
+    // the first failed: behind the one on show, and there once that is taken
+    assert_eq!(offered(&r), (vec!["404"], 0));
+    r.click(Hit::Group(0));
+    r.click(Hit::Take);
+    assert_eq!(offered(&r), (vec!["101"], 1));
+    assert_eq!(rows(&r), ["", NOT_SAVED]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A click, or a press and its release, begun on a list as drawn before another took its place.
+fn pick_over_a_replaced_list(held_down: bool) {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    (r.view.tab, r.view.size) = (Tab::Notebook, (1060.0, 1200.0));
+    read_list(&mut r, &tell, vec![one("101", "旧")]);
+    r.settle();
+    let (x, y) = middle(&r, Hit::Group(0));
+    if held_down {
+        r.pointer(Pointer::Down, x, y);
+    }
+    read_list(&mut r, &tell, vec![one("202", "新")]);
+    if held_down {
+        r.settle();
+        assert_eq!(r.hit(x, y), Some(Hit::Group(0)), "setup: the new list is drawn there");
+    } else {
+        r.pointer(Pointer::Down, x, y);
+    }
+    r.pointer(Pointer::Up, x, y);
+    assert_eq!(offered(&r), (vec!["202"], 0), "a click on the old list ticked the new one");
+    // drawn again, it works
+    r.settle();
+    r.press(Hit::Group(0));
+    assert_eq!(r.view.pick, 1);
+}
+
+#[test]
+fn a_click_on_a_list_drawn_before_another_came_ticks_nothing() {
+    pick_over_a_replaced_list(false);
+}
+
+#[test]
+fn a_press_held_on_a_list_while_another_came_ticks_nothing() {
+    pick_over_a_replaced_list(true);
+}
+
+/// 删除 mod takes the friend groups nobody has clicked, not an import that failed: that one on show or behind them.
+#[test]
+fn taking_the_mod_out_leaves_a_friends_import_that_failed() {
+    let dir = note_dir("import-failed-mod");
+    let (mut r, post) = noting_in(&dir);
+    let (game, ours) = friends_game(&mut r, "import-failed-mod-game");
+    read_friends(&mut r, &ours, "8");
+    r.click(Hit::Group(0));
+    import_fails_after(&mut r, &dir, &post, |_| {});
+    r.click(Hit::DropMod);
+    assert!(!r.mod_in, "setup: the mod went");
+    assert_eq!(offered(&r), (vec!["8"], 1), "the failed import went with the mod");
+    assert_eq!(rows(&r), [NOT_SAVED, ""]);
+    // behind groups nobody clicked: those go, and it is on show again
+    let (_, ours) = friends_game(&mut r, "import-failed-mod-game");
+    read_friends(&mut r, &ours, "9");
+    assert_eq!(offered(&r), (vec!["9"], 0));
+    assert_eq!(rows(&r), [READY, ""]);
+    r.click(Hit::DropMod);
+    assert_eq!(offered(&r), (vec!["8"], 1), "the failed import went with the groups before it");
+    assert_eq!(rows(&r), [NOT_SAVED, ""]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&game);
+}
+
+/// Lists take turns on show, and what is typed goes only on the one its box was opened on.
+#[test]
+fn a_typed_tag_goes_only_on_its_own_list_when_a_failed_one_comes_back() {
+    let dir = note_dir("import-typed-turns");
+    let (mut r, post) = noting_in(&dir);
+    let typed = |r: &mut Radar, what: Typed, tag: &str| {
+        post.send(News::Noted(String::new(), String::new(), what, tag.into())).unwrap();
+        r.woken();
+    };
+    read_list(&mut r, &post, vec![one("101", "甲")]);
+    r.click(Hit::Group(0));
+    let first = typed_target(&r, 0);
+    import_fails_after(&mut r, &dir, &post, |r| {
+        read_list(r, &post, vec![one("202", "乙")]);
+        r.click(Hit::Group(0));
+    });
+    let second = typed_target(&r, 0);
+    r.click(Hit::Take);
+    assert_eq!(offered(&r), (vec!["101"], 1), "setup: the failed one is on show");
+    typed(&mut r, second, "给乙的");
+    assert_eq!(r.found_targets, ["甲"], "the tag typed for the list taken went on the failed one");
+    typed(&mut r, first, "给甲的");
+    assert_eq!(r.found_targets, ["给甲的"], "its own box, open since before another list was read");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed list pushed behind by a new read keeps the ticks and tags it has by then.
+#[test]
+fn a_failed_list_behind_a_new_one_keeps_what_was_picked_since() {
+    let dir = note_dir("import-behind");
+    let (mut r, post) = noting_in(&dir);
+    list_half_picked(&mut r, &post);
+    import_fails_after(&mut r, &dir, &post, |_| {});
+    r.click(Hit::Group(1));
+    r.found_targets[1] = "挂哥".into();
+    let was = waiting(&r);
+    read_list(&mut r, &post, vec![one("202", "乙")]);
+    assert_eq!((offered(&r), rows(&r)), ((vec!["202"], 0), ["", READY]));
+    r.click(Hit::Group(0));
+    r.click(Hit::Take);
+    assert_eq!(waiting(&r), was);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step {
+    Read(usize),
+    Take,
+    Answer(bool),
+    /// Friends (true) or a WatchList nobody clicks.
+    Unclicked(bool),
+    Nothing,
+    DropMod,
+}
+
+/// Every order of `n` imports and their answers, in the writer's order; the `i`th answer a failure when bit `i` of
+/// `failing` is set.
+fn orders(n: usize, failing: u32) -> Vec<Vec<Step>> {
+    fn go(n: usize, failing: u32, done: usize, answered: usize, so_far: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {
+        if answered == n {
+            out.push(so_far.clone());
+            return;
+        }
+        if done < 2 * n {
+            so_far.push(if done.is_multiple_of(2) { Step::Read(done / 2) } else { Step::Take });
+            go(n, failing, done + 1, answered, so_far, out);
+            so_far.pop();
+        }
+        if answered < done / 2 {
+            so_far.push(Step::Answer(failing & (1 << answered) == 0));
+            go(n, failing, done, answered + 1, so_far, out);
+            so_far.pop();
+        }
+    }
+    let mut out = Vec::new();
+    go(n, failing, 0, 0, &mut Vec::new(), &mut out);
+    out
+}
+
+/// Runs `plan` with the file in memory (`friends`: whose list each import is) and checks the rule: every import clicked
+/// ends in the notebook under its own tag or can be imported again, and none is offered once it is in.
+fn every_import_ends_somewhere(plan: &[Step], friends: u32) {
+    let (post, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let (tx, jobs) = channel();
+    r.note_writer = Some(NoteWriter { tx: Some(tx), handle: None });
+    let (mut disk, mut clicked) = (Notes::default(), Vec::<String>::new());
+    let read = |r: &mut Radar, id: String, friends: bool| {
+        if friends {
+            r.found(vec![one(&id, &format!("t{id}"))]);
+        } else {
+            read_list(r, &post, vec![one(&id, "正面")]);
+            r.found_targets[0] = format!("t{id}");
+        }
+    };
+    let take = |r: &mut Radar, clicked: &mut Vec<String>| {
+        let Some(g) = r.found.first() else { return };
+        clicked.push(g.people[0].0.clone());
+        if r.view.pick == 0 {
+            r.click(Hit::Group(0));
+        }
+        r.click(Hit::Take);
+    };
+    let answer = |r: &mut Radar, disk: &mut Notes, saved: bool| {
+        let Ok(NoteMsg::Edit(NoteJob { seq, now, edit, .. })) = jobs.try_recv() else { return false };
+        post.send(if saved {
+            edit(disk, now);
+            News::NotesSynced { seq, notes: disk.clone() }
+        } else {
+            News::NotesFailed { seq, notes: Some(disk.clone()) }
+        })
+        .unwrap();
+        r.woken();
+        r.view.mod_ask = None;
+        true
+    };
+    for step in plan {
+        match *step {
+            Step::Read(i) => read(&mut r, format!("{}", 101 + i), friends & (1 << i) != 0),
+            Step::Take => take(&mut r, &mut clicked),
+            Step::Answer(saved) => {
+                answer(&mut r, &mut disk, saved);
+            }
+            Step::Unclicked(friends) => read(&mut r, "900".into(), friends),
+            Step::Nothing => {
+                let was = waiting(&r);
+                r.found(vec![]);
+                read_list(&mut r, &post, vec![]);
+                post.send(News::WatchList(Err("文件没读出来".into()))).unwrap();
+                r.woken();
+                assert_eq!(waiting(&r), was, "{plan:?} {friends:b}");
+            }
+            Step::DropMod => r.click(Hit::DropMod),
+        }
+        assert!(r.found.iter().all(|g| disk.get(&g.people[0].0).is_none()), "offered though it is in: {plan:?} {friends:b}");
+        assert_eq!(r.found_targets.len(), if r.found_from == ImportFrom::WatchList { r.found.len() } else { 0 });
+    }
+    // whatever is still offered is imported, and this time it is written
+    while answer(&mut r, &mut disk, true) {}
+    for _ in 0..9 {
+        take(&mut r, &mut clicked);
+        while answer(&mut r, &mut disk, true) {}
+    }
+    assert!(r.found.is_empty(), "never runs out: {plan:?} {friends:b}");
+    for id in &clicked {
+        assert_eq!(disk.get(id).map(|n| n.tags.clone()), Some(vec![format!("t{id}")]), "{id} is in neither place, or under another's tag: {plan:?} {friends:b}");
+    }
+    assert_eq!(r.notes, disk, "{plan:?} {friends:b}");
+}
+
+#[test]
+fn every_import_clicked_ends_in_the_notebook_or_can_be_imported_again() {
+    let mut ran = 0;
+    // two in a row of either kind each, three of alternating kinds and all friends
+    for (n, kinds) in [(2, &[0b00, 0b01, 0b10, 0b11][..]), (3, &[0b101, 0b010, 0b111][..])] {
+        for failing in 0..1 << n {
+            for order in orders(n, failing) {
+                let mut plans = vec![order.clone()];
+                for more in [Step::Unclicked(true), Step::Unclicked(false), Step::Nothing, Step::DropMod, Step::Take] {
+                    plans.extend((1..=order.len()).map(|at| [&order[..at], &[more], &order[at..]].concat()));
+                }
+                for plan in &plans {
+                    for &friends in kinds {
+                        every_import_ends_somewhere(plan, friends);
+                        ran += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(ran > 5000, "{ran}");
+}
+
+/// 导出数据 itself, from the click to the request the server gets: that comes only once the notes are in the file, and
+/// not at all when they could not be written.
+#[test]
+fn the_export_row_asks_the_server_only_once_the_notes_are_saved() {
+    use std::io::{Read, Write};
+    let dir = note_dir("note-export-row");
+    let (mut r, post) = noting_in(&dir);
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    r.port = server.local_addr().unwrap().port();
+    r.backup_hook = Some((post.clone(), dir.join("out.zip")));
+    let (asked, had) = channel();
+    let there = dir.clone();
+    std::thread::spawn(move || {
+        for conn in server.incoming() {
+            let mut conn = conn.unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+            while !String::from_utf8_lossy(&got).ends_with("out.zip") {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0, "the request broke off");
+                got.extend_from_slice(&buf[..n]);
+            }
+            asked.send((String::from_utf8_lossy(&got).starts_with("POST /backup/export "), Notes::read(&there).unwrap().people.len())).unwrap();
+            let body = r#"{"battles":3,"files":1,"bytes":1024}"#;
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let done = |r: &mut Radar| {
+        let since = std::time::Instant::now();
+        while r.backing.load(Ordering::Acquire) {
+            assert!(since.elapsed() < Duration::from_secs(20), "the export never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        r.woken();
+        r.backup[0].clone()
+    };
+
+    let held = Notes::lock(&dir).unwrap();
+    r.took(vec![radar_core::notes::Group { tag: "黑名单".into(), people: vec![("7".into(), "bad".into())] }]);
+    r.click(Hit::Export);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(held);
+    assert_eq!(done(&mut r), "导出了 3 局 · 1 KB");
+    assert_eq!(had.try_recv(), Ok((true, 2)), "the server was asked before the note was in the file");
+
+    let again = read_only(&dir.join("notes.json"));
+    r.click(Hit::NoteTag(0));
+    r.click(Hit::Export);
+    let said = done(&mut r);
+    again();
+    assert!(said.contains("没导出成") && said.contains("小本本"), "{said}");
+    assert!(had.try_recv().is_err(), "the server was asked all the same");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn the_letter_opens_scrolls_to_its_end_and_closes() {
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 720.0);
+    r.go(Tab::Settings);
+    r.settle();
+    r.view.pane.fit(0.0, 1e6);
+    r.view.pane.jump(100.0);
+    r.frame();
+    let before = r.view.pane.offset();
+    r.press(Hit::Foot(Foot::Letter));
+    assert_eq!(r.view.foot, Some(Foot::Letter));
+    assert!(r.at(Hit::Foot(Foot::Letter)).is_none() && r.at(Hit::Tab(Tab::Help)).is_none(), "only the letter answers");
+    let bar = r.bars.get()[4].expect("the letter is longer than the window");
+    for _ in 0..200 {
+        r.wheel(bar.area.x + 10.0, bar.area.y + 10.0, -3.0);
+        r.settle();
+    }
+    assert_eq!(r.view.pane.offset(), before, "the page under it stays");
+    let scene = r.scene();
+    let end = scene.items.iter().find_map(|i| match &i.kind {
+        kit::scene::Kind::Text { text, y, .. } if text == "——《海猴通鉴》开发者" => Some(*y),
+        _ => None,
+    });
+    assert!(end.is_some_and(|y| y > bar.area.y && y < bar.area.bottom()), "signature at {end:?} in {:?}", bar.area);
+    r.press(Hit::FootClose);
+    assert_eq!(r.view.foot, None);
+    // opened again it starts at the top; the window about a newer release takes its place
+    r.press(Hit::Foot(Foot::Letter));
+    assert_eq!(r.view.log.offset(), 0.0);
+    r.ask_update();
+    assert_eq!(r.view.foot, None);
+}
+
+/// 更新日志 lists every release this build has notes of, the newest open, and folds and unfolds as the windows about an
+/// update do.
+#[test]
+fn the_release_log_opens_on_the_newest_release_and_folds() {
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 720.0);
+    r.view.fold = 0b110; // left by the window after an update
+    r.frame();
+    r.press(Hit::Foot(Foot::Log));
+    r.settle();
+    assert_eq!((r.view.foot, r.view.fold), (Some(Foot::Log), 1));
+    let shown = |r: &mut Radar| {
+        let scene = r.scene();
+        let texts: Vec<String> = scene.items.iter().filter_map(|i| if let kit::scene::Kind::Text { text, .. } = &i.kind { Some(text.clone()) } else { None }).collect();
+        texts
+    };
+    let newest = format!("v{}", view::OWN_LOG[0].version);
+    assert!(shown(&mut r).iter().any(|t| t.contains(newest.trim_start_matches('v'))), "{newest} is on show");
+    r.press(Hit::FoldAll);
+    let all = (1u64 << view::OWN_LOG.len()) - 1;
+    assert_eq!(r.view.fold & all, all);
+    r.settle();
+    let bar = r.bars.get()[4].expect("every release open is longer than the window");
+    r.wheel(bar.area.x + 10.0, bar.area.y + 10.0, -3.0);
+    r.settle();
+    assert!(r.view.log.offset() > 0.0);
+    r.press(Hit::FoldAll);
+    assert_eq!(r.view.fold & all, 0);
+    r.press(Hit::FootClose);
+    assert_eq!(r.view.foot, None);
+}
+
+/// 胜率解读 asks the server for no more than is on show, starts nothing over, and forgets the battle before.
+#[test]
+fn the_reasons_are_worked_out_only_while_on_show() {
+    use crate::view::WhyTab;
+    let mut r = radar(1060.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    r.news = rx;
+    r.own = true;
+    r.view.tab = Tab::Focus;
+    let mut now = 100.0;
+    let mut asked = |r: &mut Radar| {
+        now += 1.0;
+        r.tick(now, r.view.size, 1.0);
+        r.explained
+    };
+    assert!(r.view.prefs.why, "on at first");
+    assert_eq!(asked(&mut r), None, "no battle, nothing to ask");
+    r.live = crate::view::tests::explained();
+    let starts = crate::STARTS.load(Ordering::Acquire);
+    assert_eq!(asked(&mut r), Some(1));
+    // the first pages come with the lines; only the two deep ones are worked out for themselves
+    r.click(Hit::Why);
+    assert_eq!((r.view.why, asked(&mut r)), (Some(WhyTab::Last), Some(1)));
+    r.click(Hit::WhyTab(WhyTab::Origin));
+    assert_eq!(asked(&mut r), Some(2));
+    r.view.tab = Tab::Roster;
+    assert_eq!(asked(&mut r), Some(1), "not seen, not worked out");
+    r.view.tab = Tab::Focus;
+    assert_eq!(asked(&mut r), Some(2));
+    // tracked and let go; what is no ship and no zone is not
+    for (key, pin) in [(3, Some(3)), (28, Some(28)), (28, None), (55, None), (7, Some(7))] {
+        r.click(Hit::Pin(key));
+        assert_eq!(r.view.pin, pin);
+    }
+    r.click(Hit::Toggle(Toggle::Why));
+    assert_eq!((asked(&mut r), r.view.why, r.saved.prefs.why), (Some(0), None, false));
+    r.click(Hit::Toggle(Toggle::Why));
+    assert_eq!((asked(&mut r), crate::STARTS.load(Ordering::Acquire)), (Some(1), starts));
+    // a ui.json from before the switch has it on
+    assert!(serde_json::from_str::<Saved>(r#"{"prefs": {"personal": true}}"#).unwrap().prefs.why);
+    // the next battle: nobody tracked, shut, asked again
+    r.click(Hit::Why);
+    let next = crate::view::tests::fixture();
+    r.live.battle.as_mut().unwrap().date_time = "01.01.2020 00:00:00".into();
+    tx.send(News::Battle(r.live_starts(), next, vec![])).unwrap();
+    r.woken();
+    r.tick(200.0, r.view.size, 1.0);
+    assert_eq!((r.view.why, r.view.pin, r.marks.why.len()), (None, None, 0));
+    assert!(r.live.joint.is_none());
+}
+
+/// 详情 moves for a moment and then asks for no frames. Turned round half way it goes on from the height it has; the page
+/// it is on already, its switch and the next battle move nothing.
+#[test]
+fn the_pages_of_the_reasons_move_and_stop() {
+    use crate::view::WhyTab;
+    let mut r = radar(1060.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    r.news = rx;
+    r.view.tab = Tab::Focus;
+    r.live = crate::view::tests::explained();
+    r.settle();
+    let shut = r.heights.get()[2];
+    r.click(Hit::Why);
+    r.frame();
+    assert!(r.animating());
+    (0..3).for_each(|_| r.frame());
+    let half = r.heights.get()[2];
+    assert!(half > shut + 1.0, "{shut} {half}");
+    r.click(Hit::Why);
+    r.frame();
+    assert!(r.view.why.is_none() && (r.heights.get()[2] - half).abs() < (half - shut) * 0.2, "{half} {}", r.heights.get()[2]);
+    r.settle();
+    assert_eq!((r.heights.get()[2], r.marks.why_turn), (shut, None));
+    r.click(Hit::Why);
+    r.settle();
+    r.click(Hit::WhyTab(WhyTab::Last));
+    r.frame();
+    assert!(!r.animating(), "it is there already");
+    // the bar at the right is worked out afresh till it has come to rest
+    r.click(Hit::WhyTab(WhyTab::Stands));
+    (r.view.bar_hint, _) = (true, r.bar_hint.replace(true));
+    r.tick(r.now + f64::from(view::anim::WHY_D) + 0.01, r.view.size, 1.0);
+    assert!(!r.view.bar_hint && r.marks.why_turn.is_none());
+    r.click(Hit::WhyTab(WhyTab::Recent));
+    r.click(Hit::Toggle(Toggle::Why));
+    assert!(r.marks.why_turn.is_none());
+    r.click(Hit::Toggle(Toggle::Why));
+    r.click(Hit::Why);
+    r.live.battle.as_mut().unwrap().date_time = "01.01.2020 00:00:00".into();
+    tx.send(News::Battle(r.live_starts(), crate::view::tests::fixture(), vec![])).unwrap();
+    r.woken();
+    assert!(r.view.why.is_none() && r.marks.why_turn.is_none());
+}
+
+/// What a click sets going begins with the click: the window may have drawn nothing for a while, and a motion counted
+/// from its last frame would be part way, or over, at its first.
+#[test]
+fn a_click_starts_its_motion_when_it_comes() {
+    let mut r = radar(1060.0);
+    r.live = crate::view::tests::explained();
+    r.view.tab = Tab::Focus;
+    r.settle();
+    let idle = r.now;
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    r.click(Hit::Why);
+    assert!(r.marks.why_turn.unwrap() >= idle + 0.05);
+}
+
+/// Each warning lights its line once; the same ship again only after a while, unless it sank.
+#[test]
+fn a_reason_lights_up_once() {
+    let mut r = radar(1060.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    r.news = rx;
+    let joint = crate::view::tests::explained().joint.unwrap();
+    let say = |r: &mut Radar, now: f64, key: usize, at: i32, sunk: bool| {
+        let mut j = joint.clone();
+        let story = j.story.as_mut().unwrap();
+        story.t = at;
+        story.extra.clear();
+        story.rows.truncate(1);
+        let f = story.rows[0].fact.as_mut().unwrap();
+        (f.key, f.alert) = (key as u8, at);
+        if !sunk {
+            f.flags = vec![radar_cli::story::Flag::Burst];
+        }
+        tx.send(News::Joint(r.live_starts(), j)).unwrap();
+        r.tick(now, r.view.size, 1.0);
+        r.woken();
+        r.tick(now + 0.1, r.view.size, 1.0);
+        r.view.fx.why.iter().any(|w| usize::from(w.0) == key && w.1 < view::WHY_GLOW.1)
+    };
+    // what was said before the window looked is kept as heard
+    assert!(!say(&mut r, 90.0, 9, 490, true));
+    assert!(say(&mut r, 100.0, 3, 500, false));
+    // it asks for no frames of its own: one for each step it fades by, and then none
+    let at = |r: &mut Radar, now: f64| {
+        r.tick(now, r.view.size, 1.0);
+        assert!(!r.view.fx.moving());
+        (r.scene_key().lit[0], r.next_wake())
+    };
+    let (lit, wake) = at(&mut r, 100.2);
+    assert!(lit == (3, 6) && wake.is_some_and(|s| (s - 2.3).abs() < 0.2), "{wake:?}");
+    assert_eq!(at(&mut r, 102.0).0, lit);
+    let (paler, soon) = at(&mut r, 102.85);
+    assert!(paler.1 > 0 && paler.1 < 6 && soon.is_some_and(|s| s <= 0.1 + 1e-3), "{paler:?} {soon:?}");
+    assert_eq!(at(&mut r, 103.3).0.1, 0);
+    assert!(!say(&mut r, 104.0, 3, 500, false), "told already");
+    assert!(!say(&mut r, 106.0, 3, 506, false), "it goes on");
+    assert!(say(&mut r, 107.0, 14, 507, false));
+    assert!(say(&mut r, 109.0, 3, 509, true), "sunk");
+    assert!(say(&mut r, 130.0, 14, 530, false), "long after");
+}
+
+#[test]
+fn feedback_replies_open_clears_unread_guards_stale_poll_and_esc_closes() {
+    let mut r = radar(1060.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    r.news = rx;
+    let item = radar_core::feedback::ReplyEntry {
+        id: "F20261226-0123abcd".into(),
+        rev: 1,
+        text: "收到，下版本修。".into(),
+        replied_at_utc: "2026-12-26T02:00:00Z".into(),
+        orig_text: Some("报错截图".into()),
+        unread: true,
+    };
+    tx.send(News::FeedbackReplies { starts: r.live_starts(), items: vec![item.clone()], from_mark_read: false }).unwrap();
+    r.woken();
+    assert_eq!(r.view.replies_unread, 1);
+    let _ = r.scene();
+
+    // Opening clears unread immediately and keeps just_read highlight while modal is open.
+    r.press(Hit::FeedbackReplies);
+    assert!(r.view.replies_open);
+    assert_eq!(r.view.replies_unread, 0);
+    assert!(r.replies[0].just_read && !r.replies[0].unread);
+
+    // A stale poll reporting the same rev=1 unread must NOT re-trigger the envelope.
+    tx.send(News::FeedbackReplies { starts: r.live_starts(), items: vec![item.clone()], from_mark_read: false }).unwrap();
+    r.woken();
+    assert_eq!(r.view.replies_unread, 0);
+
+    // Escape closes the modal and clears just_read.
+    assert!(r.key_down(0x1B, 0));
+    assert!(!r.view.replies_open);
+    assert!(!r.replies[0].just_read);
+
+    // A newer rev=2 re-triggers the unread envelope.
+    let item_v2 = radar_core::feedback::ReplyEntry { rev: 2, text: "已修复。".into(), ..item };
+    tx.send(News::FeedbackReplies { starts: r.live_starts(), items: vec![item_v2], from_mark_read: false }).unwrap();
+    r.woken();
+    assert_eq!(r.view.replies_unread, 1);
+}
+
+#[test]
+fn feedback_replies_modal_wheel_scrolls_modal_and_blocks_background() {
+    let (tx, rx) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), rx, None, Saved::default());
+    r.view.size = (1060.0, 520.0);
+    r.go(Tab::Settings);
+    r.settle();
+    let pane = r.bars.get()[0].expect("settings pane must scroll at 520px height");
+    r.view.pane.fit(pane.area.h, pane.content);
+    r.view.pane.jump(100.0);
+    r.frame();
+    let before_pane = r.view.pane.offset();
+    assert!((before_pane - 100.0).abs() < 1.0);
+
+    let entries: Vec<_> = (0..8)
+        .map(|i| radar_core::feedback::ReplyEntry {
+            id: format!("F20261226-{i:08x}"),
+            rev: 1,
+            text: format!("第 {i} 条作者回信内容，写长一点确保多条回复总高度远超弹窗可视区域。"),
+            replied_at_utc: "2026-12-26T02:00:00Z".into(),
+            orig_text: Some(format!("原始反馈内容 #{i}")),
+            unread: true,
+        })
+        .collect();
+    tx.send(News::FeedbackReplies { starts: r.live_starts(), items: entries, from_mark_read: false }).unwrap();
+    r.woken();
+    r.frame();
+
+    r.press(Hit::FeedbackReplies);
+    assert!(r.view.replies_open);
+    let log_bar = r.bars.get()[4].expect("long replies list must have a log scrollbar");
+    assert!(pane.area.contains(log_bar.area.x + 10.0, log_bar.area.y + 10.0));
+
+    // Wheel inside the replies modal scrolls view.log without moving view.pane underneath.
+    r.wheel(log_bar.area.x + 10.0, log_bar.area.y + 10.0, -3.0);
+    r.settle();
+    assert!(r.view.log.offset() > 0.0, "wheel inside replies modal must scroll replies");
+    assert_eq!(r.view.pane.offset(), before_pane, "wheel inside replies modal must not scroll background pane");
+
+    // Wheel over the backdrop outside the modal must not scroll either view.pane or view.log.
+    let log_after_inner = r.view.log.offset();
+    let outside_x = pane.area.right() - 15.0;
+    let outside_y = pane.area.y + 10.0;
+    assert!(pane.area.contains(outside_x, outside_y) && !log_bar.area.contains(outside_x, outside_y));
+    r.wheel(outside_x, outside_y, -3.0);
+    r.settle();
+    assert_eq!(r.view.pane.offset(), before_pane, "wheel over modal backdrop must not scroll background pane");
+    assert_eq!(r.view.log.offset(), log_after_inner);
+
+    // Even when the replies list fits without a scrollbar, wheel must still not leak to the background pane.
+    r.replies.truncate(1);
+    r.bump_scene();
+    r.frame();
+    assert!(r.bars.get()[4].is_none(), "single short reply fits without scrollbar");
+    r.wheel(pane.area.x + 100.0, pane.area.y + 100.0, -3.0);
+    r.settle();
+    assert_eq!(r.view.pane.offset(), before_pane, "wheel over short replies modal must not scroll background pane");
+}
+
+#[test]
+fn auto_ask_update_defers_while_modal_is_open_and_opens_after_close() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 900.0);
+    r.view.replies_open = true;
+
+    tell.send(News::Checked(Ok(Some((vec![1], release()))))).unwrap();
+    r.woken();
+    r.frame();
+    assert_eq!(r.view.update, Update::Found, "tick must not auto-open update modal over replies_open");
+    assert!(r.owed, "owed must remain set while deferred by an open modal");
+    assert!(r.view.replies_open);
+
+    // Other modals (mod_ask, share_ask) must also defer auto ask_update.
+    r.view.replies_open = false;
+    r.view.mod_ask = Some(Ask::Notes);
+    r.frame();
+    assert_eq!(r.view.update, Update::Found, "tick must not auto-open update modal over mod_ask");
+    assert!(r.owed);
+
+    r.view.mod_ask = None;
+    r.view.share_ask = true;
+    r.frame();
+    assert_eq!(r.view.update, Update::Found, "tick must not auto-open update modal over share_ask");
+    assert!(r.owed);
+
+    // Once no modal is open, the deferred update dialog opens automatically on the next tick.
+    r.view.share_ask = false;
+    r.frame();
+    assert_eq!(r.view.update, Update::Asking, "deferred update modal must open once blocking modal closes");
+    assert!(!r.owed);
+
+    // Manual Hit::Check still opens the update dialog directly.
+    r.press(Hit::UpdateLater);
+    assert_eq!(r.view.update, Update::Found);
+    r.press(Hit::Check);
+    assert_eq!(r.view.update, Update::Asking);
+}
+
+#[test]
+fn esc_does_not_close_replies_when_upper_modal_covers_it() {
+    let (tx, rx) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), rx, None, Saved::default());
+    r.view.size = (1060.0, 900.0);
+    let item = radar_core::feedback::ReplyEntry {
+        id: "F20261226-deadbeef".into(),
+        rev: 1,
+        text: "测试回信".into(),
+        replied_at_utc: "2026-12-26T02:00:00Z".into(),
+        orig_text: None,
+        unread: true,
+    };
+    tx.send(News::FeedbackReplies { starts: r.live_starts(), items: vec![item], from_mark_read: false }).unwrap();
+    r.woken();
+    r.frame();
+    r.press(Hit::FeedbackReplies);
+    assert!(r.view.replies_open && r.replies[0].just_read);
+
+    // Every modal drawn above help::replies_window in view::page must block Esc from closing replies_open.
+    r.release = Some((vec![0], release()));
+    for upper_update in [Update::Asking, Update::Loading(1024), Update::Broken(update::DOWN), Update::Waiting(true)] {
+        r.view.update = upper_update;
+        assert!(!r.key_down(0x1B, 0), "Esc must not close replies under {upper_update:?}");
+        assert!(r.view.replies_open && r.replies[0].just_read);
+    }
+    r.view.update = Update::Idle;
+
+    r.view.foot = Some(Foot::Log);
+    assert!(!r.key_down(0x1B, 0), "Esc must not close replies under Foot::Log");
+    assert!(r.view.replies_open && r.replies[0].just_read);
+    r.view.foot = None;
+
+    r.view.news = Some("0.1.10");
+    assert!(!r.key_down(0x1B, 0), "Esc must not close replies under news");
+    assert!(r.view.replies_open && r.replies[0].just_read);
+    r.view.news = None;
+
+    r.view.told = true;
+    assert!(!r.key_down(0x1B, 0), "Esc must not close replies under told");
+    assert!(r.view.replies_open && r.replies[0].just_read);
+    r.view.told = false;
+
+    r.view.purged = true;
+    assert!(!r.key_down(0x1B, 0), "Esc must not close replies under purged");
+    assert!(r.view.replies_open && r.replies[0].just_read);
+    r.view.purged = false;
+
+    r.view.share_ask = true;
+    assert!(!r.key_down(0x1B, 0), "Esc must not close replies under share_ask");
+    assert!(r.view.replies_open && r.replies[0].just_read);
+    r.view.share_ask = false;
+
+    r.view.mod_ask = Some(Ask::Notes);
+    assert!(!r.key_down(0x1B, 0), "Esc must not close replies under mod_ask");
+    assert!(r.view.replies_open && r.replies[0].just_read);
+    r.view.mod_ask = None;
+
+    // Foot::Letter is drawn below help::replies_window, so replies_open is still topmost and Esc closes it.
+    r.view.foot = Some(Foot::Letter);
+    assert!(r.key_down(0x1B, 0), "Esc must close replies when only a lower modal (Foot::Letter) is open");
+    assert!(!r.view.replies_open && !r.replies[0].just_read);
+    assert_eq!(r.view.foot, Some(Foot::Letter));
+    r.view.foot = None;
+
+    // Without any covering modal, Esc closes replies_open normally.
+    r.view.replies_open = true;
+    r.replies[0].just_read = true;
+    assert!(r.key_down(0x1B, 0), "Esc must close replies when uncovered");
+    assert!(!r.view.replies_open && !r.replies[0].just_read);
+}
+
+#[test]
+fn upper_non_scrolling_modal_blocks_wheel_on_underlying_replies_and_background() {
+    let (tx, rx) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), rx, None, Saved::default());
+    r.view.size = (1060.0, 520.0);
+    r.go(Tab::Settings);
+    r.settle();
+    let pane = r.bars.get()[0].expect("settings pane must scroll at 520px height");
+    r.view.pane.fit(pane.area.h, pane.content);
+    r.view.pane.jump(100.0);
+    r.frame();
+    let pane_before = r.view.pane.offset();
+    assert!((pane_before - 100.0).abs() < 1.0);
+
+    let entries: Vec<_> = (0..8)
+        .map(|i| radar_core::feedback::ReplyEntry {
+            id: format!("F20261226-{i:08x}"),
+            rev: 1,
+            text: format!("第 {i} 条作者回信内容，写长一点确保多条回复总高度远超弹窗可视区域。"),
+            replied_at_utc: "2026-12-26T02:00:00Z".into(),
+            orig_text: Some(format!("原始反馈内容 #{i}")),
+            unread: true,
+        })
+        .collect();
+    tx.send(News::FeedbackReplies { starts: r.live_starts(), items: entries, from_mark_read: false }).unwrap();
+    r.woken();
+    r.frame();
+    r.press(Hit::FeedbackReplies);
+    assert!(r.view.replies_open);
+    let replies_bar = r.bars.get()[4].expect("long replies list must have a log scrollbar");
+    let (wx, wy) = (replies_bar.area.x + 10.0, replies_bar.area.y + 10.0);
+    let log_before = r.view.log.offset();
+
+    // 1. Covering replies_open with non-scrolling upper modals clears pen.log and blocks wheel on both replies and background pane.
+    r.view.mod_ask = Some(Ask::NotSaved);
+    r.bump_scene();
+    r.frame();
+    assert!(r.bars.get()[4].is_none(), "Ask::NotSaved cover() must clear underlying replies pen.log");
+    r.wheel(wx, wy, -3.0);
+    r.settle();
+    assert_eq!(r.view.log.offset(), log_before, "wheel under Ask::NotSaved must not scroll underlying replies");
+    assert_eq!(r.view.pane.offset(), pane_before, "wheel under Ask::NotSaved must not scroll background pane");
+    r.view.mod_ask = None;
+
+    r.release = Some((vec![0], release()));
+    for upper_update in [Update::Loading(1024), Update::Broken(update::DOWN), Update::Waiting(true), Update::Asking] {
+        r.view.update = upper_update;
+        r.bump_scene();
+        r.frame();
+        assert!(r.bars.get()[4].is_none(), "{upper_update:?} cover() must clear underlying replies pen.log");
+        r.wheel(wx, wy, -3.0);
+        r.settle();
+        assert_eq!(r.view.log.offset(), log_before, "wheel under {upper_update:?} must not scroll underlying replies");
+        assert_eq!(r.view.pane.offset(), pane_before, "wheel under {upper_update:?} must not scroll background pane");
+    }
+    r.view.update = Update::Idle;
+
+    r.view.told = true;
+    r.bump_scene();
+    r.frame();
+    assert!(r.bars.get()[4].is_none());
+    r.wheel(wx, wy, -3.0);
+    r.settle();
+    assert_eq!(r.view.log.offset(), log_before);
+    assert_eq!(r.view.pane.offset(), pane_before);
+    r.view.told = false;
+
+    r.view.share_ask = true;
+    r.bump_scene();
+    r.frame();
+    assert!(r.bars.get()[4].is_none());
+    r.wheel(wx, wy, -3.0);
+    r.settle();
+    assert_eq!(r.view.log.offset(), log_before);
+    assert_eq!(r.view.pane.offset(), pane_before);
+    r.view.share_ask = false;
+
+    // 2. Single non-scrolling modal (replies_open = false) must also block wheel from leaking into background pane.
+    r.view.replies_open = false;
+    r.view.mod_ask = Some(Ask::NotSaved);
+    r.bump_scene();
+    r.frame();
+    r.wheel(pane.area.x + 100.0, pane.area.y + 100.0, -3.0);
+    r.settle();
+    assert_eq!(r.view.pane.offset(), pane_before, "single Ask::NotSaved modal must block wheel on background pane");
+
+    r.view.mod_ask = None;
+    r.view.share_ask = true;
+    r.bump_scene();
+    r.frame();
+    r.wheel(pane.area.x + 100.0, pane.area.y + 100.0, -3.0);
+    r.settle();
+    assert_eq!(r.view.pane.offset(), pane_before, "single share_ask modal must block wheel on background pane");
+}
+
+#[test]
+fn feedback_replies_retry_unconfirmed_reads_after_restart_without_reading_new_revisions() {
+    let mut r = radar(1060.0);
+    let (tx, rx) = channel();
+    r.news = rx;
+    r.starts_override = Some(5);
+    let item = radar_core::feedback::ReplyEntry {
+        id: "F20261226-0000000a".into(),
+        rev: 1,
+        text: "初版回复".into(),
+        replied_at_utc: "2026-12-26T02:00:00Z".into(),
+        orig_text: None,
+        unread: true,
+    };
+    let poll = |starts| tx.send(News::FeedbackReplies { starts, items: vec![item.clone()], from_mark_read: false }).unwrap();
+    poll(5);
+    r.woken();
+    r.press(Hit::Tab(Tab::Help));
+    r.press(Hit::FeedbackReplies);
+    // No acknowledgement after the initial attempts. A restarted backend still reports v1 unread.
+    let sent = r.replies_receipt_at.unwrap();
+    r.starts_override = Some(6);
+    poll(6);
+    r.woken();
+    assert_eq!(r.view.replies_unread, 0);
+    assert_eq!(r.replies_receipt_at, Some(sent));
+    let due = sent + std::time::Duration::from_secs(60);
+    let revised = radar_core::feedback::ReplyEntry { rev: 2, ..item.clone() };
+    let confirmed = radar_core::feedback::ReplyEntry { unread: false, ..item.clone() };
+    assert!(r.receipts_due(&[revised, confirmed], due).is_empty());
+    assert_eq!(r.receipts_due(std::slice::from_ref(&item), due), vec![(item.id.clone(), 1)]);
+    assert!(r.receipts_due(std::slice::from_ref(&item), due).is_empty());
+    r.replies_receipt_at = None;
+    poll(5);
+    r.woken();
+    assert!(r.replies_receipt_at.is_none());
+    poll(6);
+    r.woken();
+    assert!(r.replies_receipt_at.is_some());
+    assert_eq!(r.view.replies_unread, 0);
+}
+
+#[test]
+fn feedback_replies_drops_stale_starts_and_merges_late_mark_read_monotonically() {
+    let mut r = radar(1060.0);
+    let (tx, rx) = channel();
+    r.news = rx;
+    r.starts_override = Some(5);
+
+    let item_a_v1 = radar_core::feedback::ReplyEntry {
+        id: "F20261226-0000000a".into(),
+        rev: 1,
+        text: "初版回复".into(),
+        replied_at_utc: "2026-12-26T02:00:00Z".into(),
+        orig_text: Some("原反馈 A".into()),
+        unread: true,
+    };
+
+    // 1. Stale starts generation is discarded for both poll and mark_read snapshots.
+    tx.send(News::FeedbackReplies { starts: 4, items: vec![item_a_v1.clone()], from_mark_read: false }).unwrap();
+    tx.send(News::FeedbackReplies { starts: 4, items: vec![item_a_v1.clone()], from_mark_read: true }).unwrap();
+    r.woken();
+    assert!(r.replies.is_empty());
+    assert_eq!(r.view.replies_unread, 0);
+
+    // 2. Current generation lands A(rev=1), user opens modal (starts async mark_read).
+    tx.send(News::FeedbackReplies { starts: 5, items: vec![item_a_v1.clone()], from_mark_read: false }).unwrap();
+    r.woken();
+    assert_eq!(r.view.replies_unread, 1);
+    r.press(Hit::Tab(Tab::Help));
+    r.press(Hit::FeedbackReplies);
+    assert_eq!(r.view.replies_unread, 0);
+
+    // 3. Before mark_read returns, a newer poll delivers A(rev=2) + brand-new B(rev=1).
+    let item_a_v2 = radar_core::feedback::ReplyEntry {
+        rev: 2,
+        text: "补充更新的回复".into(),
+        replied_at_utc: "2026-12-26T03:00:00Z".into(),
+        unread: true,
+        ..item_a_v1.clone()
+    };
+    let item_b_v1 = radar_core::feedback::ReplyEntry {
+        id: "F20261226-0000000b".into(),
+        rev: 1,
+        text: "第二条新回信".into(),
+        replied_at_utc: "2026-12-26T04:00:00Z".into(),
+        orig_text: Some("原反馈 B".into()),
+        unread: true,
+    };
+    tx.send(News::FeedbackReplies { starts: 5, items: vec![item_b_v1, item_a_v2], from_mark_read: false }).unwrap();
+    r.woken();
+    assert_eq!(r.replies.len(), 2);
+    assert_eq!(r.view.replies_unread, 2);
+
+    // 4. Late mark_read snapshot with stale A(rev=1, unread=false) and missing B must NOT regress A or drop B.
+    let stale_mark_read = radar_core::feedback::ReplyEntry { unread: false, ..item_a_v1 };
+    tx.send(News::FeedbackReplies { starts: 5, items: vec![stale_mark_read], from_mark_read: true }).unwrap();
+    r.woken();
+    assert_eq!(r.replies.len(), 2, "late mark_read snapshot must not drop newer reply B");
+    assert_eq!(r.view.replies_unread, 2, "late mark_read must keep A(rev=2) and B(rev=1) unread");
+    let got_a = r.replies.iter().find(|it| it.id == "F20261226-0000000a").expect("A retained");
+    assert_eq!(got_a.rev, 2);
+    assert_eq!(got_a.text, "补充更新的回复");
+    assert!(got_a.unread);
+    let got_b = r.replies.iter().find(|it| it.id == "F20261226-0000000b").expect("B retained");
+    assert_eq!(got_b.rev, 1);
+    assert!(got_b.unread);
+}
+
+#[test]
+fn update_modal_without_release_does_not_claim_modal_or_cover_replies() {
+    let (tx, rx) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), rx, None, Saved::default());
+    r.view.size = (1060.0, 900.0);
+    r.release = None;
+    let item = radar_core::feedback::ReplyEntry {
+        id: "F20261226-cafebabe".into(),
+        rev: 1,
+        text: "测试回信".into(),
+        replied_at_utc: "2026-12-26T02:00:00Z".into(),
+        orig_text: None,
+        unread: true,
+    };
+    tx.send(News::FeedbackReplies { starts: r.live_starts(), items: vec![item], from_mark_read: false }).unwrap();
+    r.woken();
+
+    for ghost_update in [Update::Asking, Update::Loading(1024), Update::Broken(update::DOWN), Update::Waiting(true)] {
+        r.view.update = ghost_update;
+        r.view.replies_open = false;
+        assert!(!r.has_modal(), "{ghost_update:?} with release=None must not count as an open modal");
+
+        r.view.replies_open = true;
+        r.replies[0].just_read = true;
+        assert!(!r.replies_covered(), "{ghost_update:?} with release=None must not claim to cover replies_open");
+        assert!(r.key_down(0x1B, 0), "Esc must close replies_open when {ghost_update:?} has release=None");
+        assert!(!r.view.replies_open && !r.replies[0].just_read);
+    }
+}

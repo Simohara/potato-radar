@@ -423,16 +423,16 @@ mod tests {
             )
         }));
         let players = vec![
-            RawPlayer { account_id: Some("2007854337".into()), status: Status::Ready, ..RawPlayer::new("_Saki") },
-            RawPlayer { account_id: Some("749059438".into()), status: Status::Ready, ..RawPlayer::new("Player_001") },
+            RawPlayer { account_id: Some("2000000901".into()), status: Status::Ready, ..RawPlayer::new("Sample_901") },
+            RawPlayer { account_id: Some("500000902".into()), status: Status::Ready, ..RawPlayer::new("Player_001") },
         ];
         let full = Options { mode: Mode::Full, ..Default::default() };
         let got = paused().block_on(fetch_full_inputs(&clients(http), Region::Asia, &players, full, 0.0, &mut ClanCache::load(None), &FULL_TRIES)).unwrap();
         assert_eq!(got.missing, 0);
         let sent = log.lock().unwrap().clone();
-        assert!(sent.iter().any(|u| u.contains("vortex.worldofwarships.asia/api/accounts/2007854337/")), "{sent:?}");
-        assert!(sent.iter().any(|u| u.contains("vortex.worldofwarships.eu/api/accounts/749059438/")), "{sent:?}");
-        assert!(sent.iter().any(|u| u.contains("vortex.worldofwarships.eu/api/accounts/749059438/clans/")), "{sent:?}");
-        assert!(!sent.iter().any(|u| u.contains("worldofwarships.asia") && u.contains("749059438")), "{sent:?}");
+        assert!(sent.iter().any(|u| u.contains("vortex.worldofwarships.asia/api/accounts/2000000901/")), "{sent:?}");
+        assert!(sent.iter().any(|u| u.contains("vortex.worldofwarships.eu/api/accounts/500000902/")), "{sent:?}");
+        assert!(sent.iter().any(|u| u.contains("vortex.worldofwarships.eu/api/accounts/500000902/clans/")), "{sent:?}");
+        assert!(!sent.iter().any(|u| u.contains("worldofwarships.asia") && u.contains("500000902")), "{sent:?}");
     }
 }

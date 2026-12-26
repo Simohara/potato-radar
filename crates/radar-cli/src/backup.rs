@@ -4,6 +4,7 @@ use crate::serve::Recent;
 use anyhow::{bail, Context, Result};
 use radar_core::notes::Notes;
 use radar_core::plan_a::personal;
+use radar_core::recorder;
 use radar_core::recent::store::replay_id;
 use radar_core::zip::{Archive, Writer};
 use serde_json::{json, Map, Value};
@@ -84,7 +85,7 @@ impl Backup {
         if !radar_core::own::absent(zip) && !radar_core::own::file(zip) {
             bail!("这个位置写不了");
         }
-        let mut names: Vec<String> = [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES].map(String::from).into();
+        let mut names: Vec<String> = [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES, recorder::FILE].map(String::from).into();
         names.extend(
             std::fs::read_dir(&self.data)
                 .into_iter()
@@ -136,7 +137,7 @@ impl Backup {
     fn import(&self, zip: &Path) -> Result<Value> {
         let mut zip = std::fs::File::open(zip).context("打不开这个文件").and_then(|f| Archive::open(f).context("不是 zip 文件"))?;
         let names = zip.names();
-        let known = |n: &str| [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES].contains(&n) || account(n).is_some() || is_log(n);
+        let known = |n: &str| [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES, recorder::FILE].contains(&n) || account(n).is_some() || is_log(n);
         if !names.iter().any(|n| known(n)) {
             // a zip of the game's replays, taken for a backup (seen 2026-12-16)
             if names.iter().any(|n| radar_core::live::replay::is_replay(std::path::Path::new(n))) {
@@ -181,12 +182,16 @@ impl Backup {
         let seen = if names.iter().any(|n| n == SEEN) { self.merge_seen(&read(SEEN)?)? } else { 0 };
         let (notes, notes_changed) = if names.iter().any(|n| n == NOTES) { self.merge_notes(&read(NOTES)?)? } else { (0, false) };
 
+        // the openings 个人修正 holds the results against; those of another model are left out (`recorder::add`)
+        let openings = if names.iter().any(|n| n == recorder::FILE) {
+            recorder::add(&self.data.join(recorder::FILE), recorder::parse(&read(recorder::FILE)?)).context("个人修正没存上")?
+        } else { 0 };
         let adapters: Vec<&String> = names.iter().filter(|n| account(n).is_some()).collect();
         let mut swap = || adapters.iter().map(|name| self.merge_personal(name, &read(name)?)).sum::<Result<usize>>();
         let personal = match &self.learner {
             Some(learner) if !adapters.is_empty() => learner.swapping(swap),
             _ => swap(),
-        }?;
+        }? + usize::from(openings > 0);
 
         // 设置 is this machine's (the game folder, the window): only a machine without any takes the backup's
         let mut ui = false;
@@ -641,7 +646,7 @@ mod tests {
             (NOTES, &{
                 let mut n = Notes::default();
                 n.toggle("1", "a", "大佬", 0);
-                serde_json::to_string_pretty(&n).unwrap()
+                serde_json::to_string(&n).unwrap()
             }),
             ("personal-2900000001.json", &personal(9, 4)),
             ("live-log/20261201_000000.jsonl", "theirs 1\n"),
@@ -963,6 +968,31 @@ mod tests {
         assert!(!data.join("personal-0123.json").exists());
         assert!(data.join("personal-2900000001.json").is_file());
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// The openings 个人修正 holds the results against go with a backup; what is here stays, a battle under way beside the
+    /// import loses nothing, and another model's are left out.
+    #[test]
+    fn a_backup_takes_the_openings_along() {
+        let line = |id: &str, p: f64, model: &str| format!("{}\n", json!({ "id": id, "p": p, "model": model }));
+        let now = personal::model();
+        let theirs = line("20261201_000000", 0.4, now) + &line("20261202_000000", 0.5, now) + &line("20261203_000000", 0.6, "0000000000000000");
+        let (from, backup) = folder("openings-from", &[(recorder::FILE, &theirs)]);
+        let zip = from.join("a.zip");
+        assert_eq!(run(&backup, false, &zip)["files"], 1);
+        let (to, backup) = folder("openings-to", &[(recorder::FILE, &line("20261202_000000", 0.9, now))]);
+        let file = to.join(recorder::FILE);
+        let battle = std::thread::spawn({
+            let file = file.clone();
+            move || recorder::add(&file, vec![recorder::Opening::new("20261204_000000", 0.7)]).unwrap()
+        });
+        let said = run(&backup, true, &zip);
+        assert_eq!((battle.join().unwrap(), &said["personal"], &said["other"]), (1, &json!(1), &json!(true)));
+        let all = recorder::openings(&file);
+        assert_eq!(all, [("20261201_000000".to_owned(), 0.4), ("20261202_000000".into(), 0.9), ("20261204_000000".into(), 0.7)].into());
+        let said = run(&backup, true, &zip);
+        assert_eq!((&said["personal"], &said["other"]), (&json!(0), &json!(false)));
+        [from, to].into_iter().for_each(|d| std::fs::remove_dir_all(d).unwrap());
     }
 
     #[test]

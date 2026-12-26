@@ -2,8 +2,9 @@
 //! Without a file, uses the newest tempArenaInfo.json of the detected game.
 //! Players looked up in the last 6 hours come from the cache; `--force` ignores it.
 //!
-//! radar-cli serve [--port N] [--game DIR] [--region R] [--karma] [--yuyuko] [--model noapi|full] [--personal] [--relay] [--beat VERSION] [--upload pvp,ranked,clan,pve]
-//! `--beat VERSION`: tell the cache this install, of the app's VERSION, is running, at start and hourly; with `--relay` also the region
+//! radar-cli serve [--port N] [--game DIR] [--data DIR] [--region R] [--karma] [--yuyuko] [--model noapi|full] [--personal] [--relay [--ask-only]] [--beat VERSION [--lang zh|tw|en|ja]] [--upload pvp,ranked,clan,pve]
+//! `--data`: where everything is kept, else as `radar_core::data::dir` finds it.
+//! `--beat VERSION`: tell the cache this install, of the app's VERSION, is running, at start and hourly; with `--relay` also the region (not `--ask-only`),
 //! Stays running for the UI: whenever the game starts a battle it builds the battle view (with the
 //!   GET /battle -> the current (or last) battle view, 204 before the first battle
 //!   GET /live   -> the latest live line (same shape as `watch`), 204 until the battle has started
@@ -45,22 +46,27 @@
 mod backup;
 mod capture;
 mod cw;
+pub mod damage;
 mod feed;
 mod http;
 mod import;
 pub(crate) mod joint;
+pub use radar_joint::story;
 mod learn;
 mod one_battle;
+mod opening;
 mod preload;
 mod prune;
 mod refresh;
 mod refresh_build;
+mod replay_joint;
 mod serve;
+mod sink;
 
 use anyhow::{bail, Context, Result};
 use feed::{LiveFeed, Plans, Poll};
 /// Where the server keeps the key its POSTs need, and the header that carries it (the app's window sends it).
-pub use http::{KEY_FILE, KEY_HEADER};
+pub use http::{KEY_FILE, KEY_HEADER, LAYOUT_KEY_FILE};
 use radar_core::plan_a::{self, seat};
 use radar_core::{arena, battle, cache, expected, fetch, game, live, ships, win};
 use std::io::Write;
@@ -70,9 +76,9 @@ use std::time::{Duration, Instant};
 /// Bind to an OS-assigned port. The window asks for the actual number on its private pipe.
 pub const DEFAULT_PORT: u16 = 0;
 
-/// True when the binary was linked against an explicit external `RADAR_MODEL_LIB_DIR` instead of the legacy fallback.
-pub fn linked_external() -> bool {
-    radar_joint::LINKED_EXTERNAL
+/// Whether a server (or a clean-up) holds the data folder `data`: a second one would not start.
+pub fn in_use(data: &Path) -> bool {
+    prune::lock_data(data).is_err()
 }
 
 /// The whole command line, also run by radar-app: the window starts its own exe again with `serve`.
@@ -81,22 +87,34 @@ pub async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     let mode = args.next_if(|a| matches!(a.as_str(), "watch" | "simulate" | "serve" | "unpack" | "prune-bots")).unwrap_or_default();
     let (mut files, mut game_dir, mut region, mut pretty, mut force, mut stream, mut speed, mut port) = (Vec::new(), None, None, false, false, None, 30.0, DEFAULT_PORT);
-    let mut personal = false;
+    let (mut personal, mut shared) = (false, false);
+    let mut explain = false;
     let mut use_relay = false;
-    let mut beat: Option<String> = None;
+    #[cfg(feature = "msix")]
+    let mut ask_only = true;
+    #[cfg(not(feature = "msix"))]
+    let ask_only = false;
+    let mut data = None;
+    let (mut beat, mut lang): (Option<String>, Option<String>) = (None, None);
     let mut uploads: Vec<String> = Vec::new();
     let mut dry_run = false;
     let mut opts = fetch::Options::default();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--game" => game_dir = args.next().map(PathBuf::from),
+            "--data" => data = Some(args.next().map(PathBuf::from).context("--data 要带数据目录")?),
             "--region" => region = Some(game::Region::parse(&args.next().unwrap_or_default()).context("区服只能是 ASIA/NA/EU/RU/CN")?),
             "--karma" => opts.karma = true,
             "--yuyuko" => opts.yuyuko = true,
             "--model" => opts.mode = args.next().as_deref().and_then(plan_a::Mode::parse).context("--model 只能是 noapi 或 full")?,
             "--personal" => personal = true,
+            "--personal-operator" => shared = true,
+            "--explain" => explain = true,
             "--relay" => use_relay = true,
+            #[cfg(feature = "msix")]
+            "--ask-only" => ask_only = true,
             "--beat" => beat = Some(args.next().context("--beat 要带程序的版本号")?),
+            "--lang" => lang = Some(args.next().context("--lang 要带界面语言")?),
             // the modes whose battles go up (`upload::MODES`), comma-separated; none without it
             "--upload" => uploads = args.next().map(|m| m.split(',').filter(|m| radar_core::upload::MODES.contains(m)).map(str::to_owned).collect()).unwrap_or_default(),
             "--dry-run" => dry_run = true,
@@ -118,14 +136,14 @@ pub async fn run() -> Result<()> {
         return unpack(from, to);
     }
     let game_dir = game_dir.or_else(|| game::discover_games().into_iter().next());
-    let data = radar_core::data::dir();
+    let data = data.unwrap_or_else(radar_core::data::dir);
     std::fs::create_dir_all(&data)?;
     if mode == "prune-bots" {
         return prune::run(&data, game_dir.as_deref(), dry_run);
     }
     if mode == "serve" {
         let game_dir = game_dir.context("找不到游戏目录，请用 --game 指定")?;
-        return serve::serve(&game_dir, region, &data, opts, port, personal, use_relay, beat, uploads).await;
+        return serve::serve(&game_dir, region, &data, opts, port, personal, shared, use_relay, ask_only, beat, lang, uploads, explain).await;
     }
     let file = match files.into_iter().next() {
         Some(f) => f,

@@ -1,7 +1,21 @@
 //! Off-screen renders of 战绩, 历史 and an opened battle from the saved /recent, to set beside the prototype's
 //! screenshots. `cargo test -p radar-app -- --ignored`; the PNGs go to `RADAR_SHOTS` (default: target/shots).
-use super::tests::{answer, fixture, logged, long_day, play};
+use super::tests::{answer, logged, long_day, p13, play};
 use super::*;
+
+/// The tests' sample battle with a band of 个人实力 made up to go with each player's figures: it was saved before there was one.
+fn fixture() -> Battle {
+    let mut b = super::tests::fixture();
+    for (players, bands) in [(&mut b.allies.players, [None, Some(5), None, None, Some(3), Some(2)]), (&mut b.enemies.players, [Some(1), Some(3), None, Some(0), Some(4), Some(1)])] {
+        for (p, band) in players.iter_mut().zip(bands) {
+            p.p13 = band.and_then(p13);
+        }
+    }
+    b
+}
+
+/// The ship of the longest Chinese name.
+const LONGEST: &str = "3550361328";
 
 /// The pinned kit cannot measure text without a window: Chinese one em, brackets 0.3, the rest 0.54
 pub(super) struct Approx;
@@ -44,7 +58,7 @@ fn shoot(dir: &std::path::Path, name: &str, m: &Model, d: &Lists, v: View, h: Op
 pub(super) fn say(dir: &std::path::Path, name: &str, p: &Page) {
     let said: Vec<String> = p.scene.items.iter().filter_map(|i| match &i.kind {
         Kind::Text { text, x, y, align, size, weight, .. } => {
-            let w = Approx.width(text, Style::face(()), *size, *weight);
+            let w = Approx.width(text, Style::face(Font::Ui), *size, *weight);
             let left = match align {
                 Align::Left => *x,
                 Align::Center => x - w / 2.0,
@@ -58,7 +72,7 @@ pub(super) fn say(dir: &std::path::Path, name: &str, p: &Page) {
 }
 
 /// `RADAR_SHOTS`, or target/shots; made if missing.
-fn shots_dir() -> std::path::PathBuf {
+pub(super) fn shots_dir() -> std::path::PathBuf {
     let dir = std::env::var_os("RADAR_SHOTS").map_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shots"), std::path::PathBuf::from);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -142,10 +156,9 @@ fn a_finished_battle_as_a_picture() {
     let read = |name: &str| std::fs::read_to_string(std::path::Path::new(folder).join(name)).ok();
     let history: Vec<Past> = serde_json::from_str(&read("history.json").unwrap()).unwrap();
     let got = Got { answer: recent::parse(&read("recent.json").unwrap()).unwrap(), down: false };
-    let active = got.answer.account.and_then(|id| got.answer.accounts.iter().find(|a| a.id == id)).or_else(|| got.answer.accounts.first());
-    let account = active.filter(|_| got.answer.accounts.len() > 1);
+    let active = got.answer.account.and_then(|id| got.answer.accounts.iter().find(|a| a.id == id)).or_else(|| got.answer.accounts.first().filter(|_| got.answer.accounts.len() == 1));
     let me = active.map(|a| a.name.as_str()).filter(|n| !n.is_empty());
-    let d = Lists { history: Some(&history), recent: Some(&got), me, account, ..Lists::default() };
+    let d = Lists { history: Some(&history), recent: Some(&got), me, ..Lists::default() };
     let dir = shots_dir();
     // 战绩 of the same answer, whole: 长期画像 is at its foot
     let prefs = Prefs { lang: lang(), ..Default::default() };
@@ -171,7 +184,7 @@ fn a_finished_battle_as_a_picture() {
         m.curve = part(read(&format!("{id}.curve.json"))).unwrap_or_default();
         m.did = part(read(&format!("{id}.players.json"))).unwrap_or_default();
         m.swings = part(read(&format!("{id}.swings.json"))).unwrap_or_default();
-        for w in [840.0, 1000.0] {
+        for w in [720.0, 840.0, 1000.0] {
             let v = View { size: (w, 440.0), scale: 1.5, from: Tab::History, prefs, ..Default::default() };
             let tall = page(&m, &d, &View { size: (w, 441.0), ..v }, &Approx).pane.map_or(440.0, |b| b.content + super::NAV).ceil();
             let p = page(&m, &d, &View { size: (w, tall), ..v }, &Approx);
@@ -202,6 +215,78 @@ fn render_the_battle_pages() {
         shoot(&dir, &format!("roster-pre-{w}"), &before, &d, at(Tab::Roster), None);
         shoot(&dir, &format!("numbers-{w}"), &live, &d, at(Tab::Numbers), None);
         shoot(&dir, &format!("settings-{w}"), &live, &d, at(Tab::Settings), None);
+    }
+    // over: its results in, before them, one with a single pennant, and opened from the history
+    let got = tests::answer();
+    let opened = Lists { recent: Some(&got), ..Lists::default() };
+    let brief = got.answer.battles.values().find(|b| recent::openable(b) && b.v == "feast").cloned();
+    let mut over = Model { battle: Some(fixture()), brief, ended: true, review: Some(tests::podium()), ..Default::default() };
+    play(&mut over);
+    over.ended = true;
+    let foe = |b: &Battle, i: usize| b.enemies.players[i].account_id.as_ref().and_then(|a| a.parse().ok());
+    let sank = |to: f64, p0: f64, p1: f64, i: usize| Swing { to, p0, p1, score: vec![], causes: vec![Cause { kind: "sink".into(), account: foe(&fixture(), i), ally: Some(p1 < p0), zone: None, owner: None, hp: Some((0.72, 0.0)), seen: Some(true) }] };
+    over.swings = vec![sank(197.0, 0.51, 0.41, 0), sank(556.0, 0.22, 0.33, 1), sank(876.0, 0.61, 0.77, 3)];
+    let mut waits = Model { battle: Some(fixture()), ..Default::default() };
+    play(&mut waits);
+    (waits.ended, waits.review) = (true, Some(crate::review::Review { settled: false, result: None, awards: None, own: None, best: vec![], blamed: vec![], ..tests::told() }));
+    let me = waits.battle.as_ref().unwrap().allies.players.iter().find(|p| p.is_self).and_then(|p| p.account_id.as_ref()?.parse().ok()).unwrap();
+    waits.did = vec![PlayerNow { account: me, damage: 81_000.0, exact: true, ..Default::default() }];
+    waits.swings.clone_from(&over.swings);
+    let mut one = Model { battle: Some(fixture()), past: Some((Some(Outcome::Win), Some(1200.0))), brief: over.brief.clone(), swings: over.swings.clone(), review: over.review.clone(), ..Default::default() };
+    one.review.as_mut().unwrap().awards.as_mut().unwrap().given.truncate(1);
+    // the winners' MVP with a hidden profile
+    let mut hidden = Model { battle: Some(fixture()), past: one.past, brief: over.brief.clone(), review: over.review.clone(), ..Default::default() };
+    let best = over.review.as_ref().unwrap().awards.as_ref().unwrap().mvp[0].account;
+    let b = hidden.battle.as_mut().unwrap();
+    for p in b.allies.players.iter_mut().chain(&mut b.enemies.players).filter(|p| p.account_id.as_deref() == Some(&best.to_string())) {
+        (p.status, p.overall) = ("hidden".into(), None);
+    }
+    for w in [480.0, 720.0, 840.0, 1000.0, 1060.0] {
+        let shut = View { size: (w, 720.0), tab: Tab::Focus, prefs: Prefs { podium: false, ..base.prefs }, ..base };
+        shoot(&dir, &format!("over-shut-{w}"), &over, &opened, shut, None);
+        let v = View { prefs: Prefs { podium: true, medals: false, ..base.prefs }, ..shut };
+        let medals = View { prefs: Prefs { medals: true, ..v.prefs }, ..v };
+        shoot(&dir, &format!("over-{w}"), &over, &opened, v, None);
+        shoot(&dir, &format!("over-medals-{w}"), &over, &opened, medals, None);
+        shoot(&dir, &format!("over-medals-one-{w}"), &one, &opened, View { from: Tab::History, ..medals }, None);
+        // every number of them, and the longest name of a ship on the first
+        for n in [2, 4, 5, 6] {
+            let mut b = fixture();
+            let given = tests::podium_of(n);
+            let first = given.awards.as_ref().unwrap().given[0].account.to_string();
+            for p in b.allies.players.iter_mut().chain(&mut b.enemies.players).filter(|p| p.account_id.as_deref() == Some(&first)) {
+                p.ship.id = LONGEST.into();
+            }
+            let many = Model { battle: Some(b), brief: over.brief.clone(), ended: true, review: Some(given), ..Default::default() };
+            shoot(&dir, &format!("over-of-{n}-{w}"), &many, &opened, v, None);
+            shoot(&dir, &format!("over-medals-of-{n}-{w}"), &many, &opened, medals, None);
+        }
+        shoot(&dir, &format!("over-hidden-{w}"), &hidden, &opened, v, Some(720.0));
+        shoot(&dir, &format!("over-waits-{w}"), &waits, &d, v, None);
+        shoot(&dir, &format!("over-opened-{w}"), &one, &opened, View { from: Tab::History, ..v }, None);
+    }
+    // 以下克上 and 白当班长 side by side
+    let mut tiers = tests::podium_of(2);
+    for (a, (kind, figures)) in tiers.awards.as_mut().unwrap().given.iter_mut().zip([("underdog", vec![1.44, 1987.0, 98_400.0]), ("top_fail", vec![0.38, 21_300.0, 312.0])]) {
+        (a.kind, a.figures, a.next) = (kind.into(), figures, None);
+    }
+    let tiers = Model { battle: Some(fixture()), brief: over.brief.clone(), ended: true, review: Some(tiers), ..Default::default() };
+    for (medals, look) in [(false, "pennants"), (true, "medals")] {
+        let v = View { size: (840.0, 720.0), tab: Tab::Focus, prefs: Prefs { podium: true, medals, ..base.prefs }, ..base };
+        shoot(&dir, &format!("over-tiers-{look}"), &tiers, &opened, v, None);
+    }
+    // 领奖台 on its way from one look to the other
+    for (medals, to) in [(false, "pennants"), (true, "medals")] {
+        for ms in [100, 250, 400, 550, 700] {
+            let v = View { size: (840.0, 720.0), tab: Tab::Focus, prefs: Prefs { podium: true, medals, ..base.prefs }, fx: Fx { podium: ms as f32 / 1000.0, ..base.fx }, ..base };
+            shoot(&dir, &format!("over-turn-{to}-{ms}"), &over, &opened, v, None);
+        }
+    }
+    // the tips of the first MVP and of each pennant, in a window as it opens
+    let v = View { size: (840.0, 720.0), scale: 1.0, tab: Tab::Focus, prefs: Prefs { lang: lang(), podium: true, ..base.prefs }, ..base };
+    let tips: Vec<_> = page(&over, &opened, &v, &Approx).tips.into_iter().filter(|t| matches!(t.1, "mvp" | "award")).collect();
+    for (i, (r, key)) in tips.into_iter().enumerate() {
+        shoot(&dir, &format!("over-tip-{key}-{i}"), &over, &opened, View { tip: Some((r.x + 4.0, r.y + 4.0)), ..v }, Some(720.0));
     }
     shoot(&dir, "roster-ships-off-1060", &before, &d, View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { zh: false, ..base.prefs }, ..base }, None);
     // 主播模式: everyone but the user numbered, the first ally kept as a division mate would be
@@ -269,8 +354,10 @@ fn render_the_battle_pages() {
         let divisions = vec![division(true, &a[..2]), division(false, &e[..2]), division(false, &e[e.len() - 2..])];
         divided.frame.as_mut().unwrap().divisions = divisions;
     }
-    shoot(&dir, "roster-divisions-1060", &divided, &d, View { size: (1060.0, 440.0), tab: Tab::Roster, ..base }, None);
-    let ape = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { ape: true, ..base.prefs }, ..base };
+    // 自定义, said here since 海猴式 is the default: the layout page's now.png is cut from it
+    let custom = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { ape: false, ..base.prefs }, ..base };
+    shoot(&dir, "roster-divisions-1060", &divided, &d, custom, None);
+    let ape= View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { ape: true, ..base.prefs }, ..base };
     shoot(&dir, "roster-ape-1060", &divided, &d, ape, None);
     // 海猴式 rows with the divisions together, as the layout page can pick
     let grouped = View { prefs: Prefs { group: Some(true), ..ape.prefs }, ..ape };
@@ -293,10 +380,10 @@ fn render_the_battle_pages() {
     let six = [Some(Fig::Dealt), Some(Fig::Hp), Some(Fig::ShipDamage), Some(Fig::Battles), Some(Fig::Win), Some(Fig::Xp)];
     let ran = View { size: (1060.0, 440.0), tab: Tab::Roster, prefs: Prefs { figs_live: Some(six), ..base.prefs }, ..base };
     shoot(&dir, "roster-figs-live-1060", &running, &d, ran, None);
-    // after them the column is at its fullest: the share with its bar, what even odds take, the risk line, and an
+    // after them the column is at its fullest: the share with its bar, what even odds take, and an
     // English map name that leaves the clock no room beside it
     let frame = opening.frame.as_mut().unwrap();
-    (frame.sec, frame.risk) = (Some(600.0), Some(Risk { ours: 0.1, theirs: 0.2, after: 0.3 }));
+    (frame.sec, frame.risk) = (Some(600.0), Some(Risk { ours: 0.1, theirs: 0.2 }));
     frame.own.as_mut().unwrap().dealt = 6e4;
     shoot(&dir, "carry", &opening, &d, View { size: (840.0, 440.0), prefs: Prefs { maps: Maps::English, ..Default::default() }, ..base }, None);
     // the small window with all its rows: what even odds still take, and an alert
@@ -305,20 +392,81 @@ fn render_the_battle_pages() {
     let p = mini(&opening, &View { size: MINI, ..base }, &Approx);
     std::fs::write(dir.join("mini-full-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
     say(&dir, "mini-full-native", &p);
+    // pinned, and at the ends of what its edges can be dragged to
+    for (name, w, locked) in [("locked", MINI.0, true), ("narrow", crate::view::MINI_MIN_W, false), ("wide", crate::view::MINI_MAX_W, false)] {
+        let p = mini(&opening, &View { size: (w, MINI.1), locked, ..base }, &Approx);
+        std::fs::write(dir.join(format!("mini-{name}-native.png")), kit::offscreen::png(&p.scene, w, 1.0, false).unwrap()).unwrap();
+    }
     let p = mini(&live, &View { size: MINI, ..base }, &Approx);
     std::fs::write(dir.join("mini-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
 }
 
+/// 沉没风险 with made-up chances: three ships, one, none, switched off, a narrow window, 主播模式, and the mini panel.
 #[test]
-#[ignore = "writes PNG; run by hand to inspect a seen hidden player"]
-fn render_a_seen_hidden_player() {
+#[ignore = "writes PNGs; run by hand to inspect 沉没风险"]
+fn render_the_sinking_strip() {
+    let (dir, d) = (shots_dir(), Lists::default());
+    let ours = fixture().allies.players.len();
+    let three = [(0, 0.72, 2), (1, 0.503, 1), (ours, 0.64, 1)];
+    let base = View { scale: 1.0, tab: Tab::Focus, size: (1060.0, 440.0), fx: Fx { sink: (2, 0.5), ..Fx::default() }, ..Default::default() };
+    let one = [three[0]];
+    for (name, rows) in [("three", &three[..]), ("one", &one[..]), ("none", &[])] {
+        let m = super::tests::sinking(rows);
+        shoot(&dir, &format!("sink-{name}-1060"), &m, &d, base, None);
+        shoot(&dir, &format!("sink-{name}-480"), &m, &d, View { size: (480.0, 440.0), ..base }, None);
+        let p = mini(&m, &View { size: MINI, ..base }, &Approx);
+        std::fs::write(dir.join(format!("sink-{name}-mini-native.png")), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
+    }
+    let mut m = super::tests::sinking(&three);
+    shoot(&dir, "sink-off-1060", &m, &d, View { prefs: Prefs { sink: false, ..base.prefs }, ..base }, None);
+    m.frame.as_mut().unwrap().streamer = m.joint.as_ref().unwrap().sink_rows.iter().enumerate().map(|(i, r)| (r.account, format!("Player_{:03}", i + 7))).collect();
+    // the pointer on the third, whose tip says who sails it
+    let v = View { prefs: Prefs { streamer: true, ..base.prefs }, fx: Fx::default(), size: (1060.0, 720.0), ..base };
+    let at = page(&m, &d, &v, &Approx).tips.iter().rfind(|t| t.1 == "sink_ship").unwrap().0;
+    shoot(&dir, "sink-streamer-1060", &m, &d, View { tip: Some((at.x + 60.0, at.y + 24.0)), ..v }, Some(720.0));
+}
+
+/// The made-up scenes of the joint models' fields (ui/fixtures/joint-scenes.json): the page, a narrow window and the mini panel.
+#[test]
+#[ignore = "writes PNGs; run by hand to inspect 局势易变, 沉没风险 and the damage column"]
+fn render_the_joint_scenes() {
+    let (dir, d) = (shots_dir(), Lists::default());
+    let base = View { scale: 1.0, tab: Tab::Focus, size: (1060.0, 720.0), ..Default::default() };
+    for (name, tab) in [("countdown", Tab::Focus), ("random", Tab::Focus), ("random", Tab::Roster), ("two-minutes", Tab::Focus), ("first-alert", Tab::Focus), ("ranked", Tab::Roster), ("operation-after", Tab::Roster), ("random-after", Tab::Roster), ("no-data", Tab::Roster), ("stopped", Tab::Focus)] {
+        let mut steps = super::tests::scene(name);
+        if name == "stopped" {
+            steps[0].stalled = true;
+        }
+        for (i, m) in steps.iter().enumerate() {
+            let what = format!("joint-{name}-{i}-{}", if tab == Tab::Roster { "roster" } else { "focus" });
+            // a high 局势易变 on its yellow half second, in 沉没风险's first warning on its dark one
+            let fx = if name == "first-alert" && i == 1 { Fx { sink: (1, 0.5), volatile: 0.5, ..Fx::default() } } else { Fx { volatile: 0.0, ..Fx::default() } };
+            shoot(&dir, &what, m, &d, View { tab, fx, ..base }, Some(720.0));
+            shoot(&dir, &format!("{what}-narrow"), m, &d, View { tab, fx, size: (480.0, 720.0), ..base }, Some(720.0));
+            let p = mini(m, &View { size: MINI, fx, ..base }, &Approx);
+            std::fs::write(dir.join(format!("{what}-mini-native.png")), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
+        }
+    }
+    // 主播模式, and a player opened for the two rows of damage
+    let mut m = super::tests::scene("random").remove(0);
+    let open = View { tab: Tab::Roster, open: Some((false, 0)), ..base };
+    shoot(&dir, "joint-random-open", &m, &d, open, Some(900.0));
+    let accounts: Vec<i64> = m.battle.as_ref().unwrap().everyone().filter_map(|p| p.account_id.as_ref()?.parse().ok()).collect();
+    m.frame.as_mut().unwrap().streamer = accounts.iter().enumerate().map(|(i, a)| (*a, format!("Player_{:03}", i + 7))).collect();
+    shoot(&dir, "joint-random-streamer", &m, &d, View { prefs: Prefs { streamer: true, ..base.prefs }, ..base }, Some(720.0));
+}
+
+#[test]
+#[ignore = "writes PNG; run by hand to inspect a hidden player"]
+fn render_a_hidden_player() {
     let dir = shots_dir();
     let mut b = fixture();
-    b.enemies.players[2].seen = Some(Seen { n: 3, pct: 0.3, pr: Some(SeenPr { estimate: 1184.6, low: 701.0, high: 1546.0 }) });
-    let mut live = Model { battle: Some(b), ..Default::default() };
-    play(&mut live);
-    let v = View { size: (840.0, 440.0), scale: 1.0, tab: Tab::Roster, open: Some((true, 2)), ..Default::default() };
-    shoot(&dir, "roster-seen", &live, &Lists::default(), v, None);
+    b.enemies.players[2].estimate = Some(crate::battle::Guess { pr: 1184.0, band: Some((702.0, 1549.0)), games: 3 });
+    let mut m = Model { battle: Some(b), ..Default::default() };
+    let v = View { size: (1060.0, 440.0), scale: 1.0, tab: Tab::Roster, open: Some((true, 2)), ..Default::default() };
+    shoot(&dir, "roster-seen-before", &m, &Lists::default(), v, None);
+    play(&mut m);
+    shoot(&dir, "roster-seen", &m, &Lists::default(), v, None);
 }
 #[test]
 #[ignore = "writes PNG; run by hand to inspect 玩家备注"]
@@ -347,6 +495,8 @@ fn render_noted_players() {
     let d = Lists { notes: Some(&notes), contacts: "新贴了 23 人 · 好友 20 · 黑名单 3", ..Lists::default() };
     let v = View { size: (1060.0, 440.0), scale: 1.0, tab: Tab::Roster, open: Some((true, 0)), ..Default::default() };
     shoot(&dir, "roster-notes", &live, &d, v, None);
+    let quick = crate::view::Quick { account: "7003".into(), name: "c".into(), at: (760.0, 150.0) };
+    shoot(&dir, "roster-quick-tags", &live, &Lists { quick: Some(&quick), ..d }, View { open: None, hover: Some(Hit::QuickTag(2)), ..v }, None);
     let opened_7003 = (BookSec::Recent, 7003);
     shoot(&dir, "notebook", &live, &Lists { book: Some(&opened_7003), ..d }, View { tab: Tab::Notebook, open: None, ..v }, None);
     // 导入好友分组: the groups read, two ticked; and the window that asks before the mod goes in
@@ -463,7 +613,7 @@ fn render_the_update_window() {
     // the window after the update with the release's pictures, taken from the assets as from their zip
     let top: &'static [crate::changelog::Entry] = Box::leak(crate::changelog::parse(crate::changelog::OWN).into_boxed_slice());
     let pictured = Lists { running: Some(top[0].version.as_str()), ..Lists::default() };
-    crate::news::fetch_over(&[&top[0]], &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/news"), &[], &Default::default());
+    crate::news::fetch_over(&[&top[0]], &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/news"), &[]);
     for (name, lang) in [("", Lang::Zh), ("-en", Lang::En), ("-ja", Lang::Ja), ("-tw", Lang::Tw)] {
         let prefs = Prefs { lang, ..base.prefs };
         render_at(&format!("update-news-pictured{name}"), &pictured, View { news: Some(top[1].version.as_str()), fold: u64::MAX, prefs, ..page_v });
@@ -483,6 +633,29 @@ fn render_the_update_window() {
     shoot(&dir, "update-share-smallest", &m, &none, View { share_ask: true, size: crate::app::MIN, ..base }, Some(crate::app::MIN.1));
     let p = mini(&m, &View { size: MINI, update: Update::Found, ..base }, &Approx);
     std::fs::write(dir.join("update-mini-native.png"), kit::offscreen::png(&p.scene, MINI.0, 1.0, false).unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "writes PNGs; run by hand after a change of the Store version"]
+fn render_the_store_version() {
+    let dir = shots_dir();
+    let m = Model::default();
+    for (key, lang) in [("zh", Lang::Zh), ("tw", Lang::Tw), ("en", Lang::En), ("ja", Lang::Ja)] {
+        let prefs = Prefs { lang, stats: false, ..Prefs::default() };
+        let base = View { scale: 1.0, size: (840.0, 440.0), store: true, prefs, ..Default::default() };
+        let faq = Lists::default();
+        for (name, v) in [
+            ("window", View { share_ask: true, ..base }),
+            ("window-smallest", View { share_ask: true, size: crate::app::MIN, ..base }),
+            ("settings", View { tab: Tab::Settings, size: (840.0, 1400.0), ..base }),
+            ("help", View { tab: Tab::Help, help: Some(16), help_cat: help::cat_of(16), size: (840.0, 760.0), ..base }),
+        ] {
+            let p = page(&m, &faq, &v, &Approx);
+            std::fs::write(dir.join(format!("store-{name}-{key}.png")), kit::offscreen::png(&p.scene, v.size.0, v.scale, false).unwrap()).unwrap();
+            say(&dir, &format!("store-{name}-{key}"), &p);
+        }
+    }
+    crate::lang::set(Lang::Zh);
 }
 
 #[test]
@@ -531,6 +704,12 @@ fn render_notebook_and_settings_tidy() {
     let black_view = View { pane: scrolled((fold_y - NAV - 12.0).max(0.0)), ..base };
     shoot(&dir, "notebook-blacklist-open-1060", &Model::default(), &d_open, black_view, Some(PAGE_H));
     shoot(&dir, "notebook-drop-tag-ask-1060", &Model::default(), &Lists { drop_tag: Some("黑名单"), ..d_open }, View { mod_ask: Some(Ask::DropTag), ..black_view }, Some(PAGE_H));
+    // 标签: as it is, one on its way up, in the narrowest window, and one deleted
+    let tags = View { book_tags: true, ..base };
+    shoot(&dir, "notebook-tags-1060", &Model::default(), &d, tags, Some(PAGE_H));
+    shoot(&dir, "notebook-tags-dragged-1060", &Model::default(), &d, View { tag_drag: Some((7, -190.0)), ..tags }, Some(PAGE_H));
+    shoot(&dir, "notebook-tags-480", &Model::default(), &d, View { size: (480.0, PAGE_H), ..tags }, Some(PAGE_H));
+    shoot(&dir, "notebook-tags-drop-ask-1060", &Model::default(), &Lists { drop_tag: Some("挂机"), ..d }, View { mod_ask: Some(Ask::DropTag), ..tags }, Some(PAGE_H));
 
     let games = [
         GameRow { path: r"D:\World_of_Warships".into(), note: "WG 游戏中心 · 最近一局：今天 · 自动选的".into() },
@@ -540,6 +719,9 @@ fn render_notebook_and_settings_tidy() {
     let sbase = View { size: (1060.0, PAGE_H), scale: 1.0, tab: Tab::Settings, ..Default::default() };
     shoot(&dir, "settings-top-1060", &Model::default(), &sd, sbase, Some(PAGE_H));
     shoot(&dir, "settings-bottom-1060", &Model::default(), &sd, View { pane: scrolled(1e5), ..sbase }, Some(PAGE_H));
+    // the narrowest window, a hotkey being asked for: the longest text of that row
+    let keys = View { size: (480.0, PAGE_H), pane: scrolled(1e5), capturing_hotkey: Some(0), ..sbase };
+    shoot(&dir, "settings-hotkey-480", &Model::default(), &sd, keys, Some(PAGE_H));
 }
 
 #[test]
@@ -595,6 +777,25 @@ fn render_help_and_feedback() {
         };
         shoot_exact(name, &Lists::default(), faq_v);
     }
+    // the statement, in each window language and at both widths
+    for (lang, tag) in [(Lang::Zh, "zh"), (Lang::Tw, "tw"), (Lang::En, "en"), (Lang::Ja, "ja")] {
+        for w in [720.0, 1060.0] {
+            let base = View {
+                size: (w, PAGE_H),
+                scale: 1.0,
+                tab: Tab::Help,
+                help_cat: super::help::CATS.len() - 1,
+                prefs: Prefs { lang, share_asked: true, ..Prefs::default() },
+                ..Default::default()
+            };
+            shoot_exact(&format!("help-{tag}-{w:.0}-statement"), &Lists::default(), base);
+            if lang == Lang::Zh {
+                for (i, of) in [(max_faq - 1, "zh"), (max_faq, "en")] {
+                    shoot_exact(&format!("help-{tag}-{w:.0}-statement-{of}"), &Lists::default(), View { size: (w, 3200.0), help: Some(i), ..base });
+                }
+            }
+        }
+    }
     crate::lang::set(Lang::Zh);
 }
 
@@ -604,13 +805,69 @@ fn render_mode_tabs() {
     let dir = shots_dir();
     let got = answer();
     let history = logged(&got);
-    let d = Lists { history: Some(&history), recent: Some(&got), me: Some("gabale"), ..Lists::default() };
+    let d = Lists { history: Some(&history), recent: Some(&got), me: Some("gasome"), ..Lists::default() };
     for mode in [recent::BattleMode::Pvp, recent::BattleMode::Ranked, recent::BattleMode::Clan] {
         for (tab, tab_name, exact_h) in [(Tab::Stats, "stats", None), (Tab::History, "hist", Some(PAGE_H))] {
             for w in [720.0, 1060.0] {
                 let v = View { tab, mode, size: (w, PAGE_H), scale: 1.0, ..Default::default() };
                 shoot(&dir, &format!("mode-{}-{tab_name}-{w:.0}", mode.key()), &Model::default(), &d, v, exact_h);
             }
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+/// 战绩 and 历史 of a player with an account on either realm, 全部账号 and then one picked (the battles are the sample's
+/// either way), and the switch's tip. The two newest battles and the two ships on top of the week are of one id, WG's
+/// and Lesta's ship.
+#[test]
+#[ignore = "writes PNGs of 战绩 and 历史 with two accounts"]
+fn render_the_accounts() {
+    let dir = shots_dir();
+    let mut got = answer();
+    let account = |id: i64, region: &str, name: &str| recent::Account { id, region: region.into(), name: name.into() };
+    got.answer.accounts = vec![account(2_900_000_002, "ASIA", "Player_02"), account(29_000_009, "RU", "Player_09")];
+    let ships = [("3340711376", "Rodina Golden", 10, false), ("3340711376L", "Nesokrushimy", 11, true)];
+    let newest: Vec<String> = got.answer.battles.values().rev().filter(|b| b.mode == "pvp" || b.mode.is_empty()).take(2).map(|b| b.id.clone()).collect();
+    for (i, (key, name, tier, lesta)) in ships.into_iter().enumerate() {
+        got.answer.ships.insert(key.into(), recent::ShipInfo { name: name.into(), tier, lesta, ..Default::default() });
+        got.answer.battles.get_mut(&newest[i]).unwrap().ship = key.into();
+        got.answer.summary.periods.get_mut("7d").unwrap().as_mut().unwrap().ships[i].ship = key.into();
+    }
+    let history = logged(&got);
+    for picked in [None, Some(0), Some(1)] {
+        got.answer.account = picked.map(|i: usize| got.answer.accounts[i].id);
+        let d = Lists { history: Some(&history), recent: Some(&got), ..Lists::default() };
+        let who = picked.map_or("all".into(), |i| i.to_string());
+        for (tab, name) in [(Tab::Stats, "stats"), (Tab::History, "hist")] {
+            for w in [720.0, 840.0, 1060.0] {
+                let v = View { tab, size: (w, PAGE_H), scale: 1.0, ..Default::default() };
+                shoot(&dir, &format!("accounts-{who}-{name}-{w:.0}"), &Model::default(), &d, v, (tab == Tab::History).then_some(PAGE_H));
+                let tips = page(&Model::default(), &d, &View { prefs: Prefs { lang: lang(), ..v.prefs }, ..v }, &Approx).tips;
+                if let Some((r, _)) = tips.iter().find(|t| t.1 == "account").filter(|_| picked.is_none() && tab == Tab::Stats) {
+                    shoot(&dir, &format!("accounts-tip-{w:.0}"), &Model::default(), &d, View { tip: Some((r.x + 4.0, r.y + 4.0)), ..v }, Some(PAGE_H));
+                }
+            }
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+#[ignore = "writes PNGs of 军团战 in 历史 at each step of its 执行 column, with its tips"]
+fn render_clan_mistakes() {
+    let dir = shots_dir();
+    let mut got = answer();
+    // one of each: as the sample has them, and the longest there can be
+    got.answer.battles.get_mut("20261211_205800").unwrap().mistakes = Some(radar_core::recent::Mistakes { torpedoes: 12, focused: 2, ap: 1 });
+    let history = logged(&got);
+    let d = Lists { history: Some(&history), recent: Some(&got), me: Some("gasome"), ..Lists::default() };
+    for cq in [480.0, 481.0, 641.0, 814.0] {
+        let v = View { tab: Tab::History, mode: recent::BattleMode::Clan, size: (cq + SIDE + 26.0, PAGE_H), scale: 1.0, ..Default::default() };
+        shoot(&dir, &format!("clan-hist-{cq:.0}"), &Model::default(), &d, v, Some(PAGE_H));
+        let tips = page(&Model::default(), &d, &View { prefs: Prefs { lang: lang(), ..v.prefs }, ..v }, &Approx).tips;
+        for (i, (r, _)) in tips.iter().filter(|t| t.1 == "mistakes").enumerate().skip(2) {
+            shoot(&dir, &format!("clan-hist-{cq:.0}-tip{i}"), &Model::default(), &d, View { tip: Some((r.x + 2.0, r.y + 18.0)), ..v }, Some(PAGE_H));
         }
     }
     crate::lang::set(Lang::Zh);
@@ -643,8 +900,101 @@ fn review_mt2_6_shots_waiting_filters_pvp_only() {
     let mut bottom = Scroll::default();
     bottom.fit(0.0, 1e6);
     bottom.jump(1e5);
-    let d = Lists { history: Some(&history), recent: Some(&importing), me: Some("gabale"), ..Lists::default() };
+    let d = Lists { history: Some(&history), recent: Some(&importing), me: Some("gasome"), ..Lists::default() };
     let p = page(&Model::default(), &d, &View { size: (840.0, 700.0), tab: Tab::History, list: bottom, ..Default::default() }, &Approx);
     let badges = p.scene.items.iter().filter(|i| matches!(&i.kind, Kind::Text { text, .. } if text == "待补")).count();
     assert_eq!(badges, 3, "expected 3 待补 badges on pvp history page");
+}
+
+/// How each figure of the left column came out, under the pointer. RADAR_SHOTS_LANG picks the language.
+#[test]
+#[ignore = "writes PNGs; run by hand to look at the tips"]
+fn render_the_tips_of_the_left_column() {
+    let dir = shots_dir();
+    let l = std::env::var("RADAR_SHOTS_LANG").unwrap_or("zh".into());
+    let mut cases = super::tests::tip_cases();
+    cases.push(("breakdown", "breakdown", super::tests::taken_apart()));
+    for (name, key, mut m) in cases {
+        let (b, bands) = (m.battle.as_mut().unwrap(), fixture());
+        for (p, q) in b.allies.players.iter_mut().chain(&mut b.enemies.players).zip(bands.everyone()) {
+            p.p13 = q.p13;
+        }
+        for w in [720.0, 1000.0] {
+            let v = View { tab: Tab::Focus, size: (w, PAGE_H), scale: 1.0, ..Default::default() };
+            let at = super::tests::over(&page(&m, &Lists::default(), &View { prefs: Prefs { lang: lang(), ..v.prefs }, ..v }, &Approx), key);
+            assert!(at.is_some(), "no tip in {name} at {w}");
+            shoot(&dir, &format!("tip-{l}-{w}-{name}"), &m, &Lists::default(), View { tip: at, ..v }, Some(PAGE_H));
+        }
+    }
+}
+
+#[test]
+#[ignore = "writes PNGs; run by hand after a change of the letter, the release log or the links that open them"]
+fn render_the_letter() {
+    let dir = shots_dir();
+    let past = Model { battle: Some(fixture()), past: Some((Some(Outcome::Win), Some(945.0))), ..Default::default() };
+    let base = View { size: (1060.0, PAGE_H), scale: 1.0, tab: Tab::Numbers, ..Default::default() };
+    shoot(&dir, "foot", &past, &Lists::default(), base, Some(PAGE_H));
+    shoot(&dir, "foot-low", &past, &Lists::default(), base, Some(440.0));
+    // while the clock runs
+    for (name, _, m) in super::tests::tip_cases().iter().filter(|c| ["carry-division", "chance-ended"].contains(&c.0)) {
+        for h in [1174.0, PAGE_H, 480.0] {
+            shoot(&dir, &format!("foot-{name}-{h}"), m, &Lists::default(), View { size: (962.0, h), ..base }, Some(h));
+        }
+    }
+    shoot(&dir, "log", &past, &Lists::default(), View { foot: Some(Foot::Log), fold: 1, ..base }, Some(PAGE_H));
+    shoot(&dir, "foot-hover", &past, &Lists::default(), View { hover: Some(Hit::Foot(Foot::Log)), ..base }, Some(PAGE_H));
+    shoot(&dir, "foot-waiting", &Model::default(), &Lists::default(), base, Some(PAGE_H));
+    // with the newest release's pictures, taken from the assets as from their zip
+    let own: &'static [crate::changelog::Entry] = Box::leak(crate::changelog::parse(crate::changelog::OWN).into_boxed_slice());
+    crate::news::fetch_over(&[&own[0]], &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/news"), &[]);
+    shoot(&dir, "log-whole", &past,&Lists::default(), View { foot: Some(Foot::Log), fold: 1, ..base }, Some(4600.0));
+    shoot(&dir, "log-folded", &past, &Lists::default(), View { foot: Some(Foot::Log), ..base }, Some(PAGE_H));
+    shoot(&dir, "log-smallest", &past, &Lists::default(), View { foot: Some(Foot::Log), fold: 1, size: crate::app::MIN, ..base }, Some(crate::app::MIN.1));
+    for (name, offset) in [("top", 0.0), ("middle", 900.0), ("lower", 1750.0), ("end", 1e5)] {
+        let mut log = Scroll::default();
+        log.fit(0.0, 1e6);
+        log.jump(offset);
+        shoot(&dir, &format!("letter-{name}"), &past, &Lists::default(), View { foot: Some(Foot::Letter), log, ..base }, Some(PAGE_H));
+    }
+    shoot(&dir, "letter-whole", &past, &Lists::default(), View { foot: Some(Foot::Letter), ..base }, Some(3400.0));
+    shoot(&dir, "letter-smallest", &past, &Lists::default(), View { foot: Some(Foot::Letter), size: crate::app::MIN, ..base }, Some(crate::app::MIN.1));
+}
+
+/// 胜率解读 at the moments radar-joint's `moments_for_the_window` wrote to `RADAR_WHY`: the three lines, each page of the
+/// details, one ship tracked, and a narrow window. The players have no names there.
+#[test]
+#[ignore = "writes PNGs; needs RADAR_WHY"]
+fn render_the_story() {
+    let Ok(from) = std::env::var("RADAR_WHY") else { return };
+    let (dir, d) = (shots_dir(), Lists::default());
+    for file in std::fs::read_dir(from).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
+        let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let mut m = Model { battle: Some(super::tests::seated(&v["battle"])), ..Default::default() };
+        for f in v["frames"].as_array().unwrap() {
+            // what the study did not keep of a frame is empty
+            let mut f = f.clone();
+            for k in ["zone_weights", "alerts"] {
+                f["live"][k] = serde_json::json!([]);
+            }
+            for w in f["live"]["ship_weights"].as_array_mut().unwrap() {
+                w["dp"] = serde_json::json!(0.0);
+            }
+            m.add(serde_json::from_value(f).unwrap());
+        }
+        m.joint = Some(serde_json::from_value(v["joint"].clone()).unwrap());
+        let story = m.joint.as_ref().unwrap().story.clone().unwrap();
+        let pin = story.rows.iter().map(|r| r.key).find(|k| trackable(*k));
+        let mut fx = Fx::default();
+        for (slot, (key, ..)) in fx.why.iter_mut().zip(why_news(&story).filter(|n| n.1 == story.t)) {
+            *slot = (key, 0.5);
+        }
+        let base = View { scale: 1.0, tab: Tab::Focus, size: (1060.0, 720.0), fx, ..Default::default() };
+        shoot(&dir, &format!("why-{name}"), &m, &d, base, None);
+        shoot(&dir, &format!("why-{name}-480"), &m, &d, View { size: (480.0, 720.0), pin, ..base }, None);
+        for (tab, word) in [(WhyTab::Last, "last"), (WhyTab::Stands, "stands"), (WhyTab::Past, "past"), (WhyTab::Recent, "recent"), (WhyTab::Origin, "origin")] {
+            shoot(&dir, &format!("why-{name}-{word}"), &m, &d, View { why: Some(tab), pin: pin.filter(|_| tab == WhyTab::Recent), ..base }, None);
+        }
+    }
 }

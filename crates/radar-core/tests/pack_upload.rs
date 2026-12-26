@@ -24,7 +24,7 @@ async fn every_pack_in_a_folder_goes_up() {
             let head = radar_core::log_pack::head(std::fs::read(p).unwrap().as_slice()).unwrap();
             let r = registration(&serde_json::from_slice(&head).unwrap(), "pvp", "asia").unwrap();
             eprintln!("{}: 登记 {} 人，本人 {}", p.display(), r.roster.len(), r.account);
-            relay.register(r).await;
+            relay.register(r, None).await;
         }
     }
     let mut up = Uploader::new(&data, &logs, MODES.map(String::from).to_vec());

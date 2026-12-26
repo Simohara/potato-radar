@@ -284,7 +284,7 @@ fn watchlist_picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32
 pub(super) const MOD_WARNS: [&str; 2] = ["装好后要重启游戏，否则插件不会加载。", "插件每次开游戏、进港后只读一次名单，之后不再读：游戏里改了好友或分组，重启游戏后才算。"];
 
 /// What the shared confirm window says (already in the window's language): title, body paragraphs, optional red
-/// warnings, two buttons, and whether to show `d.mod_at`.
+/// warnings, two buttons (the second blank: only one), and whether to show `d.mod_at`.
 fn ask_content(d: &Lists, ask: Ask) -> (String, Vec<String>, Vec<String>, [&'static str; 2], bool) {
     let t = |s: &str| crate::lang::t(s).into_owned();
     match ask {
@@ -322,15 +322,20 @@ fn ask_content(d: &Lists, ask: Ask) -> (String, Vec<String>, Vec<String>, [&'sta
                 }
             }
             let lost_s = lost.to_string();
-            let first = if left > 0 {
+            let first = if lost == 0 {
+                crate::lang::fmt("没有人贴着「{}」。", &[&name])
+            } else if left > 0 {
                 let left_s = left.to_string();
                 crate::lang::fmt("{} 人会去掉「{}」标签，其中 {} 人没有别的标签和记录，会从小本本删除。", &[&lost_s, &name, &left_s])
             } else {
                 crate::lang::fmt("{} 人会去掉「{}」标签，没人会从小本本删除。", &[&lost_s, &name])
             };
             (
-                crate::lang::fmt("删掉「{}」这组", &[&name]),
-                vec![first, t("删了没法撤销，只能从之前「导出数据」的备份里恢复。")],
+                crate::lang::fmt("删掉标签「{}」", &[&name]),
+                [first, t("以后贴标签时不再列出它，想要就再新建一个同名的。")]
+                    .into_iter()
+                    .chain((lost > 0).then(|| t("删了没法撤销，只能从之前「导出数据」的备份里恢复。")))
+                    .collect(),
                 Vec::new(),
                 ["删除", "取消"],
                 false,
@@ -352,10 +357,20 @@ fn ask_content(d: &Lists, ask: Ask) -> (String, Vec<String>, Vec<String>, [&'sta
                 false,
             )
         }
+        Ask::NotSaved => (
+            t("小本本没存上"),
+            vec![
+                t("刚才的改动没写进硬盘，小本本会退回硬盘里存着的内容，要的话请再记一次。"),
+                t("一直存不上，就看看数据目录里的 notes.json 和 notes.lock 是不是只读，或者正被别的程序占着。"),
+            ],
+            Vec::new(),
+            ["知道了", ""],
+            false,
+        ),
     }
 }
 
-/// The shared confirm window (`View::mod_ask`): mod install asks and 小本本 deletes. Over everything else.
+/// The shared confirm window (`View::mod_ask`): mod install asks, 小本本 deletes and its failed writes. Over everything else.
 pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     let Some(ask) = v.mod_ask else { return };
     let (title, says, warns, [yes, no], show_path) = ask_content(d, ask);
@@ -403,7 +418,7 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
         pen.item(Kind::PopClip);
         pen.clip = whole;
         let (at, mut end) = (buttons, right);
-        for (hit, label, main) in [(Hit::ModYes, yes, true), (Hit::ModNo, no, false)] {
+        for (hit, label, main) in [(Hit::ModYes, yes, true), (Hit::ModNo, no, false)].into_iter().filter(|b| !b.1.is_empty()) {
             let ink = (15.0, 600, if main { WHITE } else { INK });
             let wide = pen.width(label, ink) + 48.0;
             let r = Rect::new(end - wide, at, wide, 36.0);
@@ -424,11 +439,12 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
 
 /// Foldable section keys on 小本本: each tag anyone has in `Notes::offered()` order (plus any extra tag on someone),
 /// then `None` for 未贴标签 if anyone has lines with no tag.
+#[cfg(test)]
 pub(crate) fn section_keys(notes: &Notes) -> Vec<Option<String>> {
-    section_keys_from(notes, None)
+    BookIndex::build(notes).sections.into_iter().map(|s| s.key).collect()
 }
 
-fn section_keys_from(notes: &Notes, sorted: Option<&[(&str, &radar_core::notes::Note)]>) -> Vec<Option<String>> {
+fn section_keys_from(notes: &Notes, people: &[(&str, &radar_core::notes::Note)]) -> Vec<Option<String>> {
     let mut present: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut has_untagged = false;
     for n in notes.people.values() {
@@ -446,19 +462,13 @@ fn section_keys_from(notes: &Notes, sorted: Option<&[(&str, &radar_core::notes::
             out.push(Some(t.to_string()));
         }
     }
-    // Keep extra tags in recency order.
-    let ordered;
-    let people: &[(&str, &radar_core::notes::Note)] = match sorted {
-        Some(s) => s,
-        None => {
-            ordered = notes.recent();
-            &ordered
-        }
-    };
-    for (_, n) in people {
-        for t in &n.tags {
-            if seen.insert(t.as_str()) {
-                out.push(Some(t.clone()));
+    // Only order extra tags (not in offered()) by recency; avoids scanning `people` in the common case.
+    if seen.len() < present.len() {
+        for (_, n) in people {
+            for t in &n.tags {
+                if seen.insert(t.as_str()) {
+                    out.push(Some(t.clone()));
+                }
             }
         }
     }
@@ -474,40 +484,144 @@ fn row_h(n: &radar_core::notes::Note) -> f32 {
     if n.lines.is_empty() { ROW_SHORT } else { ROW }
 }
 
-fn rows_height(pen: &Pen, notes: &Notes, note_all: bool, open_id: Option<u64>, people: &[(&str, &radar_core::notes::Note)], width: f32, open_t: f32) -> f32 {
-    people
-        .iter()
-        .filter(|(a, _)| a.parse::<u64>().is_ok())
-        .map(|(a, n)| {
-            let open = a.parse::<u64>().is_ok_and(|id| open_id == Some(id));
-            row_h(n) + if open { (panel_height(pen, notes, a, width - 32.0, note_all) + 12.0) * open_t } else { 0.0 }
-        })
-        .sum()
+/// Precomputed row entry in a 小本本 section so frame rendering does zero sorting, filtering or `u64` parsing.
+#[derive(Clone, Debug)]
+pub(crate) struct BookRow {
+    pub account: String,
+    pub id: u64,
+    pub h: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BookSection {
+    pub key: Option<String>,
+    pub count: usize,
+    pub rows: Vec<BookRow>,
+    /// Cumulative collapsed heights: `prefix_y[i]` is the top offset of `rows[i]`, `prefix_y[rows.len()]` is total height.
+    pub prefix_y: Vec<f32>,
+    pub by_id: std::collections::HashMap<u64, usize>,
+}
+
+impl BookSection {
+    fn new(key: Option<String>) -> Self {
+        Self { key, count: 0, rows: Vec::new(), prefix_y: vec![0.0], by_id: std::collections::HashMap::new() }
+    }
+
+    fn push(&mut self, account: &str, note: &radar_core::notes::Note) {
+        self.count += 1;
+        if let Ok(id) = account.parse::<u64>() {
+            let h = row_h(note);
+            let idx = self.rows.len();
+            let next_y = *self.prefix_y.last().unwrap_or(&0.0) + h;
+            self.rows.push(BookRow { account: account.to_string(), id, h });
+            self.prefix_y.push(next_y);
+            self.by_id.entry(id).or_insert(idx);
+        }
+    }
+
+    fn base_height(&self) -> f32 {
+        *self.prefix_y.last().unwrap_or(&0.0)
+    }
+}
+
+/// Cached sorted & grouped index for 小本本, rebuilt only when `Notes::rev()` changes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BookIndex {
+    pub total: usize,
+    pub recent: BookSection,
+    pub sections: Vec<BookSection>,
+}
+
+impl BookIndex {
+    pub(crate) fn build(notes: &Notes) -> Self {
+        let everyone = notes.recent();
+        let total = everyone.len();
+        let mut recent = BookSection::new(None);
+        for &(acc, n) in &everyone[..total.min(RECENT)] {
+            recent.push(acc, n);
+        }
+        let keys = section_keys_from(notes, &everyone);
+        let mut by_tag: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(keys.len());
+        let mut untagged_idx = None;
+        for (i, key) in keys.iter().enumerate() {
+            match key.as_deref() {
+                Some(t) => {
+                    by_tag.insert(t, i);
+                }
+                None => untagged_idx = Some(i),
+            }
+        }
+        let mut sections: Vec<BookSection> = keys.iter().cloned().map(BookSection::new).collect();
+        // Track last pushed person index per section so duplicate tags on one person still emit one row.
+        let mut last_seen = vec![usize::MAX; sections.len()];
+        for (p_idx, &(acc, n)) in everyone.iter().enumerate() {
+            if n.tags.is_empty() && !n.lines.is_empty() {
+                if let Some(si) = untagged_idx {
+                    sections[si].push(acc, n);
+                }
+            } else {
+                for t in &n.tags {
+                    if let Some(&si) = by_tag.get(t.as_str())
+                        && last_seen[si] != p_idx
+                    {
+                        last_seen[si] = p_idx;
+                        sections[si].push(acc, n);
+                    }
+                }
+            }
+        }
+        Self { total, recent, sections }
+    }
+}
+
+fn rows_height_sec(pen: &Pen, notes: &Notes, note_all: bool, open_id: Option<u64>, sec: &BookSection, width: f32, open_t: f32) -> f32 {
+    let extra = open_id
+        .and_then(|id| sec.by_id.get(&id).copied())
+        .map_or(0.0, |idx| (panel_height(pen, notes, &sec.rows[idx].account, width - 32.0, note_all) + 12.0) * open_t);
+    sec.base_height() + extra
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_rows(pen: &mut Pen, v: &View, notes: &Notes, sec: usize, open_id: Option<u64>, people: &[(&str, &radar_core::notes::Note)], left: f32, right: f32, mut y: f32, first_hairline: bool) -> f32 {
-    let vis_top = pen.clip.y;
-    let vis_bot = pen.clip.bottom() + 0.5;
-    let mut drawn = 0usize;
+fn draw_rows_sec(pen: &mut Pen, v: &View, notes: &Notes, sec_idx: usize, open_id: Option<u64>, sec: &BookSection, left: f32, right: f32, start_y: f32, first_hairline: bool) -> f32 {
     let open_t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.book_open, anim::DRAWER_OPEN_D);
     let open_a = anim::ease_at(&anim::PAGE_FADE, v.fx.book_open, anim::PAGE_FADE_D);
-    for (account, n) in people {
-        let Ok(id) = account.parse::<u64>() else { continue };
-        let is_open = open_id == Some(id);
-        let rh = row_h(n);
-        let extra = if is_open { (panel_height(pen, notes, account, right - left - 32.0, v.note_all) + 12.0) * open_t } else { 0.0 };
-        let end_y = y + rh + extra;
-        if end_y < vis_top || y > vis_bot {
-            drawn += 1;
-            y = end_y;
-            continue;
+    let open_pos = open_id.and_then(|id| sec.by_id.get(&id).copied());
+    let open_extra = open_pos.map_or(0.0, |idx| (panel_height(pen, notes, &sec.rows[idx].account, right - left - 32.0, v.note_all) + 12.0) * open_t);
+    let end_all = start_y + sec.base_height() + open_extra;
+    let vis_top = pen.clip.y;
+    let vis_bot = pen.clip.bottom() + 0.5;
+    if sec.rows.is_empty() || end_all < vis_top || start_y > vis_bot {
+        return end_all;
+    }
+    let row_top = |idx: usize| -> f32 {
+        start_y + sec.prefix_y[idx] + if open_pos.is_some_and(|op| idx > op) { open_extra } else { 0.0 }
+    };
+    let row_end = |idx: usize| -> f32 {
+        row_top(idx) + sec.rows[idx].h + if open_pos == Some(idx) { open_extra } else { 0.0 }
+    };
+    // Binary search for the first row intersecting `[vis_top, vis_bot]`.
+    let (mut lo, mut hi) = (0usize, sec.rows.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if row_end(mid) < vis_top {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
-        let hit = Hit::Book(sec, id);
-        if first_hairline || drawn > 0 {
+    }
+    for idx in lo..sec.rows.len() {
+        let mut y = row_top(idx);
+        if y > vis_bot {
+            break;
+        }
+        let row = &sec.rows[idx];
+        let Some(n) = notes.get(&row.account) else { continue };
+        let is_open = open_pos == Some(idx);
+        let rh = row.h;
+        let hit = Hit::Book(sec_idx, row.id);
+        if first_hairline || idx > 0 {
             pen.hairline(left + 16.0, y, right - left - 32.0);
         }
-        drawn += 1;
         let r = Rect::new(left, y, right - left, rh);
         if v.hover == Some(hit) || is_open {
             pen.fill(r.x, r.y, r.w, r.h, 8.0, HOVER);
@@ -517,7 +631,7 @@ fn draw_rows(pen: &mut Pen, v: &View, notes: &Notes, sec: usize, open_id: Option
         let count = format!("{} 条", n.lines.len());
         let cw = pen.width(&count, (14.0, 400, MUTE));
         pen.text(&count, right - 16.0, first, Align::Right, (14.0, 400, MUTE));
-        let name = if n.name.is_empty() { *account } else { n.name.as_str() };
+        let name = if n.name.is_empty() { row.account.as_str() } else { n.name.as_str() };
         let mut at = x + pen.cut(name, x, first, (right - x - 16.0 - cw) * 0.5, Align::Left, (16.0, 600, INK)) + 10.0;
         for tag in &n.tags {
             let text = tag_text(tag);
@@ -537,13 +651,13 @@ fn draw_rows(pen: &mut Pen, v: &View, notes: &Notes, sec: usize, open_id: Option
         y += rh;
         if is_open {
             let x = left + 16.0;
-            let start_y = y + 4.0;
+            let start = y + 4.0;
             if open_t >= 0.999 && open_a >= 0.999 {
-                y = panel(pen, v, notes, account, x, start_y, right - left - 32.0) + 8.0;
+                let _ = panel(pen, v, notes, &row.account, x, start, right - left - 32.0);
             } else {
                 let first_item = pen.items.len();
                 let first_hit = pen.hits.len();
-                let full_bottom = panel(pen, v, notes, account, x, start_y, right - left - 32.0) + 8.0;
+                let full_bottom = panel(pen, v, notes, &row.account, x, start, right - left - 32.0) + 8.0;
                 let clip_h = ((full_bottom - y) * open_t).max(0.0);
                 let area = Rect::new(left, y, right - left, clip_h);
                 for h in &mut pen.hits[first_hit..] {
@@ -557,19 +671,32 @@ fn draw_rows(pen: &mut Pen, v: &View, notes: &Notes, sec: usize, open_id: Option
                 pen.item(Kind::PopGroup);
                 pen.item(Kind::PopClip);
                 pen.next();
-                y += clip_h;
             }
         }
     }
-    y
+    end_all
 }
 
-/// 小本本: 导入好友分组, then 最近 (10 people, always open), then foldable tag sections and 未贴标签.
+/// 小本本: its two pages, 标签 (`tags::page`) and 名单: 导入好友分组, then 最近 (10 people, always open), then foldable
+/// tag sections and 未贴标签.
 pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let Some(notes) = d.notes else { return y };
-    let everyone = notes.recent();
-    let top = pen.heading(y, "小本本", &format!("{} 人", everyone.len()));
+    let owned_index;
+    let index = match d.book_index {
+        Some(idx) => idx,
+        None => {
+            owned_index = BookIndex::build(notes);
+            &owned_index
+        }
+    };
     let (left, right) = (pen.pane.0, pen.pane.1);
+    let pages = [(Hit::BookTags(false), "名单"), (Hit::BookTags(true), "标签")];
+    help::switch(pen, v, left, y + 10.0, pages, usize::from(v.book_tags), f32::INFINITY);
+    let top = y + 10.0 + 32.0 + 12.0;
+    if v.book_tags {
+        return tags::page(pen, v, notes, index, top);
+    }
+    pen.text(&format!("{} 人", index.total), right - 16.0, y + 10.0 + base(32.0, 15.0), Align::Right, (15.0, 400, MUTE));
     // 导入好友分组 + 导入 ApeRadar 名单: one two-row card, both feeding into the group picker below.
     let pitch = 48.0 + pen.hair;
     pen.fill(left, top, right - left, 48.0 + pitch, 8.0, WHITE);
@@ -593,31 +720,23 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     if !d.found.is_empty() {
         y = picker(pen, d, v, notes, left, y, right - left) + 14.0;
     }
-    if everyone.is_empty() {
+    if index.total == 0 {
         pen.text("还没记过人：在阵容里点开某人，就能贴标签、记一条", left + 2.0, y + 12.0 + base(24.0, 15.0), Align::Left, (15.0, 400, MUTE));
         return y + 48.0;
     }
     // 最近: the 10 most recently changed people, always open
-    let recent = &everyone[..everyone.len().min(RECENT)];
     let top = pen.heading(y - 14.0, "最近", "");
     let open_recent = d.book.and_then(|(s, id)| (*s == BookSec::Recent).then_some(*id));
     let open_t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.book_open, anim::DRAWER_OPEN_D);
-    let height = rows_height(pen, notes, v.note_all, open_recent, recent, right - left, open_t);
+    let height = rows_height_sec(pen, notes, v.note_all, open_recent, &index.recent, right - left, open_t);
     pen.fill(left, top, right - left, height, 8.0, WHITE);
-    let mut y = draw_rows(pen, v, notes, 0, open_recent, recent, left, right, top, false) + 12.0;
+    let mut y = draw_rows_sec(pen, v, notes, 0, open_recent, &index.recent, left, right, top, false) + 12.0;
 
     // One foldable section per tag in offered() order, then 未贴标签
-    for (i, key) in section_keys_from(notes, Some(&everyone)).into_iter().enumerate() {
-        let people: Vec<_> = everyone
-            .iter()
-            .copied()
-            .filter(|(_, n)| match &key {
-                Some(tag) => n.tags.iter().any(|t| t == tag),
-                None => n.tags.is_empty() && !n.lines.is_empty(),
-            })
-            .collect();
-        let open = d.book_open.contains(&key);
-        let open_id = d.book.and_then(|(s, id)| s.matches(&key).then_some(*id));
+    for (i, sec) in index.sections.iter().enumerate() {
+        let key = &sec.key;
+        let open = d.book_open.contains(key);
+        let open_id = d.book.and_then(|(s, id)| s.matches(key).then_some(*id));
         let (fold_t, fold_a) = if v.fx.book_fold.0 == Some(i) {
             (
                 anim::ease_at(&anim::DRAWER_OPEN, v.fx.book_fold.1, anim::DRAWER_OPEN_D),
@@ -626,7 +745,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         } else {
             (1.0, 1.0)
         };
-        let full_body_h = if open { rows_height(pen, notes, v.note_all, open_id, &people, right - left, open_t) } else { 0.0 };
+        let full_body_h = if open { rows_height_sec(pen, notes, v.note_all, open_id, sec, right - left, open_t) } else { 0.0 };
         let body_h = full_body_h * fold_t;
         pen.fill(left, y, right - left, HEADER + body_h, 8.0, WHITE);
         let hr = Rect::new(left, y, right - left, HEADER);
@@ -635,13 +754,13 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             pen.fill(hr.x, hr.y, hr.w, hr.h, 8.0, HOVER);
         }
         pen.put(if open { "▾" } else { "▸" }, left + 16.0, y + base(HEADER, 14.0), Align::Left, (14.0, 600, MUTE));
-        let title = match &key {
+        let title = match key {
             Some(tag) => tag_text(tag),
             None => crate::lang::t("未贴标签").into_owned(),
         };
         let tw = pen.wide(&title, (16.0, 600, INK));
         pen.put(&title, left + 34.0, y + base(HEADER, 16.0), Align::Left, (16.0, 600, INK));
-        let count = format!("· {}", crate::lang::t(&format!("{} 人", people.len())));
+        let count = format!("· {}", crate::lang::t(&format!("{} 人", sec.count)));
         pen.put(&count, left + 34.0 + tw + 8.0, y + base(HEADER, 14.0), Align::Left, (14.0, 400, MUTE));
         if key.is_some() && (open || hovered) {
             let ink = (13.0, 500, if v.hover == Some(Hit::BookDropTag(i)) { THEM } else { MUTE });
@@ -654,14 +773,14 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         y += HEADER;
         if open {
             if fold_t >= 0.999 && fold_a >= 0.999 {
-                y = draw_rows(pen, v, notes, i + 1, open_id, &people, left, right, y, true);
+                y = draw_rows_sec(pen, v, notes, i + 1, open_id, sec, left, right, y, true);
             } else {
                 let whole = pen.clip;
                 let area = Rect::new(left, y, right - left, body_h);
                 pen.item(Kind::PushClip { rect: area, radius: 0.0 });
                 pen.clip = super::parts::within(area, whole);
                 pen.with_group(0.0, 6.0 * (1.0 - fold_t), 1.0, (0.0, 0.0), fold_a, |pen| {
-                    draw_rows(pen, v, notes, i + 1, open_id, &people, left, right, y, true);
+                    draw_rows_sec(pen, v, notes, i + 1, open_id, sec, left, right, y, true);
                 });
                 pen.item(Kind::PopClip);
                 pen.clip = whole;

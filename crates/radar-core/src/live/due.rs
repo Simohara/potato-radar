@@ -107,6 +107,7 @@ mod tests {
 
     #[test]
     fn audit_b18_25_a_settled_player_not_exact_keeps_his_credit() {
+        if radar_model_sys::is_stub() { return; }
         let expected: ExpectedMap = crate::expected::parse(r#"{"data":{"1":{"average_damage_dealt":60000.0,"average_frags":0.8,"win_rate":50.0}}}"#).unwrap();
         let ctx = Ctx { expected, alerts: None };
         let seat_player = |account: &str| json!({"account_id": account, "status": "ready", "ship": {"id": "1", "kind": "Cruiser", "tier": 10}, "ship_stats": Value::Null});

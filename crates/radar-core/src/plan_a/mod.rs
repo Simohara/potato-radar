@@ -68,6 +68,15 @@ mod tests {
     use crate::ships::Catalog;
     use std::collections::HashMap;
 
+    /// The linked library has both modes, and knobs of its own for each.
+    #[test]
+    fn both_modes_are_in_the_library() {
+        if radar_model_sys::is_stub() { return; }
+        for mode in [Mode::Full, Mode::NoApi] {
+            assert!(mode.available() && mode.hyper() != Hyper::default(), "{mode:?}");
+        }
+    }
+
     #[test]
     fn forecast_generic_ignores_session_while_personal_keeps_it() {
         if !Mode::NoApi.available() {

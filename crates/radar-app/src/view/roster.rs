@@ -4,6 +4,7 @@ use super::*;
 use crate::recent::{level, DMG, PR, WIN};
 use super::notebook::{self, NOTE};
 use radar_core::notes::{Note, Notes};
+use radar_core::p13::Tag;
 
 /// A row's own redraw sections, ours then theirs.
 const ROWS: [[&str; 12]; 2] = [
@@ -21,20 +22,21 @@ const BLOCK: [u32; 7] = [0xcf3030, 0xe7781b, 0xd9a800, 0x24804a, 0x226fc2, 0x8a4
 /// A pull (points a 50:50 battle moves): where each of its eight colours starts, and the colours, grey in the middle.
 const PULL: [f64; 7] = [-8.0, -4.0, -1.5, 1.5, 4.0, 8.0, 12.0];
 const PULL_COLORS: [u32; 8] = [0xcd3333, 0xc25400, 0xb08a00, 0x9aa1a8, 0x2f8000, 0x177a93, 0x793db6, 0x582b80];
-/// The same as text on their own pale ground (the front block, A 主次): each darkened to read at 4.5:1 on it.
-const PULL_T: [u32; 8] = [0xb02828, 0xa04500, 0x6e5600, 0x59626b, 0x276b00, 0x11667b, 0x793db6, 0x582b80];
+/// The same as the ground of the front block (A 主次), deeper and brighter since 2026-12-22 (user: "那个背景颜色再深+亮眼一些"),
+const PULL_GROUND: [u32; 8] = [0xffb3ae, 0xffc58a, 0xfbe36c, 0xd8dee5, 0xb4e88f, 0x8fdef0, 0xd9b8ff, 0xb78bee];
+/// and as text on it, at 4.5:1 or better.
+const PULL_T: [u32; 8] = [0x991b1b, 0x853600, 0x5f4800, 0x49535d, 0x1f5600, 0x0a5063, 0x5c22a3, 0x35105c];
 
-/// A pull colour at 14% on white: the ground of the front block.
-pub(super) fn pale(hex: u32) -> Color {
-    let mix = |shift: u32| (((hex >> shift) & 0xff) as f32 * 0.14 + 255.0 * 0.86).round() as u32;
-    Color::hex(mix(16) << 16 | mix(8) << 8 | mix(0), 1.0)
-}
+/// 个人实力's seven bands (`radar_core::p13`), a random battle's ground: the pull's without the green,
+const GRADE_GROUND: [u32; 7] = [0xffb3ae, 0xffc58a, 0xfbe36c, 0xd8dee5, 0x8fdef0, 0xd9b8ff, 0xb78bee];
+/// and the text on it.
+const GRADE_T: [u32; 7] = [0x991b1b, 0x853600, 0x5f4800, 0x49535d, 0x0a5063, 0x5c22a3, 0x35105c];
 
 /// 海猴式's division badges, on colours none of which is on the pull scale, so a badge never reads as a pull.
 const DIVC: [u32; 3] = [0xd6336c, 0x495057, 0x3b5bdb];
 /// The user's own row: a pale green ground and a green line round it.
 const ME: Color = Color::hex(0xeef5f1, 1.0);
-/// The block of a sunk player: a grey white text still reads on.
+/// The block of a sunk player while the battle runs: a grey white text still reads on.
 pub(super) const SUNK: Color = Color::hex(0x6b737b, 1.0);
 
 const ROW: f32 = 46.0;
@@ -60,6 +62,11 @@ const SHIP_MIN_BATTLES: f64 = 20.0;
 
 fn lt(l: Option<usize>) -> Color {
     l.map_or(SOFT, |l| Color::hex(LT[l], 1.0))
+}
+
+/// A score in the colour of its level, of the eight.
+pub(super) fn score_color(score: f64) -> Color {
+    lt(level(Some(score), &PR))
 }
 
 /// A division as the roster draws it: its members (indices into the team), its pull and kind, and its 核心.
@@ -179,6 +186,12 @@ impl Column {
         let w = GRID.iter().sum::<f32>() + 2.0 * GAP;
         if self.mirror { self.x + 6.0 + self.middle() + 6.0 } else { self.x + self.w - 6.0 - self.middle() - 6.0 - w }
     }
+    /// Where column `k`'s text ends. Mirrored too, so that the third column is next to the centre figure on both sides
+    /// (issue 15); the text ends at the right on both, for the decimals to line up.
+    fn ends(self, k: usize) -> f32 {
+        let before = if self.mirror { &GRID[k + 1..] } else { &GRID[..k] };
+        self.grid() + before.iter().map(|w| w + GAP).sum::<f32>() + GRID[k] - 5.0
+    }
     /// How far the name's room reaches from the outer edge.
     fn names(self) -> f32 {
         self.w - 6.0 - self.middle() - 6.0 - if self.roomy { GRID.iter().sum::<f32>() + 2.0 * GAP + 6.0 } else { 0.0 }
@@ -218,7 +231,7 @@ fn head(pen: &mut Pen, team: &Team, c: Column, figs: [Option<Fig>; Fig::MOST], y
     let (one, two) = (top + base(15.0, 12.0), top + 15.0 + base(15.0, 12.0));
     let mid = (one + two) / 2.0;
     let g = c.grid();
-    let right = |i: usize| g + GRID[..=i].iter().sum::<f32>() + i as f32 * GAP - 5.0;
+    let right = |k: usize| c.ends(k);
     if c.ranked {
         // 本船 over 联赛 beside the figures, then 场次 | 胜率 | 场均 over 裸经验
         let lab = if mirror { g + GRID.iter().sum::<f32>() + 2.0 * GAP + 6.0 } else { g - 6.0 };
@@ -402,9 +415,9 @@ fn figure(m: &Model, p: &Player, f: Fig) -> Option<(String, Hue)> {
         }
         Fig::Dealt => {
             let d = d?;
-            match est_for(m, p, Some(d)) {
-                Some(est) => (block_est(est), Hue::Plain),
-                None => (dealt(d), band(d)),
+            match m.dealt(p, d) {
+                at @ (Dealt::Exact(_) | Dealt::Floor(_)) => (dealt(at), band(d)),
+                at => (block_wan(at), Hue::Plain),
             }
         }
         Fig::LiveXp => (int(d?.xp), Hue::Plain),
@@ -431,29 +444,22 @@ pub(super) fn did<'a>(m: &'a Model, p: &Player) -> Option<&'a PlayerNow> {
 fn account(p: &Player) -> Option<i64> {
     p.account_id.as_ref()?.parse().ok()
 }
-fn est_for(m: &Model, p: &Player, d: Option<&PlayerNow>) -> Option<i32> {
-    if d.is_some_and(|x| x.exact) {
-        return None;
+/// A player's damage in figures: an estimate with ≈ before it, what was only seen with + after it (the client does not
+/// see every hit), nothing known "—" (user, 2026-12-23: "实值优先，估计加 ≈，未知显示 —，确认的 0 正常显示").
+fn dealt(at: Dealt) -> String {
+    match at {
+        Dealt::Exact(v) => wan(Some(v)),
+        Dealt::Live(v) | Dealt::After(v) => format!("≈{}", wan(Some(v))),
+        Dealt::Floor(v) => wan(Some(v)) + "+",
+        Dealt::Unknown => "—".into(),
     }
-    m.damage_est(account(p)?)
-}
-fn block_est(est: i32) -> String {
-    match crate::lang::now() {
-        Lang::En | Lang::Ja => format!("~{}k", (f64::from(est) / 1000.0).round() as i64),
-        Lang::Zh | Lang::Tw => format!("估{:.1}w", f64::from(est) / 1e4),
-    }
-}
-/// The client does not see every hit: without the real number a player has dealt this much or more.
-fn dealt(d: &PlayerNow) -> String {
-    wan(Some(d.dealt())) + if d.exact { "" } else { "+" }
 }
 
 /// The same on the roster's damage block: 9.9w+ in Chinese (user, 2026-12-17: "xx万显示成xxxw+"); non-Chinese uses 99k+.
-pub(super) fn block_wan(d: &PlayerNow) -> String {
-    let plus = if d.exact { "" } else { "+" };
+pub(super) fn block_wan(at: Dealt) -> String {
     match crate::lang::now() {
-        Lang::En | Lang::Ja => dealt(d),
-        Lang::Zh | Lang::Tw => format!("{:.1}w{plus}", d.dealt() / 1e4),
+        Lang::En | Lang::Ja => dealt(at),
+        Lang::Zh | Lang::Tw => dealt(at).replace(['万', '萬'], "w"),
     }
 }
 
@@ -479,6 +485,12 @@ pub(super) fn pill(pen: &mut Pen, text: &str, band: u8, faint: bool, at: Rect, l
         _ => WHITE,
     };
     pen.text(text, middle, line, Align::Center, (15.0, 600, ink));
+}
+
+/// Whether the damage block of a `dead` player is `SUNK`: only while the battle runs, once it is over the block goes by
+/// his showing again (user, 2026-12-23: "直接恢复颜色"). The history has the battle being played too: not over yet.
+pub(super) fn greyed(m: &Model, dead: bool) -> bool {
+    dead && !m.ended && (m.past.is_none() || m.playing)
 }
 
 /// The league's metal: gold, silver, bronze.
@@ -517,32 +529,66 @@ fn rated_pull(m: &Model, p: &Player) -> Option<f64> {
     pull(m, p).filter(|_| rated).map(|v| (v * 10.0).round() / 10.0)
 }
 
-/// Whether `p` qualifies for 大佬 / 神佬 / 超级大佬, matching the roster's pull-based tag rule.
-pub(super) fn is_boss(m: &Model, p: &Player) -> bool {
-    p.flags.super_boss || rated_pull(m, p).is_some_and(|x| x >= PULL[5])
+/// A random battle grades each player by 个人实力 (`Player::p13`, 2026-12-22); the other modes, on which that was never
+/// checked, stay by the pull.
+pub(super) fn random(m: &Model) -> bool {
+    m.random()
 }
 
-/// Whether `p` qualifies for 团队短板, matching the roster's pull-based tag rule.
+/// The front block of a row: its ground and its ink.
+fn ground(m: &Model, p: &Player) -> Option<(u32, u32)> {
+    if random(m) {
+        let band = p.p13?.band.min(6);
+        return Some((GRADE_GROUND[band], GRADE_T[band]));
+    }
+    let l = level(Some(pull(m, p)?), &PULL).unwrap_or(3);
+    Some((PULL_GROUND[l], PULL_T[l]))
+}
+
+/// The strength mark of 个人实力; never on the user himself (2026-12-17, "不给自己标").
+fn graded(p: &Player) -> Option<Tag> {
+    p.p13.filter(|_| !p.is_self)?.tag
+}
+
+/// 大佬 of a random battle, the purple band (user, 2026-12-24: "很强--》大佬 顶尖--》神佬"). `p13.rs` keeps to its spec and
+/// marks only the band above, so this one is told here, on the same terms.
+fn purple(p: &Player) -> bool {
+    !p.is_self && !p.flags.novice && p.p13.is_some_and(|c| c.band == 5) && p.overall.as_ref().is_some_and(|o| o.battles >= 300.0)
+}
+
+/// Whether `p` qualifies for 大佬 / 神佬 / 超级大佬, matching the roster's tags.
+pub(super) fn is_boss(m: &Model, p: &Player) -> bool {
+    let strong = if random(m) { graded(p) == Some(Tag::Boss) || purple(p) } else { rated_pull(m, p).is_some_and(|x| x >= PULL[5]) };
+    p.status != "hidden" && (p.flags.super_boss || strong)
+}
+
+/// Whether `p` is a 团队短板: in a random battle the red band. The core marks the orange one above it too, which goes
+/// unsaid (user, 2026-12-24: "历史表现偏低不要显示了").
 pub(super) fn is_weak(m: &Model, p: &Player) -> bool {
+    if random(m) {
+        return graded(p) == Some(Tag::LowHistory) && p.p13.is_some_and(|c| c.band == 0);
+    }
     !p.flags.novice && rated_pull(m, p).is_some_and(|x| x < PULL[0])
 }
 
 /// The marks after a ship's name (AGENTS.md 「标记」): text, colour, tip. `core` = his division's 核心; `alone` = he
 /// is known to sail alone, the one time a 车队组件 is marked (user, 2026-12-17: "在单野出现时标记为车队组件").
 fn tags(m: &Model, p: &Player, core: bool, alone: bool) -> Vec<(&'static str, Color, &'static str)> {
+    if p.status == "hidden" { return Vec::new(); }
     let f = &p.flags;
-    let p_pull = rated_pull(m, p);
+    let random = random(m);
+    let boss = !f.super_boss && is_boss(m, p);
+    let legend = if random { graded(p) == Some(Tag::Boss) } else { rated_pull(m, p).is_some_and(|x| x >= PULL[6]) };
     [
         (core, "核心", EVEN, "tag_core"),
         (f.super_boss, "超级大佬", BOSS, "tag_super_boss"),
-        (!f.super_boss && p_pull.is_some_and(|x| x >= PULL[6]), "神佬", LEGEND, "tag_legend"),
-        (!f.super_boss && p_pull.is_some_and(|x| (PULL[5]..PULL[6]).contains(&x)), "大佬", BOSS, "tag_boss"),
+        (boss && legend, "神佬", LEGEND, if random { "tag_p13_legend" } else { "tag_legend" }),
+        (boss && !legend, "大佬", BOSS, if random { "tag_p13_boss" } else { "tag_boss" }),
         (f.reroll, "转生", GOOD, "tag_reroll"),
         (f.novice, "新手", WARN, "tag_novice"),
         (f.low_tier_monster, "低级炸鱼怪", WARN, "tag_monster"),
         (f.afk_bot, "脚本", WARN, "tag_script"),
-        // never on the user himself (2026-12-17, "不给自己标")
-        (is_weak(m, p), "团队短板", WARN, "tag_worse"),
+        (is_weak(m, p), "团队短板", WARN, if random { "tag_p13_worst" } else { "tag_worse" }),
         (f.division_carried && alone, "车队组件", THEM, "tag_carried"),
     ]
     .into_iter()
@@ -556,17 +602,17 @@ pub(super) fn tags_in(m: &Model, p: &Player) -> Vec<&'static str> {
     tags(m, p, false, alone(m, p)).into_iter().map(|t| t.0).collect()
 }
 
-/// Who keeps both lines in the 自定义 roster: the user, anyone with a mark after his ship, anyone whose pull is in a
-/// dark band (±4 and more), anyone the user has noted (玩家备注).
+/// Who keeps both lines in the 自定义 roster: the user, anyone with a mark after his ship, anyone whose pull is ±4 and
+/// more, anyone the user has noted (玩家备注).
 fn key(m: &Model, p: &Player, core: bool, noted: bool) -> bool {
     p.is_self || noted || !tags(m, p, core, alone(m, p)).is_empty() || pull(m, p).is_some_and(|x| x.abs() >= PULL[1].abs())
 }
 
 /// One player on two lines: tier, ship and marks over his name; the picked figures; the centre figure. The enemy's half
-/// is mirrored, the figures are not. In the 自定义 roster a player who is not `key` gets one line: tier, ship, name and
+/// is mirrored, the figures' columns too (`Column::ends`). In the 自定义 roster a player who is not `key` gets one line: tier, ship, name and
 /// the centre figure. `chip`: divisions apart, his division's number, colour and kind. Returns the bottom.
 #[allow(clippy::too_many_arguments)]
-fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: usize, c: Column, core: bool, chip: Option<(usize, Color, Option<&'static str>)>, top: f32) -> f32 {
+fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>, p: &Player, i: usize, c: Column, core: bool, chip: Option<(usize, Color, Option<&'static str>)>, top: f32) -> f32 {
     let did = did(m, p);
     let dead = matches!(weight(m, p), Some(None)) || did.is_some_and(|d| d.sunk.is_some());
     let or_dead = |color| if dead { DEAD } else { color };
@@ -581,22 +627,31 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
     }
     pen.hit(cell, Hit::Player(c.enemy, i));
     pen.tip(cell, "roster");
+    // the one tracked in 胜率解读
+    if v.pin.is_some() && account(p).is_some_and(|a| why::seat_of(m, a) == v.pin) {
+        why::ring(pen, cell);
+    }
     let y = top + if short { 3.0 } else { 5.0 };
     let (one, two) = (y + base(20.0, 15.0), y + 20.0 + base(17.0, 13.0));
 
-    // tier, ship and name one block on the pale of his pull, the tier and the name in its dark (A 主次, user
-    // 2026-12-17: "前面需要整体染色"; "染色块淡点"; "色块不加框线")
+    // tier, ship and name one block on the ground of his grade, the tier and the name in its dark (A 主次, user
+    // 2026-12-17: "前面需要整体染色"; "色块不加框线"); a sunk player's fades
     let reach = if short { c.w - 6.0 - c.middle() - 6.0 } else { c.names() };
-    let pull_band = pull(m, p).map(|pl| level(Some(pl), &PULL).unwrap_or(3));
-    let dark = |l: usize| or_dead(Color::hex(PULL_T[l], 1.0));
-    if let Some(l) = pull_band {
+    let ground = ground(m, p);
+    let dark = |ink: u32| or_dead(Color::hex(ink, 1.0));
+    if let Some((color, ..)) = ground {
         let r = Rect::new(if c.mirror { c.place(reach) } else { c.place(2.0) }, top + 3.0, reach - 2.0, h - 6.0);
-        pen.fill(r.x, r.y, r.w, r.h, 6.0, Color { a: if dead { 0.75 } else { 1.0 }, ..pale(PULL_COLORS[l]) });
+        pen.fill(r.x, r.y, r.w, r.h, 6.0, Color::hex(color, if dead { 0.4 } else { 1.0 }));
+        // anywhere on the block but a mark, which has its own (user, 2026-12-22: "把指针移到名字染色那附近的时候显示实力分")
+        if let Some(card) = p.p13.filter(|_| random(m)) {
+            let said = format!("实力分 {}，底色按它分档。刻度和 PR 一样，但不是 PR：看账号和这艘船的历史战绩，不看击杀。", int(Some(card.on_pr())));
+            pen.say(r, "p13", Words::Text(said), false, 0.0);
+        }
     }
     let tier = roman(p.ship.tier);
-    let tier_ink = pull_band.map_or((12.0, 600, or_dead(TIER)), |l| (13.0, 700, dark(l)));
+    let tier_ink = ground.map_or((12.0, 600, or_dead(TIER)), |g| (13.0, 700, dark(g.1)));
     pen.text(tier, c.place(6.0 + TIER_W / 2.0), top + (h - 20.0) / 2.0 + base(20.0, tier_ink.0), Align::Center, tier_ink);
-    if pull_band.is_some() {
+    if ground.is_some() && !random(m) {
         pen.tip(Rect::new(if c.mirror { c.place(6.0 + TIER_W) } else { c.place(6.0) }, top, TIER_W, h), "pull");
     }
 
@@ -625,8 +680,13 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
     if !short && let Some((_, color, Some(kind @ ("大佬车" | "玩具车")))) = chip {
         all.push((kind, color, "division"));
     }
-    for m in all {
-        let w = chip_w(pen, m.0) + 5.0;
+    for mut m in all {
+        let mut w = chip_w(pen, m.0) + 5.0;
+        // "Super Unicum", 神佬 in English, has no room at 1060 on either line: "Super" does
+        if m.0 == "神佬" && keep + marked + w > names && 30.0 + moved + w > names {
+            m.0 = "顶尖";
+            w = chip_w(pen, m.0) + 5.0;
+        }
         if keep + marked + w <= names {
             marked += w;
             marks.push(m);
@@ -636,7 +696,7 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
         }
     }
     let room = if short { names * 0.55 } else { names - marked };
-    let ship = ellipsis(pen.measure, p.ship_name(pen.zh), room, Style::face(()), ink.0, ink.1);
+    let ship = ellipsis(pen.measure, p.ship_name(pen.zh), room, Style::face(Font::Ui), ink.0, ink.1);
     let from = 6.0 + TIER_W + 6.0;
     pen.styled(&ship, c.place(from), one, c.outer(), ink, TextStyle { strike: dead, ..Default::default() });
     // a mark `at` from the outer edge, its top at `ty`, solid in its colour with white text so it stands off the pale
@@ -654,7 +714,7 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
         at = put(pen, at, y + 2.5, m);
     }
     let name = p.shown_name();
-    let name_ink = pull_band.map_or((13.0, 400, or_dead(MUTE)), |l| (13.0, 600, dark(l)));
+    let name_ink = ground.map_or((13.0, 400, or_dead(MUTE)), |g| (13.0, 600, dark(g.1)));
     if short {
         let shipped = pen.width(&ship, ink) + 8.0;
         pen.cut(&name, c.place(from + shipped), one, names - shipped, c.outer(), name_ink);
@@ -668,8 +728,7 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
 
     // the six figures: the ship's over the account's
     if c.roomy && !short {
-        let g = c.grid();
-        let right = |k: usize| g + GRID[..=k].iter().sum::<f32>() + k as f32 * GAP - 5.0;
+        let right = |k: usize| c.ends(k);
         let plain = |size: f32, color| (size, 500, or_dead(color));
         let colored = |size: f32, l: Option<usize>| (size, 600, or_dead(lt(l)));
         let dash = |pen: &mut Pen, k: usize, line: f32, size: f32| pen.text("–", right(k), line, Align::Right, plain(size, SOFT));
@@ -703,14 +762,7 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
                     }
                 }
                 pen.text(&int(eq.xp.or(r.rank.avg(r.rank.xp))), right(2), two, Align::Right, plain(13.0, LABEL));
-                pen.tip(Rect::new(right(0) - GRID[0], y, GRID.iter().sum::<f32>() + 2.0 * GAP, 40.0), "ranked_row");
-            }
-            // a hidden profile the local table has seen: what it saw, where his figures would be
-            (None, _) if p.seen_text(true).is_some_and(|t| !t.starts_with('约')) => {
-                let text = p.seen_text(true).unwrap_or_default();
-                let ink = (13.0, 400, or_dead(MUTE));
-                let tw = pen.ell(&text, right(2), one, GRID.iter().sum::<f32>(), Align::Right, ink);
-                pen.tip(Rect::new(right(2) - tw, y, tw, 20.0), "seen");
+                pen.tip(Rect::new(c.grid() - 5.0, y, GRID.iter().sum::<f32>() + 2.0 * GAP, 40.0), "ranked_row");
             }
             // the heads say 本船 / 联赛: random numbers under them would read as ranked ones
             (_, _) if c.ranked => {
@@ -757,18 +809,12 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
     let big_size = if short { 16.0 } else { 19.0 };
     let alone = top + (h - 22.0) / 2.0 + base(22.0, big_size);
     let quiet = |text: &str| Some((text.to_string(), (15.0, 400, MUTE)));
-    let mut is_seen = false;
+    let guess = p.estimate.filter(|_| p.status == "hidden");
     let score = match p.status.as_str() {
         "bot" => quiet("人机"),
         _ if p.waits("stats") => None, // a spinner
-        // the estimated PR stands where a score would; the longer 见n局 line goes by the figures
-        "hidden" => match p.seen_text(true).filter(|t| t.starts_with('约')) {
-            Some(text) => {
-                is_seen = true;
-                Some((text, (15.0, 400, MUTE)))
-            }
-            None => quiet("隐藏"),
-        },
+        // the estimated PR stands where a score would, in grey: it is no score looked up
+        "hidden" => quiet(&guess.map_or("隐藏".into(), |g| g.short())),
         "not-found" => quiet("未找到"),
         "unavailable" => quiet("失败"),
         _ => p.score.map_or_else(|| quiet("–"), |s| Some((int(Some(s)), (big_size, 700, lt(level(Some(s), &PR)))))),
@@ -780,25 +826,26 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
             let at = Rect::new(if c.mirror { mx } else { mx - w }, if short { top + (h - ph) / 2.0 } else { y }, w, ph);
             let line = at.y + base(ph, 15.0);
             let middle = at.x + w / 2.0;
+            let grey = greyed(m, dead);
             if d.blame.is_some() {
-                pen.fill(at.x, at.y, w, ph, 4.0, if dead { SUNK } else { THEM });
+                pen.fill(at.x, at.y, w, ph, 4.0, if grey { SUNK } else { THEM });
                 pen.text("战犯", middle, line, Align::Center, (15.0, 600, WHITE));
                 pen.tip(at, "blame");
-            } else if let Some(est) = est_for(m, p, Some(d)) {
-                let text = block_est(est);
-                pen.fill(at.x, at.y, w, ph, 4.0, if dead { SUNK } else { DIVIDER });
-                pen.text(&text, middle, line, Align::Center, (15.0, 600, if dead { WHITE } else { INK }));
-                pen.tip(at, "due_est");
+            } else if let est @ (Dealt::Live(_) | Dealt::After(_) | Dealt::Unknown) = m.dealt(p, d) {
+                let known = est != Dealt::Unknown;
+                pen.fill(at.x, at.y, w, ph, 4.0, if grey { SUNK } else { DIVIDER });
+                pen.text(&block_wan(est), middle, line, Align::Center, (15.0, 600, if grey { WHITE } else if known { INK } else { SOFT }));
+                pen.tip(at, if known { "due_est" } else { "due" });
             } else {
-                let text = block_wan(d);
+                let text = block_wan(m.dealt(p, d));
                 // [our, their] players' damage is short by what their victims lost without a name on it
                 let faint = !d.exact && m.named.get(usize::from(c.enemy)).copied().flatten().is_some_and(|n| n < FAINT);
-                match d.band.filter(|_| !dead) {
+                match d.band.filter(|_| !grey) {
                     Some(b) if (b as usize) <= BANDS.len() => pill(pen, &text, b, faint, at, line),
                     // sunk, or no yardstick for him yet: grey
                     _ => {
-                        pen.fill(at.x, at.y, w, ph, 4.0, if dead { SUNK } else { DIVIDER });
-                        pen.text(&text, middle, line, Align::Center, (15.0, 600, if dead { WHITE } else { SOFT }));
+                        pen.fill(at.x, at.y, w, ph, 4.0, if grey { SUNK } else { DIVIDER });
+                        pen.text(&text, middle, line, Align::Center, (15.0, 600, if grey { WHITE } else { SOFT }));
                     }
                 }
                 pen.tip(at, "due");
@@ -806,30 +853,32 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<&Note>, p: &Player, i: 
             // a size up from 11, and in its colour when he is sunk too: the score still says who he was
             if let Some((text, (_, _, color))) = score.as_ref().filter(|_| !short) {
                 pen.text(text, middle, y + ph + 1.0 + base(14.0, 12.0), Align::Center, (12.0, 600, *color));
+                if guess.is_some() {
+                    pen.tip(Rect::new(at.x, y + ph, w, 16.0), "estimate");
+                }
             }
         }
         None => match score {
             Some((text, ink)) => {
                 let ink = (ink.0, ink.1, or_dead(ink.2));
                 // a score is never cut: it may lean past the column into the gap beside it
-                let tw = if is_seen || p.score.is_some() && p.status == "ready" {
+                if p.score.is_some() && p.status == "ready" || guess.is_some() {
                     pen.text(&text, mx, alone, malign, ink);
-                    pen.width(&text, ink)
                 } else {
-                    pen.ell(&text, mx, alone, w, malign, ink)
-                };
-                if is_seen {
-                    pen.tip(Rect::new(if c.mirror { mx } else { mx - tw }, y, tw, h - 10.0), "seen");
+                    pen.ell(&text, mx, alone, w, malign, ink);
+                }
+                if guess.is_some() {
+                    pen.tip(Rect::new(if c.mirror { mx } else { mx - w }, top, w, h), "estimate");
                 }
             }
             None => pen.spin(if c.mirror { mx } else { mx - 13.0 }, alone),
         },
     }
-    if let Some(n) = note {
+    if let Some((n, tag)) = note {
         // 小本本's sticker on the tier's outer top corner, moved inwards past a 海猴式 division chip
         let inward = if chip.is_some() { 14.0 } else { 0.0 };
         let slot = Rect::new(if c.mirror { c.place(6.0 + TIER_W) - inward } else { c.place(6.0) + inward }, y + 1.0, TIER_W, 18.0);
-        sticker(pen, n, slot, c.mirror);
+        sticker(pen, n, tag, slot, c.mirror);
     }
     top + h
 }
@@ -940,9 +989,18 @@ fn build_sections(m: &Model, b: &Battle, p: &Player, prefs: Prefs) -> Vec<Detail
     }
     if let Some(d) = did(m, p) {
         let band_color = d.band.and_then(|b| BT.get(usize::from(b)).or(BT.last())).map_or(INK, |&h| Color::hex(h, 1.0));
-        battle_cells.push(DetailCell { name: "本局伤害".into(), value: Some(dealt(d)), color: band_color, tip: "detail_battle", inflated: false });
-        if let Some(est) = est_for(m, p, Some(d)) {
-            battle_cells.push(plain("实时估算", wan(Some(f64::from(est))), "due_est"));
+        let at = m.dealt(p, d);
+        // beside an estimate, what was seen of him
+        let seen = match at {
+            Dealt::Live(_) | Dealt::After(_) if d.dealt() > 0.0 => Dealt::Floor(d.dealt()),
+            Dealt::Live(_) | Dealt::After(_) => Dealt::Unknown,
+            at => at,
+        };
+        battle_cells.push(DetailCell { name: "本局伤害".into(), value: Some(dealt(seen)), color: band_color, tip: "detail_battle", inflated: false });
+        match at {
+            Dealt::Live(_) => battle_cells.push(plain("实时估算", dealt(at), "due_est")),
+            Dealt::After(_) => battle_cells.push(plain("战后估算", dealt(at), "due_est")),
+            _ => {}
         }
         if d.due.is_some() {
             battle_cells.push(plain(if p.status == "hidden" { "按同船平均" } else { "按他平时" }, wan(d.due), "due"));
@@ -1177,16 +1235,9 @@ fn detail(pen: &mut Pen, m: &Model, b: &Battle, p: &Player, v: &View, notes: Opt
     let prefs = v.prefs;
     let sections = build_sections(m, b, p, prefs);
     let per = if width >= ROOMY { 3 } else { 2 };
-    let mut seen_tip = false;
     let why: Option<String> = p.error.clone().or_else(|| match p.status.as_str() {
         _ if p.overall.is_some() || p.waits("stats") => None,
-        "hidden" => Some(match p.seen_text(false) {
-            Some(s) => {
-                seen_tip = true;
-                format!("隐藏战绩 · {s}")
-            }
-            None => "隐藏战绩".into(),
-        }),
+        "hidden" => Some(p.estimate.map_or("隐藏战绩".into(), |g| g.long())),
         "not-found" => Some("未找到玩家".into()),
         "bot" => Some("人机".into()),
         "unavailable" => Some("读取失败".into()),
@@ -1220,8 +1271,8 @@ fn detail(pen: &mut Pen, m: &Model, b: &Battle, p: &Player, v: &View, notes: Opt
     y += 28.0;
     if let Some(why) = why {
         let w = pen.ell(&why, x, y + base(22.0, 15.0), width - 24.0, Align::Left, (15.0, 400, MUTE));
-        if seen_tip {
-            pen.tip(Rect::new(x, y, w, 22.0), "seen");
+        if p.estimate.is_some() {
+            pen.tip(Rect::new(x, y, w, 22.0), "estimate");
         }
         y += 26.0;
     }
@@ -1272,17 +1323,21 @@ fn detail(pen: &mut Pen, m: &Model, b: &Battle, p: &Player, v: &View, notes: Opt
     top + height
 }
 
-fn note_of<'a>(notes: Option<&'a Notes>, p: &Player) -> Option<&'a Note> {
-    notes?.get(p.account_id.as_deref()?)
+/// What 小本本 has on him, and the tag his sticker says.
+fn note_of<'a>(notes: Option<&'a Notes>, p: &Player) -> Option<(&'a Note, Option<&'a str>)> {
+    let notes = notes?;
+    let n = notes.get(p.account_id.as_deref()?)?;
+    Some((n, notes.top_tag(n)))
 }
 
-/// 小本本's sticker: his first tag (and how many more), or 本本 n for lines alone, on the outer top corner of the tier
+/// 小本本's sticker: `tag`, the one of his offered first (and how many more), or 本本 n for lines alone, on the outer top
+/// corner of the tier
 /// slot, floating over the edge of the row and outside its layout (user, 2026-12-17: "默认挂在等级两侧上浮动，不需要遵循框架").
 /// Its tip has his tags and newest three lines.
 /// shortcut: the tip goes through `lang::t` as every tip does, so outside Chinese a note can lose a phrase to the
 /// table; give `Words` a kind that is drawn as it is if that is seen.
-fn sticker(pen: &mut Pen, n: &Note, slot: Rect, enemy: bool) {
-    let mut text = n.tags.first().map_or_else(|| format!("{} {}", crate::lang::t("本本"), n.lines.len()), |t| notebook::tag_text(t));
+fn sticker(pen: &mut Pen, n: &Note, tag: Option<&str>, slot: Rect, enemy: bool) {
+    let mut text = tag.map_or_else(|| format!("{} {}", crate::lang::t("本本"), n.lines.len()), notebook::tag_text);
     if n.tags.len() > 1 {
         text += &format!("+{}", n.tags.len() - 1);
     }
@@ -1302,15 +1357,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_dark_of_each_pull_reads_on_its_pale_block() {
+    fn the_dark_of_each_band_reads_on_its_ground() {
         let lum = |c: Color| {
             let f = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
             0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
         };
-        for (&ground, &text) in PULL_COLORS.iter().zip(&PULL_T) {
-            let (a, b) = (lum(pale(ground)), lum(Color::hex(text, 1.0)));
+        for (&ground, &text) in PULL_GROUND.iter().zip(&PULL_T).chain(GRADE_GROUND.iter().zip(&GRADE_T)) {
+            let (a, b) = (lum(Color::hex(ground, 1.0)), lum(Color::hex(text, 1.0)));
             let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-            assert!(ratio >= 4.5, "{text:06x} on the pale of {ground:06x}: {ratio:.2}");
+            assert!(ratio >= 4.5, "{text:06x} on {ground:06x}: {ratio:.2}");
         }
     }
 
@@ -1322,18 +1377,17 @@ mod tests {
     }
 
     #[test]
-    fn block_est_uses_k_for_en_and_ja_and_w_for_zh_and_tw() {
+    fn block_wan_says_how_well_it_is_known() {
         let _guard = LangReset(crate::lang::now());
-        for (lang, cases) in [
-            (Lang::Ja, [(32_000, "~32k"), (123_400, "~123k"), (300_000, "~300k")]),
-            (Lang::En, [(32_000, "~32k"), (123_400, "~123k"), (300_000, "~300k")]),
-            (Lang::Zh, [(32_000, "估3.2w"), (123_400, "估12.3w"), (300_000, "估30.0w")]),
-            (Lang::Tw, [(32_000, "估3.2w"), (123_400, "估12.3w"), (300_000, "估30.0w")]),
+        let all = [Dealt::Live(32_000.0), Dealt::After(300_000.0), Dealt::Floor(5_000.0), Dealt::Exact(0.0), Dealt::Unknown];
+        for (lang, want) in [
+            (Lang::Ja, ["≈32k", "≈300k", "5k+", "0k", "—"]),
+            (Lang::En, ["≈32k", "≈300k", "5k+", "0k", "—"]),
+            (Lang::Zh, ["≈3.2w", "≈30.0w", "0.5w+", "0.0w", "—"]),
+            (Lang::Tw, ["≈3.2w", "≈30.0w", "0.5w+", "0.0w", "—"]),
         ] {
             crate::lang::set(lang);
-            for (est, want) in cases {
-                assert_eq!(block_est(est), want, "{lang:?} est={est}");
-            }
+            assert_eq!(all.map(block_wan), want, "{lang:?}");
         }
     }
 
@@ -1350,20 +1404,22 @@ mod tests {
             active: true,
             lib_id: "test".into(),
             p: Some(0.55),
+            display_p: Some(0.55),
             opening: Some(0.52),
             five: None,
             has_credit: true,
             curve: vec![],
             damage_est: vec![(200, 300_000)],
             d19_stop: None,
+            ..Default::default()
         });
         let enemy = m.battle.as_ref().unwrap().enemies.players[0].clone();
         let figs = [Some(Fig::Dealt), Some(Fig::Dealt), Some(Fig::LiveXp), Some(Fig::Dealt), None, None];
 
-        for (lang, want) in [(Lang::Zh, "估30.0w"), (Lang::Tw, "估30.0w"), (Lang::En, "~300k"), (Lang::Ja, "~300k")] {
+        for (lang, want) in [(Lang::Zh, "≈30.0w"), (Lang::Tw, "≈30.0w"), (Lang::En, "≈300k"), (Lang::Ja, "≈300k")] {
             crate::lang::set(lang);
             let got = figure(&m, &enemy, Fig::Dealt).expect("Fig::Dealt");
-            assert_eq!(got.0, want, "{lang:?} Fig::Dealt must use compact block_est");
+            assert_eq!(got.0, want, "{lang:?} Fig::Dealt must be compact");
             assert!(matches!(got.1, Hue::Plain));
 
             let v = View {
@@ -1381,7 +1437,7 @@ mod tests {
                 .filter(|i| i.id.0 == "e0")
                 .filter_map(|i| match &i.kind {
                     Kind::Text { text, x, size, weight, align: Align::Right, .. } if text == want => {
-                        let w = super::super::shots::Approx.width(text, Style::face(()), *size, *weight);
+                        let w = super::super::shots::Approx.width(text, Style::face(Font::Ui), *size, *weight);
                         Some((text.as_str(), *x, w, *size))
                     }
                     _ => None,
@@ -1392,28 +1448,29 @@ mod tests {
             for &(_, _, w, size) in &hits {
                 assert!(w <= GRID[1], "{lang:?} size={size}: '{want}' width {w} exceeds max column");
             }
-            // Slot 0 and slot 3 share column 0's right x and must fit within GRID[0] = 48.0 without clipping.
-            let min_x = hits.iter().map(|h| h.1).fold(f32::INFINITY, f32::min);
-            let col0: Vec<_> = hits.iter().filter(|h| (h.1 - min_x).abs() < 0.5).collect();
-            let col1: Vec<_> = hits.iter().filter(|h| (h.1 - min_x).abs() >= 0.5).collect();
+            // Slot 0 and slot 3 share column 0's right x, the outermost on their side, and must fit within GRID[0] = 48.0
+            // without clipping.
+            let max_x = hits.iter().map(|h| h.1).fold(f32::NEG_INFINITY, f32::max);
+            let col0: Vec<_> = hits.iter().filter(|h| (h.1 - max_x).abs() < 0.5).collect();
+            let col1: Vec<_> = hits.iter().filter(|h| (h.1 - max_x).abs() >= 0.5).collect();
             assert_eq!((col0.len(), col1.len()), (2, 1), "{lang:?}: {hits:?}");
             for h in &col0 {
                 assert!(h.2 <= GRID[0], "{lang:?}: '{want}' width {} exceeds GRID[0]={}", h.2, GRID[0]);
             }
-            assert!(col1[0].1 - col1[0].2 >= col0[0].1 + GAP - 0.1, "{lang:?}: col1 overlaps col0: {hits:?}");
+            assert!(col0.iter().all(|h| h.1 - h.2 >= col1[0].1 + GAP - 0.1), "{lang:?}: col0 overlaps col1: {hits:?}");
         }
     }
 
     #[test]
     fn localized_help_weak_link_threshold_matches_pull_constant() {
         let cut = (-PULL[0]).round() as i64;
-        let files: [(&str, &str, &str); 4] = [
-            ("help.json", include_str!("../../assets/help.json"), "团队短板"),
-            ("help-en.json", include_str!("../../assets/help-en.json"), "Weak Link"),
-            ("help-ja.json", include_str!("../../assets/help-ja.json"), "チームの穴"),
-            ("help-tw.json", include_str!("../../assets/help-tw.json"), "團隊短板"),
+        let files: [(&str, &str, [&str; 3]); 4] = [
+            ("help.json", include_str!("../../assets/help.json"), ["团队短板", "大佬", "神佬"]),
+            ("help-en.json", include_str!("../../assets/help-en.json"), ["Weak Link", "Unicum", "Super Unicum (strength)"]),
+            ("help-ja.json", include_str!("../../assets/help-ja.json"), ["チームの穴", "ユニカム", "スパユニ"]),
+            ("help-tw.json", include_str!("../../assets/help-tw.json"), ["團隊短板", "紫表", "頂尖紫表"]),
         ];
-        for (name, raw, label) in files {
+        for (name, raw, [label, boss, legend]) in files {
             let faq: Vec<super::super::help::Qa> = serde_json::from_str(raw).unwrap_or_else(|e| panic!("{name}: invalid JSON: {e}"));
             let row_prefix = format!("| {label} |");
             let line = faq[5]
@@ -1421,9 +1478,137 @@ mod tests {
                 .lines()
                 .find(|l| l.starts_with(&row_prefix))
                 .unwrap_or_else(|| panic!("{name}: FAQ[5] missing '{row_prefix}' row"));
+            // the three of a random battle go by the band and the account's battles, not by a pull
+            for mark in [label, boss, legend] {
+                assert!(faq[5].a.lines().any(|l| l.starts_with(&format!("| {mark} |")) && l.contains("300")), "{name}: {mark}");
+            }
             let has_cut = line.contains(&format!("-{cut}")) || line.contains(&format!("−{cut}"));
             assert!(has_cut, "{name}: Weak Link row should reference -{cut}: {line}");
             assert!(!line.contains("-6") && !line.contains("−6"), "{name}: stale -6 threshold in Weak Link row: {line}");
         }
+    }
+
+    /// What is painted of the damage block in the row of `Hit::Player(enemy, i)`.
+    fn block(p: &Page, enemy: bool, i: usize) -> Vec<Kind<Style>> {
+        let row = p.hits.iter().find(|h| h.1 == Hit::Player(enemy, i)).unwrap().0;
+        let at = p.tips.iter().find(|(r, k)| matches!(*k, "due" | "due_est" | "blame") && row.contains(r.x + 1.0, r.y + 1.0)).unwrap().0;
+        let kinds = p.scene.items.iter().map(|i| &i.kind).filter(|k| match k {
+            Kind::Fill { rect, .. } | Kind::Image { rect, .. } => *rect == at,
+            Kind::Text { x, y, size, .. } => *size == 15.0 && at.contains(*x, *y + 8.0),
+            _ => false,
+        });
+        kinds.cloned().collect()
+    }
+
+    /// User, 2026-12-23: "直接恢复颜色", of the battles that are over; while one runs a sunk player's block stays grey.
+    #[test]
+    fn a_sunk_players_block_gets_its_colour_back_once_the_battle_is_over() {
+        use crate::view::tests::{fixture, play, Flat};
+        let mut m = Model { battle: Some(fixture()), ..Default::default() };
+        play(&mut m);
+        let b = m.battle.as_ref().unwrap();
+        // a band, the picture of the top one, no band, 战犯; an enemy whose colour is only a guess
+        let seats: Vec<(bool, usize, i64)> = [(false, 0), (false, 1), (false, 2), (false, 3), (true, 0)]
+            .into_iter()
+            .map(|(e, i)| (e, i, account(&if e { &b.enemies } else { &b.allies }.players[i]).unwrap()))
+            .collect();
+        let now = |n: usize, band, blame, exact| PlayerNow { account: seats[n].2, damage: 50_000.0, exact, band, blame, ..Default::default() };
+        let alive = vec![
+            now(0, Some(3), None, true),
+            now(1, Some(7), None, true),
+            now(2, None, None, true),
+            now(3, Some(0), Some((500.0, 60_000.0)), true),
+            now(4, Some(4), None, false),
+        ];
+        let sunk: Vec<_> = alive.iter().map(|d| PlayerNow { sunk: Some(200.0), ..d.clone() }).collect();
+        m.named = vec![Some(1.0), Some(0.0)];
+        let grey = |k: &[Kind<Style>]| k.iter().any(|k| matches!(k, Kind::Fill { color, .. } if *color == SUNK));
+        let mut past = Model { battle: m.battle.clone(), past: Some((None, Some(600.0))), named: m.named.clone(), ..Default::default() };
+        // 海猴式 and 自定义, whose lesser players have one line
+        for ape in [true, false] {
+            let v = View { tab: Tab::Roster, size: (1060.0, 1500.0), prefs: Prefs { ape, ..Default::default() }, ..Default::default() };
+            let page = |m: &Model| super::super::page(m, &Lists::default(), &v, &Flat);
+            (m.ended, m.did) = (false, sunk.clone());
+            let p = page(&m);
+            for &(e, i, _) in &seats {
+                assert!(grey(&block(&p, e, i)), "running, ape {ape}, {e} {i}: {:?}", block(&p, e, i));
+            }
+            m.ended = true;
+            for (state, m) in [("just ended", &mut m), ("history", &mut past)] {
+                m.did.clone_from(&alive);
+                let with = page(m);
+                m.did.clone_from(&sunk);
+                let p = page(m);
+                for &(e, i, _) in &seats {
+                    let got = block(&p, e, i);
+                    assert!(got.len() >= 2 && !grey(&got), "{state}, ape {ape}, {e} {i}: {got:?}");
+                    assert_eq!(got, block(&with, e, i), "{state}, ape {ape}, {e} {i}");
+                }
+                assert!(block(&p, false, 3).iter().any(|k| matches!(k, Kind::Fill { color, .. } if *color == THEM)), "{state}: 战犯 on red");
+                // the row still says who sank
+                let struck = p.scene.items.iter().filter(|i| matches!(i.kind, Kind::Styled { style, color, .. } if style.strike && color == DEAD)).count();
+                assert_eq!(struck, seats.len(), "{state}, ape {ape}");
+            }
+        }
+    }
+
+    /// Both teams' columns run alike outwards from the centre line, each figure under its head (issue 15).
+    #[test]
+    fn the_figures_are_mirrored_about_the_centre_line() {
+        let mut b = super::super::tests::fixture();
+        // the same man on both sides
+        let line = RankLine { battles: 100.0, wins: 55.0, damage: 6e6, xp: 1.4e5 };
+        b.allies.players[0].ranked = Some(Ranked {
+            solo: line,
+            rank: line,
+            ship: Some(RankBlend { win_rate: 52.0, damage: 61_000.0, xp: 1500.0, rank_battles: 8.0, solo_battles: 20.0 }),
+            league: Some(League { league: 1, battles: 120.0, wins: 65.0 }),
+            seasons: vec![],
+            eq: Some(RankEquiv { win_rate: Some(53.0), pr: Some(1450.0), score: Some(1500.0), ship_win_rate: Some(51.5), xp: Some(1100.0) }),
+        });
+        b.enemies.players[0] = Player { account_id: b.enemies.players[0].account_id.clone(), is_self: false, ..b.allies.players[0].clone() };
+        let before = Model { battle: Some(b.clone()), ..Default::default() };
+        let live = Model { battle: Some(b.clone()), did: vec![PlayerNow::default()], ..Default::default() };
+        let ranked = Model { battle: Some(Battle { mode: "ranked".into(), ..b }), ..Default::default() };
+        let random = ["船场次", "船胜率", "船场均"];
+        for (m, heads, middle) in [(before, random, "评分"), (live, random, "本局"), (ranked, ["场次", "胜率", "场均"], "评分")] {
+            let v = View { tab: Tab::Roster, size: (1060.0, 900.0), scale: 1.0, ..View::default() };
+            let p = super::super::page(&m, &super::super::Lists::default(), &v, &super::super::tests::Flat);
+            // (text, x) of what ends at x, in the row `id` or anywhere
+            let ends = |id: Option<&str>| -> Vec<(&str, f32)> {
+                let of = |i: &&Item<Style>| id.is_none_or(|id| i.id.0 == id);
+                p.scene.items.iter().filter(of).filter_map(|i| if let Kind::Text { text, x, align: Align::Right, .. } = &i.kind { Some((text.as_str(), *x)) } else { None }).collect()
+            };
+            // a head's x on our side and on theirs
+            let pair = |mut xs: Vec<f32>, name: &str| -> [f32; 2] {
+                xs.sort_by(f32::total_cmp);
+                xs.try_into().unwrap_or_else(|xs| panic!("{name} on each side once: {xs:?}"))
+            };
+            let at = heads.map(|h| pair(ends(None).into_iter().filter(|t| t.0 == h).map(|t| t.1).collect(), h));
+            let centres = p.scene.items.iter().filter_map(|i| if let Kind::Text { text, x, align: Align::Center, .. } = &i.kind { (text == middle).then_some(*x) } else { None });
+            let twice: f32 = pair(centres.collect(), middle).iter().sum();
+            for (k, [ours, theirs]) in at.into_iter().enumerate() {
+                // text ends 5 short of its column's right edge
+                let (left, right) = (theirs + 5.0 - GRID[k], ours + 5.0);
+                assert!((left + right - twice).abs() < 0.1, "{middle}: {} is not mirrored: {at:?} about {}", heads[k], twice / 2.0);
+            }
+            let under = |id: &str, side: usize| at.map(|x| ends(Some(id)).into_iter().filter(|t| (t.1 - x[side]).abs() < 0.1).map(|t| t.0).collect::<Vec<_>>());
+            let (ours, theirs) = (under("a0", 0), under("e0", 1));
+            assert!(ours.iter().all(|c| c.len() == 2), "{middle}: two lines under each head: {ours:?}");
+            assert_eq!(ours, theirs, "{middle}: the same man's figures under the same heads");
+        }
+    }
+
+    /// 录像回放 dragged back into the battle is a running one again.
+    #[test]
+    fn a_replay_inside_the_battle_keeps_the_sunk_grey() {
+        let mut p = crate::view::tests::replayed();
+        let mut settled = p.frames.last().unwrap().clone();
+        (settled.live.p, settled.live.sec) = (None, None);
+        p.frames.push(settled);
+        p.at = 400.0;
+        assert!(greyed(&p.model(), true) && !greyed(&p.model(), false));
+        p.at = p.end;
+        assert!(!greyed(&p.model(), true));
     }
 }

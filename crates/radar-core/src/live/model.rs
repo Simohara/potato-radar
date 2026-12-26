@@ -1,3 +1,4 @@
+//! The live model in the model library (radar_model_sys): what the decoder's state is handed to it as, and the line of
 use super::alerts::{Alert, Who};
 use super::decoder::{Decoder, RawSnap, Snap, Zone};
 use super::divisions::{self, Division, PlayerPull};
@@ -6,7 +7,7 @@ use crate::win::{Players, Token};
 use anyhow::{bail, Result};
 use radar_model_sys::{call, event, feed_op, op, Event, Feed, FrameIn, FrameOut, FramePlayer, Info, M5In, Personal, PlanView, Record, RichSnap, Thresholds};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use radar_model_sys::{Own, Risk, ShipWeight, ZoneWeight};
 
@@ -122,12 +123,14 @@ pub struct LiveModel {
     clan: Option<(HashMap<i64, String>, crate::clan::Usual)>,
     /// Division win rate by account, for the divisions' record.
     div_wr: HashMap<i64, f64>,
+    /// Accounts exempt from live 战犯 marking (big bottom-tier: `top_tier >= tier + 2`).
+    bottom_exempt: HashSet<i64>,
 }
 
 impl LiveModel {
     pub fn new() -> Result<Self> {
         let Some(feed) = Feed::new() else { bail!("没有实况模型") };
-        Ok(Self { feed, m5_done: false, alerts: call::<_, Option<Thresholds>>(op::THRESHOLDS, &()).flatten(), clan: None, div_wr: HashMap::new() })
+        Ok(Self { feed, m5_done: false, alerts: call::<_, Option<Thresholds>>(op::THRESHOLDS, &()).flatten(), clan: None, div_wr: HashMap::new(), bottom_exempt: HashSet::new() })
     }
 
     /// clan battle's, "fires without result" measured by `usual`. Before `players`.
@@ -144,6 +147,24 @@ impl LiveModel {
 
     /// Everyone's numbers: the estimates to come start from them.
     pub fn players(&mut self, players: &Players, seats: &HashMap<i64, due::Seat>, who: &HashMap<i64, Who>) -> Result<()> {
+        self.bottom_exempt.clear();
+        if self.clan.is_none() {
+            let mut tiers: HashMap<i64, i64> = seats.iter().filter(|(_, s)| s.tier > 0).map(|(&a, s)| (a, s.tier)).collect();
+            for (acc, tok) in players {
+                if let Some(a) = acc {
+                    let t = tok.tier as i64;
+                    if t > 0 {
+                        tiers.entry(*a).or_insert(t);
+                    }
+                }
+            }
+            let top = tiers.values().copied().max().unwrap_or(0);
+            for (acc, t) in tiers {
+                if top >= t + 2 {
+                    self.bottom_exempt.insert(acc);
+                }
+            }
+        }
         let seats: Vec<(i64, due::Seat)> = seats.iter().map(|(a, s)| (*a, s.clone())).collect();
         if let Some((classes, _)) = &mut self.clan {
             *classes = who.iter().map(|(a, w)| (*a, w.cls.clone())).collect();
@@ -201,11 +222,12 @@ impl LiveModel {
         };
         let Some(out) = self.feed.call::<_, FrameOut>(feed_op::FRAME, &fi) else { bail!("实况模型没算出这一帧") };
         self.m5_done = out.m5_done;
-        let mut e = assemble(dec, &fi, &out);
+        let mut e = assemble(dec, &fi, &out, &self.bottom_exempt);
         (e.pulls, e.divisions) = divisions::read(&out.pulls, &self.div_wr);
         Ok((e, out.events.clone()))
     }
 
+    /// The alerts standing at the latest of `snaps`; none once the battle is no longer running.
     pub fn alerts(&mut self, dec: &Decoder, snaps: &[RawSnap], sights: &[super::decoder::Sight], stage: Option<i64>) -> Result<Vec<Alert>> {
         let (Some(a), Some(0)) = (&self.alerts, stage) else { return Ok(Vec::new()) };
         let Some((now, old)) = dec.alert_samples(snaps, a.span)? else { return Ok(Vec::new()) };
@@ -229,7 +251,18 @@ impl LiveModel {
 pub fn frame_players(dec: &Decoder) -> Vec<FramePlayer> {
     dec.players()
         .iter()
-        .map(|p| FramePlayer { id: p.id, account: p.account, team: p.team, division: p.division, ship: p.ship, max_hp: p.max_hp, vehicle: p.vehicle, name: p.name.clone(), sunk: dec.sunk(p), credit: dec.credit(p) })
+        .map(|p| FramePlayer {
+            id: p.id,
+            account: p.account,
+            team: p.team,
+            division: p.division,
+            ship: p.ship,
+            max_hp: p.max_hp,
+            vehicle: p.vehicle,
+            name: p.name.clone(),
+            sunk: dec.sunk(p),
+            credit: dec.credit(p),
+        })
         .collect()
 }
 
@@ -237,23 +270,25 @@ pub fn frame_players(dec: &Decoder) -> Vec<FramePlayer> {
 pub fn m5_in(dec: &Decoder, snaps: &[RawSnap]) -> Option<M5In> {
     let snaps_out = snaps
         .iter()
-        .map(|s| RichSnap { stage: s.stage, left: s.left, duration: s.duration, dead: s.dead, ships: s.rich_ships.iter().map(|(v, r)| (*v, *r)).collect(), dealt: s.dealt.iter().map(|(k, d)| (*k, *d)).collect() })
+        .map(|s| RichSnap {
+            stage: s.stage,
+            left: s.left,
+            duration: s.duration,
+            dead: s.dead,
+            ships: s.rich_ships.iter().map(|(v, r)| (*v, *r)).collect(),
+            dealt: s.dealt.iter().map(|(k, d)| (*k, *d)).collect(),
+        })
         .collect();
     Some(M5In { record: dec.record("", snaps).ok()?, deaths: dec.deaths().to_vec(), snaps: snaps_out })
 }
 
 fn m5_chance(events: &[Event]) -> Option<f64> {
     let ev = events.iter().find(|ev| ev.kind == event::M5)?;
-    if ev.x[1] == 0.0 {
-        Some(ev.x[0])
-    } else {
-        let p = ev.x[0].clamp(1e-6, 1.0 - 1e-6);
-        Some(1.0 / (1.0 + (-((p / (1.0 - p)).ln() + ev.x[1])).exp()))
-    }
+    Some(radar_model_sys::prepared::number(15, &ev.x[..2]))
 }
 
 /// The line of the watch output from the frame and the module's numbers for it.
-fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut) -> Estimate {
+fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut, bottom_exempt: &HashSet<i64>) -> Estimate {
     let m5 = m5_chance(&out.events);
     let mut e = Estimate {
         stage: fi.stage,
@@ -286,6 +321,7 @@ fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut) -> Estimate {
         .zip(out.players.iter().copied().chain(std::iter::repeat((None, None))))
         .map(|((p, seen), (blame, judged))| {
             let exact = fi.own_damage.filter(|_| Some(p.id) == fi.me);
+            let blame = if p.account.is_some_and(|a| bottom_exempt.contains(&a)) { None } else { blame };
             PlayerNow {
                 account: p.account,
                 damage: exact.unwrap_or(seen),
@@ -310,16 +346,16 @@ mod tests {
 
     #[test]
     fn m5_chance_reads_event_and_applies_personal_correction() {
+        if radar_model_sys::is_stub() { return; }
         assert_eq!(m5_chance(&[]), None);
-        assert_eq!(m5_chance(&[Event { kind: event::M5, x: [0.6, 0.0, 0.5, 1.0] }]), Some(0.6));
-        let corr = 0.25;
-        let expected = 1.0 / (1.0 + (-(0.6_f64 / 0.4).ln() - corr).exp());
-        let got = m5_chance(&[Event { kind: event::M5, x: [0.6, corr, 0.5, 1.0] }]).unwrap();
-        assert!((got - expected).abs() < 1e-12);
+        let with = |correction| m5_chance(&[Event { kind: event::M5, x: [0.6, correction, 0.5, 1.0] }]).unwrap();
+        assert!((with(0.0) - 0.6).abs() < 1e-12);
+        assert!(0.0 < with(-0.25) && with(-0.25) < 0.6 && 0.6 < with(0.25) && with(0.25) < 1.0);
     }
 
     #[test]
     fn audit_u18_5_zero_division_battles_not_in_division_record() {
+        if radar_model_sys::is_stub() { return; }
         use crate::arena::{parse_arena_bytes, Arena};
         use crate::battle;
         use crate::fetch::{Combat, RawPlayer, Status};
@@ -339,17 +375,17 @@ mod tests {
             ships: HashMap::from([(ship_id.into(), Combat { battles: 50, wins: 25, damage: 2_500_000, frags: 50, survived: 25 })]),
             ..RawPlayer::new(name)
         };
-        let raws = vec![
-            make_raw("div_real", "1", 500, 220, 0, 0),
-            make_raw("zero_1", "2", 500, 220, 500, 220),
-            make_raw("zero_2", "3", 500, 220, 500, 220),
-        ];
-        let vehicles: Vec<String> = raws.iter().enumerate().map(|(i, r)| format!(r#"{{"id":{},"name":"{}","relation":{},"shipId":{ship_id}}}"#, i + 1, r.name, if i == 0 { 0 } else { 1 })).collect();
+        let raws = vec![make_raw("div_real", "1", 500, 220, 0, 0), make_raw("zero_1", "2", 500, 220, 500, 220), make_raw("zero_2", "3", 500, 220, 500, 220)];
+        let vehicles: Vec<String> = raws
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!(r#"{{"id":{},"name":"{}","relation":{},"shipId":{ship_id}}}"#, i + 1, r.name, if i == 0 { 0 } else { 1 }))
+            .collect();
         let arena: Arena = parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"pvp"}}"#, vehicles.join(",")).as_bytes()).unwrap();
         let view = battle::build(&arena, Region::Asia, raws, &catalog, &Default::default());
         let expected_real = view.allies.players[0].inputs.div_wr.unwrap();
         assert!(expected_real < 46.0);
-        assert!((view.allies.players[1].inputs.div_wr.unwrap() - 56.5).abs() < 1e-9);
+        assert_eq!((view.allies.players[0].inputs.div_battles, view.allies.players[1].inputs.div_battles), (Some(500), Some(0)));
 
         let mut model = LiveModel::new().unwrap();
         let players = crate::win::players(&view);
@@ -359,10 +395,7 @@ mod tests {
         // it must not overwrite `self.div_wr`.
         model.players(&players, &HashMap::new(), &HashMap::new()).unwrap();
 
-        let pulls = [
-            Pull { accounts: vec![1, 2], ally: true, logit: 0.2 },
-            Pull { accounts: vec![2, 3], ally: true, logit: 0.66 },
-        ];
+        let pulls = [Pull { accounts: vec![1, 2], ally: true, logit: 0.2 }, Pull { accounts: vec![2, 3], ally: true, logit: 0.66 }];
         let (_, divs) = divisions::read(&pulls, &model.div_wr);
         assert!((divs[0].record.unwrap() - expected_real).abs() < 1e-9, "got {:?}", divs[0].record);
         assert_eq!(divs[0].kind, divisions::Kind::Toy);
@@ -371,10 +404,8 @@ mod tests {
     }
 
     #[test]
-    fn prebuilt_lib_drops_shiptool_level_in_without_and_excludes_zero_div_battles_in_dirty3() {
-        if !crate::plan_a::Mode::NoApi.available() {
-            return;
-        }
+    fn another_in_the_users_seat_has_nothing_of_his_and_a_record_of_no_battles_is_none() {
+        if radar_model_sys::is_stub() { return; }
         use crate::arena::parse_arena_bytes;
         use crate::battle;
         use crate::fetch::{Combat, RawPlayer, Status};
@@ -394,12 +425,17 @@ mod tests {
             ships: HashMap::from([(ship_id.into(), Combat { battles: 50, wins: 25, damage: 2_500_000, frags: 50, survived: 25 })]),
             ..RawPlayer::new(name)
         };
-        let logit = |p: f64| (p / (1.0 - p)).ln();
 
-        // 1) M2: `own.without` must use the levelless ShipTool bracket rate, not `me`'s own level.
+        // 1) `own.without` is the battle with somebody else in his seat: his own level must not show in it.
         let run_without = |level: Option<usize>| -> f64 {
             let arena = parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"me","relation":0,"shipId":3248404240},{"id":2,"name":"foe","relation":2,"shipId":3248404240}],"matchGroup":"pvp"}"#).unwrap();
-            let view = battle::build(&arena, Region::Asia, vec![make_raw("me", "1", 1000, 650, 1000, 650), make_raw("foe", "2", 1000, 500, 1000, 500)], &catalog, &Default::default());
+            let view = battle::build(
+                &arena,
+                Region::Asia,
+                vec![make_raw("me", "1", 1000, 650, 1000, 650), make_raw("foe", "2", 1000, 500, 1000, 500)],
+                &catalog,
+                &Default::default(),
+            );
             let mut pv = plan_view(&view, &Default::default());
             for p in &mut pv.players {
                 p.shiptool = Some([[1000, 420], [1000, 500], [1000, 620]]);
@@ -424,15 +460,26 @@ mod tests {
         };
         let without_hi = run_without(Some(2));
         let without_lo = run_without(Some(0));
-        assert!((without_hi - without_lo).abs() < 1e-12, "without leaked player's ShipTool level: hi={without_hi} lo={without_lo}");
+        assert!((without_hi - without_lo).abs() < 1e-12, "without shows the player's own level: {without_hi} {without_lo}");
 
-        // 2) M3 (`dirty3`): enemy 3-div (#2 ~65.1%, #3 ~59.0%, #4 padded 56.5% with 0 div_battles)
-        let run_dirty3 = |e3_div_battles: u64| -> f64 {
+        // 2) An enemy division of three whose third never played in one: his record is not taken for a real one.
+        let run_three = |e3_div_battles: u64| -> f64 {
             let arena = parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"me","relation":0,"shipId":3248404240},{"id":2,"name":"e1","relation":2,"shipId":3248404240},{"id":3,"name":"e2","relation":2,"shipId":3248404240},{"id":4,"name":"e3","relation":2,"shipId":3248404240}],"matchGroup":"pvp"}"#).unwrap();
-            let view = battle::build(&arena, Region::Asia, vec![make_raw("me", "1", 500, 250, 500, 250), make_raw("e1", "2", 1000, 629, 500, 300), make_raw("e2", "3", 1000, 596, 500, 300), make_raw("e3", "4", 500, 220, 500, 220)], &catalog, &Default::default());
+            let view = battle::build(
+                &arena,
+                Region::Asia,
+                vec![
+                    make_raw("me", "1", 500, 250, 500, 250),
+                    make_raw("e1", "2", 1000, 629, 500, 300),
+                    make_raw("e2", "3", 1000, 596, 500, 300),
+                    make_raw("e3", "4", 500, 220, 500, 220),
+                ],
+                &catalog,
+                &Default::default(),
+            );
             let mut pv = plan_view(&view, &Default::default());
             let e3: &mut SeatPlayer = pv.players.iter_mut().find(|p| p.account_id.as_deref() == Some("4")).unwrap();
-            assert!((e3.div_wr.unwrap() - 56.5).abs() < 1e-9);
+            assert_eq!(e3.div_battles, Some(0));
             e3.div_battles = Some(e3_div_battles);
             let mut feed = Feed::new().unwrap();
             assert!(feed.call::<_, bool>(feed_op::PLAN, &(0u8, false)).unwrap_or(false));
@@ -444,16 +491,62 @@ mod tests {
                 me: Some(1),
                 group: vec![1],
                 players: (1..=4)
-                    .map(|id| FramePlayer { id, account: Some(id), team: Some(if id == 1 { 0 } else { 1 }), division: Some(if id == 1 { 0 } else { 9 }), max_hp: Some(40_000), ..Default::default() })
+                    .map(|id| FramePlayer {
+                        id,
+                        account: Some(id),
+                        team: Some(if id == 1 { 0 } else { 1 }),
+                        division: Some(if id == 1 { 0 } else { 9 }),
+                        max_hp: Some(40_000),
+                        ..Default::default()
+                    })
                     .collect(),
                 ..Default::default()
             };
             feed.call::<_, FrameOut>(feed_op::FRAME, &fi).unwrap().own.unwrap().with
         };
-        let with_zero = run_dirty3(0);
-        let with_real = run_dirty3(500);
-        let d_logit = logit(with_zero) - logit(with_real);
-        assert!((d_logit - (-0.15)).abs() < 1e-9, "expected dirty3 shift -0.15 in prebuilt lib, got {d_logit} (with_zero={with_zero}, with_real={with_real})");
+        let (with_zero, with_real) = (run_three(0), run_three(500));
+        assert!(0.0 < with_zero && with_zero < with_real && with_real < 1.0, "{with_zero} {with_real}");
+    }
+
+    #[test]
+    fn live_bottom_tier_exempt_clears_blame_and_uncaps_band() {
+        let defs = super::super::defs::Defs {
+            version: String::new(),
+            types: Vec::new(),
+            entities: Vec::new(),
+            hooks: HashMap::new(),
+            players: super::super::defs::RosterKeys { player: HashMap::new(), bot: HashMap::new(), observer: HashMap::new() },
+        };
+        let dec = Decoder::new(defs);
+        let fi = FrameIn {
+            stage: Some(0),
+            my_team: Some(0),
+            me: Some(1),
+            players: vec![
+                FramePlayer { id: 1, account: Some(10), team: Some(0), ..Default::default() },
+                FramePlayer { id: 2, account: Some(20), team: Some(0), ..Default::default() },
+            ],
+            record: Some(Record {
+                file: String::new(),
+                players: Vec::new(),
+                win: None,
+                hold: None,
+                kill: None,
+                lose: None,
+                n_deaths: 0,
+                snaps: vec![Snap(300, Some(0), Some(0), Vec::new(), vec![40_000, 50_000], vec![10_000, 10_000])],
+            }),
+            ..Default::default()
+        };
+        let out = FrameOut {
+            players: vec![(Some([400.0, 20_000.0]), Some((20_000.0, 1.3))), (Some([400.0, 20_000.0]), Some((20_000.0, 1.3)))],
+            ..Default::default()
+        };
+        let exempt = HashSet::from([10i64]);
+        let est = assemble(&dec, &fi, &out, &exempt);
+        assert_eq!(est.players[0].blame, None);
+        assert_eq!(est.players[0].band, Some(due::band(1.3, false)));
+        assert_eq!(est.players[1].blame, Some([400.0, 20_000.0]));
+        assert_eq!(est.players[1].band, Some(due::band(1.3, true)));
     }
 }
-

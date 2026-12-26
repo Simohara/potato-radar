@@ -159,6 +159,7 @@ fn han(c: char) -> bool {
 
 /// New headings and 小本本 copy merged into `TABLE` so `assets/lang.json` stays untouched.
 const EXTRA: &[(&str, [&str; 3])] = &[
+    ("隐藏小窗", ["Hide Mini", "簡易を隠す", "隱藏小窗"]),
     ("显示", ["Display", "表示", "顯示"]),
     ("备份与录像", ["Backup & Replays", "バックアップとリプレイ", "備份與錄像"]),
     ("上传与统计", ["Upload & Stats", "送信と統計", "上傳與統計"]),
@@ -167,10 +168,10 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("实验", ["Experimental", "実験機能", "實驗"]),
     ("界面缩放", ["UI Scale", "UI倍率", "介面縮放"]),
     ("快捷键", ["Hotkeys", "ショートカット", "快捷鍵"]),
-    ("展开/收起浮窗", ["Toggle overlay", "オーバーレイ切替", "展開/收起浮窗"]),
+    ("呼出/收起大窗", ["Show/Hide Main Window", "メイン画面の表示切替", "呼出/收起大窗"]),
     ("切换重点/阵容", ["Switch Focus/Roster", "注目/編成切替", "切換重點/陣容"]),
     ("未绑定", ["Unbound", "未設定", "未綁定"]),
-    ("请按键...", ["Press key...", "キー入力...", "請按鍵..."]),
+    ("请按键（字母、数字要配 Ctrl 或 Alt）", ["Press key (Ctrl/Alt+letter)", "キー入力（文字は Ctrl/Alt と）","請按鍵（字母、數字要配 Ctrl 或 Alt）"]),
     ("清除", ["Clear", "解除", "清除"]),
     ("快捷键冲突", ["Hotkey conflict", "キー競合", "快捷鍵衝突"]),
     (
@@ -220,8 +221,34 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("删掉这组", ["Delete group", "グループ削除", "刪掉這組"]),
     ("从小本本删除", ["Remove from notebook", "メモ帳から削除", "從小本本刪除"]),
     ("删除", ["Delete", "削除", "刪除"]),
-    ("删掉「{}」这组", ["Delete group \"{}\"", "グループ「{}」を削除", "刪掉「{}」這組"]),
+    ("删掉标签「{}」", ["Delete tag \"{}\"", "タグ「{}」を削除", "刪掉標籤「{}」"]),
     ("从小本本删除 {}", ["Remove {} from notebook", "{} をメモ帳から削除", "從小本本刪除 {}"]),
+    ("小本本没存上", ["Notebook not saved", "メモ帳を保存できませんでした", "小本本沒存上"]),
+    ("没导入成：小本本没存上", ["Not imported: notebook not saved", "取り込めませんでした：メモ帳を保存できません", "沒匯入成：小本本沒存上"]),
+    (
+        "没导出成：小本本有改动没存上，备份会不全",
+        [
+            "Not exported: notebook changes aren't saved yet, the backup would be incomplete",
+            "書き出し中止：メモ帳に未保存の変更があり、バックアップが不完全になります",
+            "沒匯出成：小本本有改動沒存上，備份會不全",
+        ],
+    ),
+    (
+        "刚才的改动没写进硬盘，小本本会退回硬盘里存着的内容，要的话请再记一次。",
+        [
+            "Your last change was not written to disk. The notebook goes back to what is saved there; make the change again if you want it.",
+            "直前の変更をディスクに書き込めませんでした。メモ帳は保存済みの内容に戻ります。必要ならもう一度入力してください。",
+            "剛才的改動沒寫進硬碟，小本本會退回硬碟裡存著的內容，要的話請再記一次。",
+        ],
+    ),
+    (
+        "一直存不上，就看看数据目录里的 notes.json 和 notes.lock 是不是只读，或者正被别的程序占着。",
+        [
+            "If this keeps happening, check whether notes.json and notes.lock in the data folder are read-only or in use by another program.",
+            "何度も失敗する場合は、データフォルダーの notes.json と notes.lock が読み取り専用か、他のプログラムで使用中でないか確認してください。",
+            "一直存不上，就看看資料目錄裡的 notes.json 和 notes.lock 是不是唯讀，或者正被別的程式占著。",
+        ],
+    ),
     (
         "{} 人会去掉「{}」标签，其中 {} 人没有别的标签和记录，会从小本本删除。",
         [
@@ -247,6 +274,54 @@ const EXTRA: &[(&str, [&str; 3])] = &[
         ],
     ),
     (
+        "名单",
+        ["Players", "一覧", "名單"],
+    ),
+    (
+        "标签",
+        ["Tags", "タグ", "標籤"],
+    ),
+    (
+        "按住一行上下拖就能排序。顺序影响：",
+        ["Drag a row up or down to sort. The order decides:", "行を上下にドラッグして並べ替え。順番が決めること：", "按住一行上下拖就能排序。順序影響："],
+    ),
+    (
+        "1. 阵容里右键玩家，弹出最上面 5 个标签",
+        ["1. Right-clicking a player in the roster offers the top 5 tags", "1. 編成でプレイヤーを右クリックすると上から 5 個のタグが出ます", "1. 陣容裡右鍵玩家，彈出最上面 5 個標籤"],
+    ),
+    (
+        "2. 一个人有几个标签时，阵容的小牌子写最靠上的那个",
+        ["2. A player with several tags shows the highest one on the roster badge", "2. タグが複数あるプレイヤーは、編成の札に一番上のタグが出ます", "2. 一個人有幾個標籤時，陣容的小牌子寫最靠上的那個"],
+    ),
+    (
+        "3. 点开玩家后的标签、名单里的分组，都照这个顺序排",
+        ["3. Tags on an opened player and groups under Players follow this order", "3. プレイヤーを開いたときのタグと、一覧のグループもこの順です", "3. 點開玩家後的標籤、名單裡的分組，都照這個順序排"],
+    ),
+    (
+        "只管显示，不影响评分和胜率。",
+        ["Display only: ratings and win chances are not affected.", "表示だけで、評価や勝率には影響しません。", "只管顯示，不影響評分和勝率。"],
+    ),
+    (
+        "右键菜单里有这几个",
+        ["In the right-click menu", "右クリックメニューに出るタグ", "右鍵選單裡有這幾個"],
+    ),
+    (
+        "这些点开玩家后才能贴",
+        ["Only on an opened player", "プレイヤーを開いたときだけ付けられるタグ", "這些點開玩家後才能貼"],
+    ),
+    (
+        "＋新标签",
+        ["+ New tag", "＋新しいタグ", "＋新標籤"],
+    ),
+    (
+        "没有人贴着「{}」。",
+        ["Nobody has the \"{}\" tag.", "「{}」タグが付いた人はいません。", "沒有人貼著「{}」。"],
+    ),
+    (
+        "以后贴标签时不再列出它，想要就再新建一个同名的。",
+        ["It will no longer be offered; make a tag of the same name to bring it back.", "今後は候補に出ません。同じ名前で作り直すと戻ります。", "以後貼標籤時不再列出它，想要就再新建一個同名的。"],
+    ),
+    (
         "删了没法撤销，只能从之前「导出数据」的备份里恢复。",
         [
             "This cannot be undone, except by restoring from a backup made with Export Data.",
@@ -260,19 +335,19 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("支持海猴通鉴", ["Support Potato Radar", "海猿図鑑を支援", "支持海猴通鑑"]),
     ("免费 · 无广告 · 永无付费墙", ["Free · Ad-free · No paywalls", "無料・広告なし・課金要素なし", "免費 · 無廣告 · 永無付費牆"]),
     (
-        "海猴通鉴最初只是我业余写给自己打随机战的小工具。它一直免费、无广告，以后也不会设任何付费门槛，所有功能大家放心白嫖。",
+        "海猴通鉴最初只是我业余时间写给自己打随机战用的小工具。它一直免费、无广告，以后也不会设任何付费门槛，所有功能大家放心使用。",
         [
-            "Potato Radar started as a little side tool I wrote for my own Random Battles. It has always been free and ad-free, and no feature will ever be paywalled — enjoy everything completely free.",
+            "Potato Radar started as a little side tool I wrote for my own Random Battles. It has always been free and ad-free, and no feature will ever be paywalled — feel free to use everything.",
             "海猿図鑑は元々自分のランダム戦用に趣味で作った小さなツールです。ずっと無料・広告なしで、今後も有料機能を設けることはありません。全機能を気兼ねなくお使いください。",
-            "海猴通鑑最初只是我業餘寫給自己打隨機戰的小工具。它一直免費、無廣告，以後也不會設任何付費門檻，所有功能大家放心白嫖。",
+            "海猴通鑑最初只是我業餘時間寫給自己打隨機戰用的小工具。它一直免費、無廣告，以後也不會設任何付費門檻，所有功能大家放心使用。",
         ],
     ),
     (
-        "不过缓存服务器和 AI Token 每月都有固定开销。如果它曾帮你避过坑、看过局，方便的话可以请我喝杯咖啡，顺便给服务器续口命。赞赏全凭自愿，玩得开心最重要，祝各位舰长把把顺风！",
+        "不过缓存服务器和 AI 订阅每月都有固定开销。如果它曾帮你避过坑、看过局，方便的话可以请我喝杯咖啡，顺便给服务器续口命。赞赏全凭自愿，玩得开心最重要，祝各位舰长把把顺风！",
         [
-            "Running the cache server and AI tokens still brings fixed monthly costs. If it has ever helped you dodge a trap or read a match, feel free to buy me a coffee to help keep the server alive. Tipping is completely optional — having fun comes first. Fair seas, Captains!",
-            "ただ、キャッシュサーバーと AI トークンには毎月固定の維持費がかかります。地雷回避や戦況把握のお役に立てていれば、サーバー維持のためコーヒー一杯おごっていただけると嬉しいです。支援は完全に任意です。楽しむのが一番、艦長の皆さんに良き戦果を！",
-            "不過快取伺服器與 AI Token 每月都有固定開銷。如果它曾幫你避過坑、看過局，方便的話可以請我喝杯咖啡，順便給伺服器續口命。贊賞全憑自願，玩得開心最重要，祝各位艦長把把順風！",
+            "The cache server and AI subscriptions still bring fixed monthly costs. If it has ever helped you dodge a trap or read a match, feel free to buy me a coffee to help keep the server alive. Tipping is completely optional — having fun comes first. Fair seas, Captains!",
+            "ただ、キャッシュサーバーと AI のサブスクには毎月固定の維持費がかかります。地雷回避や戦況把握のお役に立てていれば、サーバー維持のためコーヒー一杯おごっていただけると嬉しいです。支援は完全に任意です。楽しむのが一番、艦長の皆さんに良き戦果を！",
+            "不過快取伺服器與 AI 訂閱每月都有固定開銷。如果它曾幫你避過坑、看過局，方便的話可以請我喝杯咖啡，順便給伺服器續口命。贊賞全憑自願，玩得開心最重要，祝各位艦長把把順風！",
         ],
     ),
     ("微信赞赏", ["WeChat Tip", "WeChat 支援", "微信贊賞"]),
@@ -386,6 +461,8 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("{} 发布", ["Released {}", "{} 公開", "{} 發布"]),
     ("当前版本", ["Current", "現在のバージョン", "目前版本"]),
     ("新版本", ["New", "新バージョン", "新版本"]),
+    ("更新日志", ["Release notes", "更新履歴", "更新日誌"]),
+    ("更新日志 ›", ["Release notes ›", "更新履歴 ›", "更新日誌 ›"]),
     ("更新前", ["Before", "更新前", "更新前"]),
     ("旧版", ["Older", "旧版", "舊版"]),
     ("下载 {} MB", ["{} MB download", "ダウンロード {} MB", "下載 {} MB"]),
@@ -402,6 +479,97 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("改进", ["Improved", "改善", "改進"]),
     ("修复", ["Fixed", "修正", "修復"]),
     ("注意", ["Note", "注意", "注意"]),
+    // 重点 of a finished battle; the pennants are Chinese only (`flags.rs`)
+    ("胜方 MVP", ["Winners' MVP", "勝利側 MVP", "勝方 MVP"]),
+    ("败方 MVP", ["Losers' MVP", "敗北側 MVP", "敗方 MVP"]),
+    ("我方 MVP", ["Our MVP", "味方 MVP", "我方 MVP"]),
+    ("敌方 MVP", ["Enemy MVP", "敵側 MVP", "敵方 MVP"]),
+    ("等结算", ["Awaiting results", "結果待ち", "等結算"]),
+    ("沉 {} 条", ["{} sunk", "{} 隻撃沈", "擊沉 {} 艘"]),
+    ("赛前胜率贡献第 {}", ["Pre-battle WR Impact #{}", "開戦前の勝率貢献 {}位", "賽前勝率貢獻第 {}"]),
+    ("发挥是平时的 {}倍", ["{}x own usual", "普段の {}倍", "發揮是平時的 {}倍"]),
+    ("发挥是普通玩家的 {}倍", ["{}x an average player", "平均プレイヤーの {}倍", "發揮是普通玩家的 {}倍"]),
+    ("队内经验第 {} / {}", ["Team XP #{} / {}", "チームEXP {} / {}位", "隊內經驗第 {} / {}"]),
+    ("这一边裸经验最高的人", ["Top Base XP on this side", "この側の基本EXPトップ", "這一邊裸經驗最高的人"]),
+    (
+        "胜率贡献按赛前战绩算，不看这局表现；发挥是这局伤害和裸经验跟自己平时比。",
+        [
+            "WR Impact comes from the stats before the battle, not from how it went. The multiple is this battle's damage and Base XP against their own usual.",
+            "勝率貢献は開戦前の戦績から計算し、この試合の内容は含みません。倍率はこの試合の与ダメと基本EXPを普段の自分と比べたものです。",
+            "勝率貢獻按賽前戰績算，不看這場表現；發揮是這場傷害和裸經驗跟自己平時比。",
+        ],
+    ),
+    (
+        "看不到战绩，不知道平时打多少，发挥是跟开同一条船的普通玩家比。",
+        [
+            "No stats to go by, so the multiple is against an average player in the same ship.",
+            "戦績が見られないため、倍率は同じ艦の平均的なプレイヤーと比べたものです。",
+            "看不到戰績，不知道平時打多少，發揮是跟開同一條船的普通玩家比。",
+        ],
+    ),
+    ("命中", ["Hit Rate", "命中", "命中"]),
+    ("第二名", ["Runner-up", "2位", "第二名"]),
+    (
+        "这局和你开这条船平时的平均比。竖线是平时，条过了竖线就是比平时高，条满是平时的2倍。",
+        [
+            "This battle against your usual average in this ship. The upright mark is your average; a full bar is twice that.",
+            "この艦での普段の平均との比較です。縦線が普段の値で、バーが線を越えれば普段より上、満タンで普段の2倍です。",
+            "這局和你開這艘船平時的平均比。直線是平時，條過了直線就是比平時高，條滿是平時的2倍。",
+        ],
+    ),
+    ("全部账号", ["All accounts", "全アカウント", "全部帳號"]),
+    // Matchmaking tier spread: badges, MVP, room labels, verdicts, reasons, daily cross-roast
+    ("拉", ["-3", "-3", "拉"]),
+    ("壮", ["-2", "-2", "壯"]),
+    ("班", ["Top", "優", "班"]),
+    ("班长", ["Top Tier", "トップ", "班長"]),
+    ("分房等级", ["MM Tier", "マッチ帯", "分房等級"]),
+    ("胜方 · 越级 MVP", ["Winners' Underdog MVP", "勝利側 · 格上MVP", "勝方 · 越級 MVP"]),
+    ("败方 · 越级 MVP", ["Losers' Underdog MVP", "敗北側 · 格上MVP", "敗方 · 越級 MVP"]),
+    ("我方 · 越级 MVP", ["Our Underdog MVP", "味方 · 格上MVP", "我方 · 越級 MVP"]),
+    ("敌方 · 越级 MVP", ["Enemy Underdog MVP", "敵側 · 格上MVP", "敵方 · 越級 MVP"]),
+    ("以下克上", ["Giant Killer", "格上食い", "以下克上"]),
+    ("越级吃肉", ["Uptier Feast", "格上狩り", "越級吃肉"]),
+    ("班长炸鱼", ["Top Bully", "トップ無双", "班長炸魚"]),
+    ("壮丁尽力", ["Uptier Grit", "格下奮闘", "壯丁盡力"]),
+    ("白当班长", ["Wasted Top", "トップ失格", "白當班長"]),
+    ("壮丁坐牢", ["Uptier Grind", "格下苦行", "壯丁坐牢"]),
+    ("全 {} 房", ["All-T{} room", "全{}戦", "全 {} 房"]),
+    ("{}–{} 房", ["T{}–{} room", "{}–{}戦", "{}–{} 房"]),
+    ("拉壮丁", ["Pulled +3", "格上+3", "拉壯丁"]),
+    ("大壮丁", ["Big Bottom", "大格下", "大壯丁"]),
+    ("小壮丁", ["Bottom Tier", "小格下", "小壯丁"]),
+    ("大班长", ["Big Top", "大トップ", "大班長"]),
+    ("小班长", ["Top Tier", "小トップ", "小班長"]),
+    ("大班长局", ["Big top-tier room", "大トップ戦", "大班長局"]),
+    ("{} 级进 {} 级房", ["T{} in T{} room", "{}で{}戦", "{} 級進 {} 級房"]),
+    ("{} 级进 ★ 房", ["T{} in ★ room", "{}で★戦", "{} 級進 ★ 房"]),
+    ("壮丁房", ["Bottom-tier room", "格下戦", "壯丁房"]),
+    ("伤害打到同船平均 {} 倍、裸经验全队第一，硬生生以下克上", ["{}x ship avg dmg & top Base XP — true giant killer", "同艦平均{}倍の与ダメとチーム内基本EXP1位で格上食い", "傷害打到同船平均 {} 倍、裸經驗全隊第一，硬生生以下克上"]),
+    ("伤害同船平均 {} 倍", ["{}x ship avg dmg", "与ダメ同艦平均 {}倍", "傷害同船平均 {} 倍"]),
+    ("队内经验打到第 {}", ["team Base XP #{}", "チーム基本EXP {}位", "隊內經驗打到第 {}"]),
+    ("带走 {} 条船", ["sank {}", "{} 隻撃沈", "帶走 {} 艘船"]),
+    ("经验排第 {} 尽力了", ["team Base XP #{} — tried hard", "基本EXP {}位で奮闘", "經驗排第 {} 盡力了"]),
+    ("才 {} 就白给了", ["sunk at {}", "{}で沈没", "才 {} 就白給了"]),
+    ("拿着班长船先回港", ["first back to port in a top-tier ship", "トップ艦で真っ先に沈没", "拿著班長船先回港"]),
+    ("白当班长了", ["wasted top-tier slot", "トップ艦を活かせず", "白當班長了"]),
+    ("这局白当班长还背了锅", ["blamed despite sailing top tier", "トップ艦で戦犯マーク", "這局白當班長還背了鍋"]),
+    ("{} 遭 {} 船集火", ["focused by {} ships at {}", "{}で {} 隻に集中砲火", "{} 遭 {} 船集火"]),
+    ("潜在 {} 后早沉", ["sunk early after {} potential", "{} の潜在ダメを受け早沈", "潛在 {} 後早沉"]),
+    ("{} 抗压潜在 {} 后早沉", ["sunk early at {} after {} potential", "{}で潜在 {} を受けて早沈", "{} 抗壓潛在 {} 後早沉"]),
+    ("不算背锅", ["not to blame", "戦犯免除", "不算背鍋"]),
+    ("双重坐牢", ["double grind", "二重苦", "雙重坐牢"]),
+    ("{} 被高级船送走", ["sent back at {} by higher tiers", "{}に格上艦に撃沈", "{} 被高級船送走"]),
+    ("小船难扛", ["rough as bottom tier", "格下では耐えきれず", "小船難扛"]),
+    ("小船纯坐牢", ["rough bottom-tier grind", "格下で苦戦", "小船純坐牢"]),
+    ("（班长打低级船吃经验惩罚，裸经验会偏低）", [" (top-tier XP penalty lowers Base XP)", "（格下への与ダメはEXP補正で低めに出ます）", "（班長打低級船吃經驗懲罰，裸經驗會偏低）"]),
+    ("跨级分房：大壮丁 {}/{} 局、大班长 {} 局", ["Tier spread: {}/{} big bottom, {} big top", "マッチ帯：大格下 {}/{} 戦・大トップ {} 戦", "跨級分房：大壯丁 {}/{} 局、大班長 {} 局"]),
+    ("跨级分房：大壮丁 {}/{} 局", ["Tier spread: {}/{} big bottom", "マッチ帯：大格下 {}/{} 戦", "跨級分房：大壯丁 {}/{} 局"]),
+    ("跨级分房：大班长 {}/{} 局", ["Tier spread: {}/{} big top", "マッチ帯：大トップ {}/{} 戦", "跨級分房：大班長 {}/{} 局"]),
+    ("又被抓壮丁又分菜队友，今天双重坐牢", ["Uptiered and matched with weak teammates — double grind today", "大格下＋劣勢マッチの二重苦", "又被抓壯丁又分菜隊友，今天雙重坐牢"]),
+    ("天天进壮丁房还能正胜率，硬骨头", ["Positive WR despite heavy uptiers — tough grit", "大格下続きでも勝ち越し、お見事", "天天進壯丁房還能正勝率，硬骨頭"]),
+    ("把把当班长都能输，今天真怪不了 WG 了", ["Losing even as top tier — can't blame WG today", "トップ続きでも負け越し、今日は言い訳不可", "把把當班長都能輸，今天真怪不了 WG 了"]),
+    ("班长位拿到手软，今天纯属降维打击", ["Swimming in top-tier rooms — effortless stomping today", "トップ引きまくりで圧倒的有利", "班長位拿到手軟，今天純屬降維打擊"]),
 ];
 
 static TABLE: LazyLock<Table> = LazyLock::new(|| {
@@ -767,15 +935,15 @@ mod tests {
     #[test]
     fn fmt_translates_pattern_and_keeps_args_verbatim() {
         for (lang, expected_tag, expected_person, expected_ranked) in [
-            (Lang::Zh, "删掉「亚服开黑车队分组」这组", "从小本本删除 戦艦大和の艦長さん", "删掉「排位」这组"),
-            (Lang::En, "Delete group \"亚服开黑车队分组\"", "Remove 戦艦大和の艦長さん from notebook", "Delete group \"排位\""),
-            (Lang::Ja, "グループ「亚服开黑车队分组」を削除", "戦艦大和の艦長さん をメモ帳から削除", "グループ「排位」を削除"),
-            (Lang::Tw, "刪掉「亚服开黑车队分组」這組", "從小本本刪除 戦艦大和の艦長さん", "刪掉「排位」這組"),
+            (Lang::Zh, "删掉标签「亚服开黑车队分组」", "从小本本删除 戦艦大和の艦長さん", "删掉标签「排位」"),
+            (Lang::En, "Delete tag \"亚服开黑车队分组\"", "Remove 戦艦大和の艦長さん from notebook", "Delete tag \"排位\""),
+            (Lang::Ja, "タグ「亚服开黑车队分组」を削除", "戦艦大和の艦長さん をメモ帳から削除", "タグ「排位」を削除"),
+            (Lang::Tw, "刪掉標籤「亚服开黑车队分组」", "從小本本刪除 戦艦大和の艦長さん", "刪掉標籤「排位」"),
         ] {
             set(lang);
-            assert_eq!(fmt("删掉「{}」这组", &["亚服开黑车队分组"]), expected_tag);
+            assert_eq!(fmt("删掉标签「{}」", &["亚服开黑车队分组"]), expected_tag);
             assert_eq!(fmt("从小本本删除 {}", &["戦艦大和の艦長さん"]), expected_person);
-            assert_eq!(fmt("删掉「{}」这组", &["排位"]), expected_ranked);
+            assert_eq!(fmt("删掉标签「{}」", &["排位"]), expected_ranked);
         }
         set(Lang::Zh);
     }

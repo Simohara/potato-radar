@@ -4,6 +4,7 @@ use super::{verdict, Row};
 use crate::expected::ExpectedMap;
 use crate::rating::{self, Ratios};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// A session that runs past midnight stays one day.
@@ -62,6 +63,7 @@ pub struct Card {
 
 #[derive(Debug, Serialize)]
 pub struct Ship {
+    /// `Row::ship_key`, as in `Brief`.
     pub ship: String,
     #[serde(flatten)]
     pub group: Group,
@@ -107,6 +109,10 @@ pub struct Brief {
     pub xpw: f64,
     /// Damage over the ship's expected damage; `None` without expected values.
     pub dr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<super::TierRoom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spared: Option<super::BlameSpared>,
 }
 
 fn is_pvp(mode: &str) -> bool {
@@ -271,15 +277,15 @@ fn card(rows: &[&Row], expected: &ExpectedMap, verdicts: &BTreeMap<String, &'sta
             })
             .collect()
     };
-    let mut by_ship: BTreeMap<&str, Vec<&Row>> = BTreeMap::new();
+    let mut by_ship: BTreeMap<Cow<str>, Vec<&Row>> = BTreeMap::new();
     let mut weapons = BTreeMap::new();
     for b in rows {
-        by_ship.entry(&b.ship).or_default().push(b);
+        by_ship.entry(b.ship_key()).or_default().push(b);
         for (k, v) in &b.kills_by {
             *weapons.entry(k.clone()).or_default() += v;
         }
     }
-    let mut ships: Vec<Ship> = by_ship.into_iter().map(|(k, v)| Ship { ship: k.to_string(), group: group(&v, expected, mode) }).collect();
+    let mut ships: Vec<Ship> = by_ship.into_iter().map(|(k, v)| Ship { ship: k.into_owned(), group: group(&v, expected, mode) }).collect();
     // played well and played a lot first: PR times the root of the battles; ships without a PR last
     let weight = |s: &Ship| s.group.pr.unwrap_or(0.0) * (s.group.battles as f64).sqrt();
     ships.sort_by(|a, b| weight(b).total_cmp(&weight(a)).then(b.group.battles.cmp(&a.group.battles)).then(a.ship.cmp(&b.ship)));
@@ -305,7 +311,7 @@ pub fn brief(b: &Row, v: &'static str, expected: &ExpectedMap) -> Brief {
     let clan = b.mode == "clan";
     Brief {
         id: b.id.clone(),
-        ship: b.ship.clone(),
+        ship: b.ship_key().into_owned(),
         t: b.start.get(11..16).unwrap_or_default().to_string(),
         win: u8::from(b.win),
         draw: b.draw,
@@ -334,6 +340,8 @@ pub fn brief(b: &Row, v: &'static str, expected: &ExpectedMap) -> Brief {
         xp: b.xp,
         xpw: b.xpw,
         dr: (!clan).then(|| verdict::damage_ratio(b, expected.get(&b.ship))).flatten(),
+        room: (!clan).then_some(b.room).flatten(),
+        spared: (!clan).then_some(b.log.spared).flatten(),
     }
 }
 
@@ -618,6 +626,7 @@ mod tests {
 
     #[test]
     fn summary_matches_the_prototype() {
+        if radar_model_sys::is_stub() { return; }
         #[derive(serde::Deserialize)]
         struct Input {
             now: String,

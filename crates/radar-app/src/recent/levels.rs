@@ -6,7 +6,7 @@ pub const PR: [f64; 7] = [750.0, 1100.0, 1350.0, 1550.0, 1750.0, 2100.0, 2450.0]
 pub const WIN: [f64; 7] = [45.0, 49.0, 51.0, 52.5, 55.0, 60.0, 70.0];
 pub const DMG: [f64; 7] = [0.8, 0.95, 1.0, 1.1, 1.2, 1.4, 1.7];
 pub const FRAG: [f64; 7] = [0.2, 0.3, 0.6, 1.0, 1.3, 1.5, 2.0];
-pub const LEVEL_NAMES: [&str; 8] = ["还需努力", "低于平均", "平均水平", "好", "很好", "非常好", "大佬平均", "神佬平均"];
+pub const LEVEL_NAMES: [&str; 8] = ["还需努力", "低于平均", "平均水平", "好", "很好", "非常好", "大佬", "神佬"];
 pub const LEVEL_COLORS: [u32; 8] = [0xcd3333, 0xfe7903, 0xe0a800, 0x44b300, 0x318000, 0x2aa7c0, 0x793db6, 0x582b80];
 /// An unknown level.
 pub const GREY: u32 = 0x828282;
@@ -33,7 +33,7 @@ pub fn gap(pr: f64) -> i64 {
         _ => (pr - PR[6]).round() as i64,
     }
 }
-/// A table's rating cell: `非常好(+61)`, `神佬平均(超1077)`, `水平未知`; the bracket is left out at 480 and under.
+/// A table's rating cell: `非常好(+61)`, `神佬(超1077)`, `水平未知`; the bracket is left out at 480 and under.
 pub fn rating_cell(pr: Option<f64>, bracket: bool) -> (String, u32) {
     let l = level(pr, &PR);
     let mut s = level_name(l).to_string();

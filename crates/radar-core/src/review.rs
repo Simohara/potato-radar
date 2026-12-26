@@ -37,7 +37,7 @@ const STOOD_OUT: f64 = due::CUTS[4];
 const MOMENTS: usize = 5;
 const PER_SIDE: usize = 3;
 /// A log whose first frame is past this second began mid-battle (e.g. rewritten after a disconnect). Bursts count from
-/// minute 5 (`Thresholds::from`), so a reconnect before it jumps by little, while a radar opened late is not taken for one.
+/// `Thresholds::from`, so a reconnect before it jumps by little, while a radar opened late is not taken for one.
 /// Melts share the rule: a radar opened past it misses a melt by the user's first salvo, his first exact frame being a baseline.
 const LATE_START: f64 = 300.0;
 /// 融化: this share of a ship's health gone within this many seconds, the other side having dealt `MELT_DEALT` of it
@@ -97,7 +97,7 @@ pub struct Seen {
 
 impl Seen {
     /// As `due::fill` counts it: the user's number is exact and has his sinkings in it.
-    fn dealt(&self) -> f64 {
+    pub(crate) fn dealt(&self) -> f64 {
         self.damage.unwrap_or(0.0) + if self.exact { 0.0 } else { self.credit.unwrap_or(0.0) }
     }
 }
@@ -118,6 +118,8 @@ pub struct Did {
     pub credit: Option<f64>,
     pub xp: Option<f64>,
     pub sunk: Option<f64>,
+    #[serde(deserialize_with = "or_default")]
+    pub due: Option<f64>,
     pub ratio: Option<f64>,
     pub band: Option<u8>,
     pub blame: Value,
@@ -223,6 +225,17 @@ pub struct Review {
     pub best: Vec<Stood>,
     pub blamed: Vec<Stood>,
     pub clan: Option<crate::clan::Review>,
+    /// The MVPs and the pennants; `history` adds them from the log's settlement.
+    pub awards: Option<crate::awards::Awards>,
+}
+
+/// How the battle ended for everyone.
+#[derive(Clone, Copy)]
+pub enum Results<'a> {
+    /// The replay's results packet and where its columns are, while the game still keeps the replay.
+    Packet(&'a Value, &'a Columns),
+    /// What the settled log kept of it (`research_labels`), once the replay is gone.
+    Kept(&'a Value),
 }
 
 /// Everything a review is made of.
@@ -233,8 +246,7 @@ pub struct Input<'a> {
     pub players: &'a [Did],
     /// ("win" | "loss" | "draw", the battle's length in seconds), once the replay has told.
     pub end: Option<(&'a str, f64)>,
-    /// The replay's results packet and where its columns are, while the game still keeps the replay.
-    pub results: Option<(&'a Value, &'a Columns)>,
+    pub results: Option<Results<'a>>,
     /// The user's battles (recent.jsonl), with or without this one.
     pub rows: &'a [Row],
     pub id: &'a str,
@@ -294,6 +306,7 @@ pub fn review(i: &Input) -> Review {
         best,
         blamed,
         clan: i.clan.cloned(),
+        awards: None,
     }
 }
 
@@ -434,10 +447,12 @@ fn moments(i: &Input, who: &HashMap<i64, Who>, did: &HashMap<i64, &Did>) -> Vec<
     }
     melts(&frames, who, did, &mut found);
     zones(&frames, &mut found);
-    if let Some((results, c)) = i.results.filter(|(_, c)| !c.own_full && c.damage == c.raw_exp + KNOWN) {
-        told(results, c.damage, who, &mut found);
+    if let Some(results) = i.results {
+        told(results, who, &mut found);
     }
-    found.sort_by(|x: &(f64, Moment), y| y.0.total_cmp(&x.0));
+    // equals the earlier first, then by account: what found them went through hash maps, whose order changes every time
+    let when = |m: &Moment| m.sec.unwrap_or(f64::INFINITY);
+    found.sort_by(|(x, a): &(f64, Moment), (y, b)| y.total_cmp(x).then(when(a).total_cmp(&when(b))).then(a.account.cmp(&b.account)));
     let mut kinds: Vec<&str> = Vec::new();
     let (mut first, mut rest) = (Vec::new(), Vec::new());
     for (strength, m) in found {
@@ -543,9 +558,17 @@ fn fires(frames: &[(f64, &Frame)], fires: f64, span: f64, found: &mut Vec<(f64, 
 /// (second, who sank somebody): by the results' killer column; without them, by whose credit for a sinking rose in
 /// the frame the ship went down (in logs since 2026-12-12; the user's own sinkings are not among those).
 fn kills(i: &Input, frames: &[(f64, &Frame)], who: &HashMap<i64, Who>) -> Vec<(f64, i64)> {
-    if let Some((results, c)) = i.results {
-        let rows = results["playersPublicInfo"].as_object().into_iter().flat_map(|o| o.values());
-        return rows.filter_map(|r| Some((r[c.life].as_f64().filter(|_| r[c.alive] == false)?, r[c.killer_db_id].as_i64().filter(|k| who.contains_key(k))?))).collect();
+    let sunk = |life: &Value, alive: &Value, killer: &Value| Some((life.as_f64().filter(|_| *alive == false)?, killer.as_i64().filter(|k| who.contains_key(k))?));
+    match i.results {
+        Some(Results::Packet(results, c)) => {
+            let rows = results["playersPublicInfo"].as_object().into_iter().flat_map(|o| o.values());
+            return rows.filter_map(|r| sunk(&r[c.life], &r[c.alive], &r[c.killer_db_id])).collect();
+        }
+        Some(Results::Kept(kept)) => {
+            let rows = kept["results"]["players"].as_array().into_iter().flatten();
+            return rows.filter_map(|p| sunk(&p["life_sec"], &p["alive"], &p["killer_account_raw"])).collect();
+        }
+        None => {}
     }
     let mut out = Vec::new();
     let mut before: HashMap<i64, &Seen> = HashMap::new();
@@ -712,17 +735,30 @@ fn zones(frames: &[(f64, &Frame)], found: &mut Vec<(f64, Moment)>) {
 }
 
 /// 点亮王 and 挨打王: the most spotting damage and the most potential damage in the results.
-fn told(results: &Value, damage: usize, who: &HashMap<i64, Who>, found: &mut Vec<(f64, Moment)>) {
-    let rows: Vec<(i64, &Vec<Value>)> = results["playersPublicInfo"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|r| Some((r[0].as_i64()?, r.as_array()?))).collect();
-    let cell = |r: &[Value], back: usize| damage.checked_sub(back).and_then(|c| r.get(c)).and_then(Value::as_f64).unwrap_or(0.0);
-    let mut most = |kind: &'static str, least: f64, of: &dyn Fn(&[Value]) -> f64| {
-        let top = rows.iter().filter_map(|(a, r)| Some((of(r), *a, who.get(a)?.ally))).max_by(|x, y| x.0.total_cmp(&y.0));
+fn told(results: Results, who: &HashMap<i64, Who>, found: &mut Vec<(f64, Moment)>) {
+    let num = |v: Option<&Value>| v.and_then(Value::as_f64).unwrap_or(0.0);
+    // (account, spotting damage, potential damage)
+    let rows: Vec<(i64, f64, f64)> = match results {
+        Results::Packet(results, c) if !c.own_full && c.damage == c.raw_exp + KNOWN => {
+            let cell = |r: &[Value], back: usize| num(c.damage.checked_sub(back).and_then(|c| r.get(c)));
+            let rows = results["playersPublicInfo"].as_object().into_iter().flat_map(|o| o.values());
+            rows.filter_map(|r| Some((r[0].as_i64()?, r.as_array()?))).map(|(a, r)| (a, cell(r, SPOT_BACK), TANK_BACK.map(|back| cell(r, back)).sum())).collect()
+        }
+        // Lesta's results have the spotting damage of the recorder alone: he is not the most of anything by that
+        Results::Kept(kept) if kept["schema_layout"].as_str().is_some_and(|l| l.starts_with("wg-")) => {
+            let tank = |p: &Value| ["agro_art", "agro_tpd", "agro_air", "agro_dbomb"].iter().map(|k| num(p.get(k))).sum();
+            kept["results"]["players"].as_array().into_iter().flatten().filter_map(|p| Some((p["account_id"].as_i64()?, num(p.get("spotting")), tank(p)))).collect()
+        }
+        _ => return,
+    };
+    let mut most = |kind: &'static str, least: f64, of: &dyn Fn(&(i64, f64, f64)) -> f64| {
+        let top = rows.iter().filter_map(|r| Some((of(r), r.0, who.get(&r.0)?.ally))).max_by(|x, y| x.0.total_cmp(&y.0));
         if let Some((value, account, ally)) = top.filter(|t| t.0 >= least) {
             found.push((value / least, Moment { kind, sec: None, account: Some(account), ally, value, span: None, zone: None }));
         }
     };
-    most("spot", SPOT, &|r| cell(r, SPOT_BACK));
-    most("tank", TANK, &|r| TANK_BACK.map(|back| cell(r, back)).sum());
+    most("spot", SPOT, &|r| r.1);
+    most("tank", TANK, &|r| r.2);
 }
 
 #[cfg(test)]
@@ -764,8 +800,7 @@ mod tests {
 
     fn ctx() -> due::Ctx {
         let expected = crate::expected::parse(&format!(r#"{{"data":{{"{BB}":{{"average_damage_dealt":60000.0,"average_frags":0.8,"win_rate":50.0}},"{CA}":{{"average_damage_dealt":40000.0,"average_frags":0.8,"win_rate":50.0}}}}}}"#)).unwrap();
-        let alerts = Thresholds { from: 300.0, span: 180.0, burst: 0.85, fires: 3.0, kills: 2.0, named_floor: 0.4 };
-        due::Ctx { expected, alerts: Some(alerts) }
+        due::Ctx { expected, alerts: radar_model_sys::call::<_, Option<Thresholds>>(radar_model_sys::op::THRESHOLDS, &()).flatten() }
     }
 
     fn told_of(frames: &[Frame], players: &[Did], end: Option<(&str, f64)>) -> Review {
@@ -897,6 +932,7 @@ mod tests {
 
     #[test]
     fn a_burst_is_measured_by_what_the_player_is_worth() {
+        if radar_model_sys::is_stub() { return; }
         let (b, c) = (battle(), ctx());
         // a whole battle is worth 60,000 of a battleship; of an enemy one, half of whose side's damage has a name, 30,000
         let frames = [
@@ -1022,6 +1058,7 @@ mod tests {
 
     #[test]
     fn a_normal_start_or_wobble_keeps_only_real_bursts() {
+        if radar_model_sys::is_stub() { return; }
         let (b, c) = (battle(), ctx());
         let run = |frames: &[Frame]| kinds(&Input { battle: &b, frames, players: &[], end: None, results: None, rows: &[], id: "", ctx: Some(&c), clan: None });
         let not_exact = |damage, credit| Seen { exact: false, ..seen(1, damage, credit, None) };
@@ -1057,6 +1094,7 @@ mod tests {
 
     #[test]
     fn fires_and_streaks() {
+        if radar_model_sys::is_stub() { return; }
         let (b, c) = (battle(), ctx());
         let fire = |n: i64, value: f64| Alert { account: acc(n), ally: n <= 4, kind: Kind::Fire, value };
         let frames = [
@@ -1079,8 +1117,29 @@ mod tests {
             rows.insert(acc(victim).to_string(), json!(r));
         }
         let (results, columns) = (json!({ "playersPublicInfo": rows }), crate::recent::digest::columns_of(&json!({ "clientVersionFromExe": "15,11,0,1" }), &json!({ "playersPublicInfo": { "1": vec![0; 550] } })).unwrap());
-        let i = Input { frames: &[], results: Some((&results, columns)), ..i };
+        let i = Input { frames: &[], results: Some(Results::Packet(&results, columns)), ..i };
         assert_eq!(kinds(&i), [("streak", Some(ME), 3.0)]);
+    }
+
+    #[test]
+    fn equal_moments_come_the_earlier_first() {
+        if radar_model_sys::is_stub() { return; }
+        let (b, c) = (battle(), ctx());
+        // everybody sank two in a row, 8 first and 1 last, but 1 and 2 in the same second: more than there is room for
+        let mut rows = serde_json::Map::new();
+        for n in 1..=8i64 {
+            for k in 0..2 {
+                let mut r = vec![json!(0); 550];
+                (r[0], r[21], r[22], r[420]) = (json!(n * 10 + k), json!(false), json!(1000 - n.max(2) * 50 + k * 10), json!(acc(n)));
+                rows.insert((n * 10 + k).to_string(), json!(r));
+            }
+        }
+        let (results, columns) = (json!({ "playersPublicInfo": rows }), crate::recent::digest::columns_of(&json!({ "clientVersionFromExe": "15,11,0,1" }), &json!({ "playersPublicInfo": { "1": vec![0; 550] } })).unwrap());
+        let i = Input { battle: &b, frames: &[], players: &[], end: None, results: Some(Results::Packet(&results, columns)), rows: &[], id: "", ctx: Some(&c), clan: None };
+        assert_eq!(kinds(&i), [8, 7, 6, 5, 4].map(|n| ("streak", Some(acc(n)), 2.0)));
+        // the same second: the smaller account
+        let late = json!({ "playersPublicInfo": rows.into_iter().filter(|(k, _)| k.as_str() < "30").collect::<serde_json::Map<_, _>>() });
+        assert_eq!(kinds(&Input { results: Some(Results::Packet(&late, columns)), ..i }), [1, 2].map(|n| ("streak", Some(acc(n)), 2.0)));
     }
 
     #[test]
@@ -1138,11 +1197,11 @@ mod tests {
         }
         let results = json!({ "playersPublicInfo": rows });
         let columns = |version: &str, len: usize| crate::recent::digest::columns_of(&json!({ "clientVersionFromExe": version }), &json!({ "playersPublicInfo": { "1": vec![0; len] } })).unwrap();
-        let i = Input { battle: &b, frames: &[], players: &[], end: None, results: Some((&results, columns("15,11,0,1", 550))), rows: &[], id: "", ctx: None, clan: None };
+        let i = Input { battle: &b, frames: &[], players: &[], end: None, results: Some(Results::Packet(&results, columns("15,11,0,1", 550))), rows: &[], id: "", ctx: None, clan: None };
         // the most of each, when it is enough; somebody who was not in the battle is nobody
         assert_eq!(kinds(&i), [("spot", Some(acc(4)), 90000.0), ("tank", Some(ME), 2100000.0)]);
         // a client whose columns are not known by name tells neither
-        assert!(kinds(&Input { results: Some((&results, columns("13,10,0,1", 485))), ..i }).is_empty());
+        assert!(kinds(&Input { results: Some(Results::Packet(&results, columns("13,10,0,1", 485))), ..i }).is_empty());
     }
 
     #[test]
@@ -1165,8 +1224,8 @@ mod tests {
         };
         let (lesta, wg) = (cols(true), cols(false));
         let base = Input { battle: &b, frames: &[], players: &[], end: None, results: None, rows: &[], id: "", ctx: None, clan: None };
-        assert!(kinds(&Input { results: Some((&results, &lesta)), ..base }).is_empty());
-        assert_eq!(kinds(&Input { results: Some((&results, &wg)), ..base }), [("spot", Some(acc(4)), 90000.0), ("tank", Some(ME), 2100000.0)]);
+        assert!(kinds(&Input { results: Some(Results::Packet(&results, &lesta)), ..base }).is_empty());
+        assert_eq!(kinds(&Input { results: Some(Results::Packet(&results, &wg)), ..base }), [("spot", Some(acc(4)), 90000.0), ("tank", Some(ME), 2100000.0)]);
     }
 
     #[test]

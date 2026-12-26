@@ -5,7 +5,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, ShellExecuteW};
+use windows::Win32::UI::Shell::{FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -44,6 +44,14 @@ fn default_name() -> HSTRING {
     HSTRING::from(&*crate::lang::t(&format!("海猴通鉴-备份-{:04}{:02}{:02}.zip", t.wYear, t.wMonth, t.wDay)))
 }
 
+/// `海猴通鉴日志-20261213-214503.txt`, by the machine's local time.
+fn log_name() -> HSTRING {
+    // SAFETY: takes nothing
+    let t = unsafe { GetLocalTime() };
+    let stamp = format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    HSTRING::from(format!("{}-{stamp}.txt", crate::lang::t("海猴通鉴日志")))
+}
+
 /// The zip the user picks: one to read (`open`) or one to write, which the dialog has asked about if it is there
 /// already. None when he cancels. Blocks until then, so it is called on a thread of its own: the window's thread
 /// drops what reaches it while it is inside a call (kit's `tell`), and would stand still behind the dialog.
@@ -66,9 +74,15 @@ pub(super) fn pick_watchlist(owner: isize) -> Option<PathBuf> {
     show(true, owner, Kind::WatchList)
 }
 
-/// What is picked: the backup zip, a replay, a folder, or an ApeRadar WatchList.json.
+/// The text file 导出诊断日志 writes. Blocks as `pick` does.
+pub(super) fn pick_log(owner: isize) -> Option<PathBuf> {
+    show(false, owner, Kind::Log)
+}
+
+/// What is picked: the log's text file, the backup zip, a replay, a folder, or an ApeRadar WatchList.json.
 enum Kind {
     Zip,
+    Log,
     Replay(Option<PathBuf>),
     Folder(Option<PathBuf>),
     WatchList,
@@ -84,6 +98,7 @@ fn show(open: bool, owner: isize, what: Kind) -> Option<PathBuf> {
             // in the language of the thread, which the caller set
             let kind_label = match what {
                 Kind::Zip => "海猴通鉴备份 (*.zip)",
+                Kind::Log => "诊断日志 (*.txt)",
                 Kind::WatchList => "ApeRadar 关注名单 (*.json)",
                 _ => "对局录像 (*.wowsreplay)",
             };
@@ -104,13 +119,19 @@ fn show(open: bool, owner: isize, what: Kind) -> Option<PathBuf> {
                 Kind::WatchList => {
                     dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.json") }]).ok()?;
                 }
+                Kind::Log => {
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.txt") }]).ok()?;
+                    dialog.SetDefaultExtension(w!("txt")).ok()?;
+                    // the export never replaces a file: do not offer to
+                    dialog.SetOptions(dialog.GetOptions().ok()? & !FOS_OVERWRITEPROMPT).ok()?;
+                }
                 Kind::Zip => {
                     dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: kind, pszSpec: w!("*.zip") }]).ok()?;
                     dialog.SetDefaultExtension(w!("zip")).ok()?;
                 }
             }
             if !open {
-                dialog.SetFileName(&default_name()).ok()?;
+                dialog.SetFileName(&if matches!(what, Kind::Log) { log_name() } else { default_name() }).ok()?;
             }
             dialog.Show(Some(HWND(owner as _))).ok()?; // an error here is the user's Cancel
             let path = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

@@ -39,11 +39,23 @@ struct State {
     zones: Vec<(Sec, u32, u32, i64, Int, Int, Num)>,
     picks: Vec<(Sec, u32, u32, i64, i64)>,
     loading: Vec<(Sec, u32, u32, i64, Int, Int, Int, Int)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    setup_changes: Vec<(Sec, u32, u32, i64, u8, u32, u8, Json, u8)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stock: Vec<(Sec, u32, u32, i64, u32, u8, u8, Int, Int, Int, Int, Int, Int, Option<f64>, u8)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    minimap: Vec<(Sec, u32, u32, i64, u16, u16, u8, u8)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    weapon: Vec<(Sec, u32, u32, i64, u32, u8, i64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    air_targets: Vec<(Sec, u32, u32, i64, u32, u8, i64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    main_squadron: Vec<(Sec, u32, u32, i64, u32, u8, i64)>,
 }
 
 #[derive(Default, Serialize)]
 struct Events {
-    guns: Vec<(Sec, u32, u32, i64, u8, Int)>,
+    guns: Vec<Gun>,
     aircraft: Vec<(Sec, u32, u32, i64, Int, u32, usize, u8)>,
     depth: Vec<(Sec, u32, u32, i64, u32, usize)>,
     smoke: Vec<(Sec, u32, u32, u8, Num)>,
@@ -53,7 +65,22 @@ struct Events {
     consumables: Vec<(Sec, u32, u32, i64, Num, Int)>,
     consumable_status: Vec<(Sec, u32, u32, i64, i64, u8)>,
     shots: Vec<(Sec, u32, u32, i64, Int, usize, u8)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    consumable_targets: Vec<(Sec, u32, u32, i64, i64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    weapon_state: Vec<(Sec, u32, u32, i64, u32, i64, i64, u8)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ammo: Vec<(Sec, u32, u32, i64, u32, i64, i64, i64, u8)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    manual_aa: Vec<(Sec, u32, u32, i64, u32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    aimed_aa: Vec<(Sec, u32, u32, i64, u32, i64, i64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    special: Vec<(Sec, u32, u32, i64, u32, u8, i64, usize)>,
 }
+
+#[derive(Serialize)]
+struct Gun(Sec, u32, u32, i64, u8, Int, #[serde(skip_serializing_if = "Option::is_none")] Option<u32>);
 
 #[derive(Default)]
 struct Last {
@@ -100,6 +127,7 @@ pub(super) struct Trace {
     pick_owners: usize,
     buff_items: usize,
     target_totals: BTreeMap<i64, f64>,
+    signals: Option<Box<signals::Signals>>,
 }
 
 impl Decoder {
@@ -169,7 +197,12 @@ macro_rules! row {
 mod joint_export;
 mod ordnance;
 mod properties;
+mod combat;
+mod minimap;
 mod quality;
+mod setup;
+mod signals;
+mod stock;
 pub use joint_export::{JointCursor, JointWatermark};
 use properties::Buff;
 
@@ -228,6 +261,7 @@ impl Trace {
         let visible = !d.away.contains(&id);
         if visible && matches!(kind, 5 | 7 | 0x23) {
             self.properties(d, ent, id, kind, data, clock);
+            self.ship_signals(d, ent, id, kind, data, clock);
         }
         let last = self.ships.get_mut(&id).expect("entry above");
         let transition = last.visible != Some(visible);
@@ -348,9 +382,14 @@ impl Trace {
             let radius = d.entities.get(id).and_then(|e| e.get(&d.defs, "radius")).and_then(number).filter(|r| *r > 0.);
             self.rules.zones.push((*id, point.map(|v| v.0), point.map(|v| v.1), radius));
         }
+        if let Some(own) = d.me().and_then(|p| p.vehicle).filter(|_| self.signals.is_some()) {
+            self.drop_own(own);
+        }
+        let mut roster = self.seats(d);
+        self.add_setups(&mut roster);
         json!({
             "rules":self.rules,
-            "roster":self.seats(d),
+            "roster":roster,
             "ship_state":self.state,
             "combat_events":self.events,
             "quality":{"decode_errors":self.errors,"invalid_observations":self.invalid,"truncated":self.truncated,
@@ -494,6 +533,7 @@ impl Trace {
             row!(self, clock, state.loading, id, flags[0], flags[1], flags[2], flags[3]);
             seat.loading = Some(flags);
         }
+        self.roster_setup(id, clock, fields);
     }
 
     fn seats(&self, d: &Decoder) -> Vec<Json> {
@@ -554,7 +594,8 @@ impl Trace {
             self.last_valid_sec = self.sec;
             self.rules.clock_start_ms.get_or_insert(clock);
         }
-        if duration.is_some() {
+        // the countdown has a length of its own (30 seconds): only the running battle's is the rule
+        if stage == Some(0) && duration.is_some() {
             self.rules.duration_limit = duration;
         }
         if self.state.clock.last().is_none_or(|r| (r.3, r.4) != (stage, left)) {
@@ -773,11 +814,23 @@ impl Trace {
             self.invalid();
             return;
         }
+        let mut target = None;
         let kind = match args.first() {
             Some(Value::Int(k)) if (0..=255).contains(k) => Some(*k),
+            // the consumable is the second byte of every length known; 11 bytes also name the ship it was used on,
+            // 10 a place, which is not kept
             Some(Value::Bytes(b)) => match b.as_slice() {
-                [1, k] => Some(i64::from(*k)),
-                _ => None,
+                [1, k] | [_, k, _, _, _, _, _, _, _, _] => Some(i64::from(*k)),
+                [_, k, _, a, b, c, d, _, _, _, _] => {
+                    target = Some(u32::from_le_bytes([*a, *b, *c, *d]));
+                    Some(i64::from(*k))
+                }
+                _ => {
+                    if self.signals.is_some() {
+                        self.channels.count("consumables", "length");
+                    }
+                    None
+                }
             },
             _ => None,
         };
@@ -793,7 +846,11 @@ impl Trace {
         if kind.is_none() || left.is_none() {
             self.channels.fail("consumables");
         }
+        let before = self.seq;
         row!(self, t, events.consumables, id, left, kind);
+        if let Some(target) = target.filter(|_| self.seq > before) {
+            self.consumable_target(t, id, target);
+        }
     }
 
     pub(super) fn shots(&mut self, clock: f64, owner: i64, params: Int, count: usize, kind: u8) {

@@ -5,35 +5,46 @@ pub use radar_model_sys::{Adapter, Hyper, Personal};
 
 /// The rules the file's battles were learned under; with the module's build it is the file's `learned` (`stamp`).
 /// 3 (2026-12-17): only from what the models were given while the battle was played (`history::seats`), and only
-/// with the user's own stats among it. 2 looked the players up in the cache afterwards, 1 did so on a new install
-const RULES: u32 = 3;
+/// 4 separates errors with visible stats from errors with a hidden seat.
+const RULES: u32 = 4;
 
 /// What a file must carry as `learned` to be used: these rules and this build of the win module. The file is what
 pub fn stamp() -> String {
-    format!("{RULES}/{}", radar_model_sys::LIB_ID)
+    format!("{RULES}/{}", model())
 }
 
-/// Battles before `blind` says anything, and the mean p(1 − p) of the model's chances over them from which it does.
-/// A model that knows the players spreads its chances (this machine's 80 battles: 0.15; the user's seat alone: 0.21);
-/// one that knows nobody says 50% every time (0.246, and 0.247 in the file of 2026-12-16 that read 70% for 46%).
-const BLIND_AFTER: u64 = 30;
-const BLIND_PQ: f64 = 0.24;
+/// The build whose forecasts this one gives, bit for bit: what was learned under that holds.
+pub fn model() -> &'static str {
+    radar_model_sys::stamp_lib_id()
+}
 
-/// it took for the model's error is the user's whole skill. Such a correction is not used (`load`), whatever let
-/// it happen. `h0` is the decayed sum of p(1 − p); over the same weights it gives their mean.
 pub fn blind(a: &Adapter) -> bool {
-    let g = a.hyper.gamma;
-    let weights = if g < 1.0 { (1.0 - g.powf(a.n_battles as f64)) / (1.0 - g) } else { a.n_battles as f64 };
-    a.n_battles >= BLIND_AFTER && a.h0 / weights >= BLIND_PQ
+    radar_model_sys::prepared::number(10, &[a.hyper.gamma, a.n_battles as f64, a.h0]) != 0.
 }
-
 pub fn file(data: &Path, account: i64) -> PathBuf {
     data.join(format!("personal-{account}.json"))
 }
 
-/// The account number of `personal-<account>.json`: canonical positive decimal (no sign, no leading zero).
+/// Keep the original public filename. A hidden seat has a different baseline at both prediction times.
+pub fn for_source(data: &Path, account: i64, hidden: bool) -> PathBuf {
+    if hidden {
+        data.join(format!("personal-hidden-{account}.json"))
+    } else {
+        file(data, account)
+    }
+}
+
+pub fn source(view: &crate::battle::BattleView) -> Option<bool> {
+    use crate::fetch::Status;
+    match view.allies.players.iter().find(|p| p.is_self)?.status {
+        Status::Ready => Some(false),
+        Status::Hidden => Some(true),
+        _ => None,
+    }
+}
+
 pub fn account_of(file_name: &str) -> Option<u64> {
-    let digits = file_name.strip_prefix("personal-")?.strip_suffix(".json")?;
+    let digits = file_name.strip_prefix("personal-hidden-").or_else(|| file_name.strip_prefix("personal-"))?.strip_suffix(".json")?;
     if digits.is_empty() || digits.len() > 20 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -76,6 +87,15 @@ pub fn read(path: &Path, hyper: Hyper) -> Result<Personal> {
 
 /// Written whole beside and swapped in, so a crash never leaves half a file.
 pub fn save(p: &Personal, path: &Path) -> Result<()> {
+    // Preserve the previous mixed file on the first write after the rules change.
+    if let Ok(bytes) = std::fs::read(path) {
+        if serde_json::from_slice::<serde_json::Value>(&bytes).ok().is_some_and(|v| v["learned"].as_str().is_some_and(|s| s.starts_with("3/"))) {
+            let backup = path.with_extension("json.before-split");
+            if crate::own::absent(&backup) {
+                crate::cache::replace(&backup, bytes)?;
+            }
+        }
+    }
     let mut v = serde_json::to_value(p)?;
     v["learned"] = stamp().into();
     crate::cache::replace(path, serde_json::to_vec(&v)?)?;
@@ -85,42 +105,66 @@ pub fn save(p: &Personal, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use radar_model_sys::{call, op, StepIn};
+
+    fn hyper() -> Hyper {
+        crate::plan_a::Mode::NoApi.hyper()
+    }
+
+    #[test]
+    fn hidden_split_keeps_the_previous_mixed_adapter_but_never_uses_it() {
+        let dir = std::env::temp_dir().join(format!("potato-personal-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (open, hidden) = (for_source(&dir, 7, false), for_source(&dir, 7, true));
+        let old = serde_json::to_vec(&serde_json::json!({"learned":format!("3/{}",radar_model_sys::LIB_ID),"pre":{"n_battles":52}})).unwrap();
+        std::fs::write(&open, &old).unwrap();
+        let h = hyper();
+        assert_eq!(load(&open, h).pre.n_battles, 0);
+        let mut me = Personal::new(h);
+        me.pre.n_battles = 2;
+        save(&me, &hidden).unwrap();
+        me.pre.n_battles = 1;
+        save(&me, &open).unwrap();
+        assert_eq!(std::fs::read(open.with_extension("json.before-split")).unwrap(), old);
+        assert_eq!((load(&open, h).pre.n_battles, load(&hidden, h).pre.n_battles), (1, 2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_file_learned_under_older_rules_starts_afresh() {
         let path = std::env::temp_dir().join(format!("potato-radar-personal-rules-{}.json", std::process::id()));
-        let mut me = Personal::new(Hyper::default());
-        (me.pre.n_battles, me.pre.s0) = (215, 11.97);
+        let mut me = Personal::new(hyper());
+        (me.pre.n_battles, me.pre.s0) = (3, 0.5);
         save(&me, &path).unwrap();
-        assert_eq!(read(&path, Hyper::default()).unwrap(), me);
+        assert_eq!(read(&path, hyper()).unwrap(), me);
         // as a version before 2026-12-16 wrote it: the same numbers without `learned`
         std::fs::write(&path, serde_json::to_vec(&me).unwrap()).unwrap();
-        assert_eq!(read(&path, Hyper::default()).unwrap(), Personal::new(Hyper::default()));
+        assert_eq!(read(&path, hyper()).unwrap(), Personal::new(hyper()));
         // as another build of the module, or the rules of 2026-12-16, left it
         for learned in [serde_json::json!(2), serde_json::json!(format!("{RULES}/0000000000000000"))] {
             let mut v = serde_json::to_value(&me).unwrap();
             v["learned"] = learned;
             std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
-            assert_eq!(read(&path, Hyper::default()).unwrap(), Personal::new(Hyper::default()));
+            assert_eq!(read(&path, hyper()).unwrap(), Personal::new(hyper()));
         }
         std::fs::remove_file(&path).unwrap();
     }
 
-    fn after(n: u64, p: f64, won: f64) -> Adapter {
-        let mut a = Adapter::new(Hyper { gamma: 0.985, ..Hyper::default() });
-        for _ in 0..n {
-            (a.s0, a.h0, a.n_battles) = (0.985 * a.s0 + won - p, 0.985 * a.h0 + p * (1.0 - p), a.n_battles + 1);
-        }
-        a
+    fn after(n: usize, z: f64) -> Adapter {
+        (0..n).fold(Adapter::new(hyper()), |a, i| {
+            let one = StepIn { adapter: a, z, won: i % 3 > 0, cls: "ca".into(), in_div: false, worth: None, id: format!("battle-{i}") };
+            call::<_, (bool, Adapter)>(op::STEP, &one).expect("the library takes a battle").1
+        })
     }
 
     #[test]
     fn a_correction_learned_from_a_model_that_knew_nobody_is_not_used() {
-        // 2026-12-16, a 65% player on a new install: 215 battles, every one called near 50%
-        let blinded = after(215, 0.53, 0.69);
-        assert!((blinded.h0 - 15.83).abs() < 0.3 && blind(&blinded));
-        // chances as spread as with the user's seat alone known (√(0.25 − 0.21) = 0.2 from 50%), and as few battles as say nothing yet
-        assert!(!blind(&after(215, 0.70, 0.72)) && !blind(&after(29, 0.5, 0.69)));
+        if radar_model_sys::is_stub() { return; }
+        // a great many battles, every one called even
+        let blinded = after(400, 0.0);
+        assert!(blind(&blinded));
+        // forecasts that told the battles apart, and too few battles to say anything
+        assert!(!blind(&after(400, 2.0)) && !blind(&after(1, 0.0)) && !blind(&Adapter::new(hyper())));
         let path = std::env::temp_dir().join(format!("potato-radar-personal-blind-{}.json", std::process::id()));
         let mut me = Personal::new(blinded.hyper);
         me.pre = blinded;
@@ -158,10 +202,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("personal-1.json");
         std::fs::create_dir(dir.join("personal-1.json.tmp")).unwrap();
-        let mut me = Personal::new(Hyper::default());
+        let mut me = Personal::new(hyper());
         me.pre.n_battles = 3;
         save(&me, &path).unwrap();
-        assert_eq!(read(&path, Hyper::default()).unwrap(), me);
+        assert_eq!(read(&path, hyper()).unwrap(), me);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

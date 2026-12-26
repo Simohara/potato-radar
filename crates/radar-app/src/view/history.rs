@@ -19,11 +19,11 @@ fn day_of(date: &str) -> (String, String) {
     (recent::today(&stamp), part(11..16).to_string())
 }
 
-/// Logged battles visible under the currently selected account, keyed by battle id.
+/// Logged battles visible under the current account filter (all accounts when none is selected), keyed by battle id.
 pub(super) fn logged_map<'a>(d: &'a Lists<'a>) -> HashMap<&'a str, &'a Past> {
     let acc_filter = d.recent.and_then(|g| {
         let a = &g.answer;
-        let id = a.account.or_else(|| a.accounts.first().map(|x| x.id))?;
+        let id = a.account?;
         let is_default = a.accounts.first().is_none_or(|x| x.id == id);
         Some((id, is_default))
     });
@@ -133,13 +133,16 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     let segments = mode_counts(all_days);
     let mode = active_mode(v.mode, &segments);
     let hist_tip = if mode == recent::BattleMode::Clan { "hist_clan" } else { "hist" };
-    let (title_bottom, top) = if segments.len() < 2 {
+    // the title, the switch between accounts, that between modes: the last on a line of its own where they do not fit
+    let title_x = pen.pane.0 + 2.0;
+    let tw = pen.width("历史", (17.0, 600, INK));
+    let who_x = title_x + tw + 14.0;
+    let who = d.recent.and_then(|g| account_label(&g.answer));
+    let (title_top, title_bottom, top) = if segments.len() < 2 {
         let top = heading(pen, y, "历史", hist_tip, &[], None, 0.0);
-        (top - 6.0, top)
+        (y + 14.0, top - 6.0, top)
     } else {
-        let title_x = pen.pane.0 + 2.0;
-        let tw = pen.width("历史", (17.0, 600, INK));
-        let sw_x = title_x + tw + 14.0;
+        let sw_x = who_x + who.as_ref().map_or(0.0, |w| account_width(pen, w) + 14.0);
         let sw_w = mode_switch_width(pen, &segments);
         if sw_x + sw_w <= pen.pane.1 {
             let row_top = y + 10.0;
@@ -149,13 +152,16 @@ pub(super) fn history(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             pen.item(Kind::Line { points: vec![(title_x, t_top + 26.0), (title_x + tw, t_top + 26.0)], width: 1.0, color: DEAD, dash: Some((1.0, 1.0)) });
             pen.tip(Rect::new(title_x, t_top, tw, 26.5), hist_tip);
             let bottom = mode_switch(pen, &segments, mode, v, sw_x, row_top, pen.pane.1 - sw_x);
-            (bottom, bottom + 10.0)
+            (t_top, bottom, bottom + 10.0)
         } else {
             let title_below = heading(pen, y, "历史", hist_tip, &[], None, 0.0);
             let bottom = mode_switch(pen, &segments, mode, v, pen.pane.0, title_below + 2.0, pen.pane.1 - pen.pane.0);
-            (bottom, bottom + 10.0)
+            (y + 14.0, bottom, bottom + 10.0)
         }
     };
+    if let Some(who) = who {
+        account_switch(pen, v, &who, who_x, title_top + 13.0, pen.pane.1 - who_x);
+    }
     // a notice goes between the title and the card
     let below = d.recent.map_or(title_bottom, |got| notice(pen, got, title_bottom));
     let top = if below > title_bottom { below + 8.0 } else { top };
@@ -306,12 +312,10 @@ fn day_head(pen: &mut Pen, a: &Answer, mode: recent::BattleMode, day: &str, row:
     }
 }
 
-/// At the top of an opened battle's 重点: its ship, its verdict and why, and its fact tiles. Returns the bottom.
-pub(super) fn verdict(pen: &mut Pen, b: &Brief, clan: bool, d: &Lists, v: &View, y: f32) -> f32 {
-    let is_clan = clan || b.mode == "clan";
+/// At the top of an opened battle's 重点: its ship, and which battle it was. Returns the bottom.
+pub(super) fn title(pen: &mut Pen, b: &Brief, clan: bool, d: &Lists, y: f32) -> f32 {
     let empty = Answer::default();
     let a = d.recent.map_or(&empty, |g| &g.answer);
-    let narrow = narrowest(cq(v));
     let (left, right) = pen.pane;
     let top = y + 14.0;
     let line = top + base(25.5, 17.0);
@@ -320,26 +324,17 @@ pub(super) fn verdict(pen: &mut Pen, b: &Brief, clan: bool, d: &Lists, v: &View,
     let nw = pen.width(&name, title);
     pen.text(&name, left + 2.0, line, Align::Left, title);
     let tier = a.ships.get(&b.ship).map_or(0, |s| s.tier);
-    pen.ell(&recent::battle_subtitle_for(b, tier, is_clan), left + 2.0 + nw + 10.0, line, right - left - nw - 14.0, Align::Left, (15.0, 500, MUTE));
+    pen.ell(&recent::battle_subtitle_for(b, tier, clan), left + 2.0 + nw + 10.0, line, right - left - nw - 14.0, Align::Left, (15.0, 500, MUTE));
 
-    let mut top = top + 26.5 + 6.0;
-    if !b.v.is_empty() && !is_clan {
-        let reason = recent::reason(b);
-        let label = recent::battle_label(&b.v);
-        let pad = if narrow { 5.0 } else { 8.0 };
-        let tw = pen.width(label, (15.0, 600, INK)) + 2.0 * pad;
-        let (tx, room) = (left + 16.0 + tw + 12.0, right - 16.0 - (left + 16.0 + tw + 12.0));
-        let say = (15.0, 400, SAY);
-        let lines = wrap(&crate::lang::t(&reason), room, &|t| pen.wide(t, say)).len().max(1) as f32;
-        let h = 24.0 + 24.0 * lines;
-        pen.fill(left, top, right - left, h, 8.0, WHITE);
-        let t = tag(pen, left + 16.0, top + h / 2.0, label, recent::battle_tone(&b.v), pad, false, tw);
-        pen.say(t, "reason", Words::Text(reason.clone()), true, NAV - 17.0);
-        flow(pen, &[(reason, false)], tx, top + 12.0 + base(24.0, 15.0), room, 24.0, say, say);
-        top += h + 14.0;
-    }
+    top + 25.5
+}
 
-    let facts = recent::facts_for(b, is_clan);
+/// Under it, of a clan battle: its fact tiles. Returns the bottom.
+pub(super) fn clan_facts(pen: &mut Pen, b: &Brief, v: &View, y: f32) -> f32 {
+    let narrow = narrowest(cq(v));
+    let (left, right) = pen.pane;
+    let top = y + 7.0;
+    let facts = recent::clan_facts(b);
     let rows = facts.chunks(3).count();
     let block = Rect::new(left, top, right - left, rows as f32 * 68.0 + rows.saturating_sub(1) as f32);
     pen.item(Kind::PushClip { rect: block, radius: 8.0 });

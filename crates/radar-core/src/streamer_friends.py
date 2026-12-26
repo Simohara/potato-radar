@@ -76,13 +76,15 @@ def _is_text(x):
 def _people(cc, group):
     """[(account id, name)] of a group, each once, by id."""
     found = []
+    seen = {}
     for f in group:
         if cc.accountSimple not in f:
             continue
         # one contact without a good id skipped, not the whole group lost
         i = _try(lambda: int(f.accountSimple.dbId))
-        if i is None or i in [p[0] for p in found]:
+        if i is None or i in seen:
             continue
+        seen[i] = 1
         name = _try(lambda: f.accountName.name, '') or ''
         found.append((i, name if _is_text(name) else ''))
     found.sort()

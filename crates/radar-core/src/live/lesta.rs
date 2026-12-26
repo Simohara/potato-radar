@@ -761,7 +761,7 @@ pub(crate) mod tests {
         assert_eq!(read.unwrap(), [(7, "me".into(), 2, "50".into()), (8, "you".into(), 0, "51".into())]);
     }
 
-    /// The real temp.korablireplay of a battle loading (LESTA_TEMP=<file>; `E:\code\reps\来\live`): the whole roster
+    /// The real temp.korablireplay of a battle loading (LESTA_TEMP=<file>): the whole roster
     /// read from it, as an arena file without `vehicles` and as the decoder follows it.
     #[test]
     #[ignore = "reads a Lesta temp replay: LESTA_TEMP=<file>"]

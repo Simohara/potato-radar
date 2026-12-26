@@ -1,4 +1,5 @@
-//! 帮助/赞赏: segmented switcher for FAQ + feedback (`assets/help.json`) and the Sponsor page.
+//! 帮助/赞赏: segmented switcher for FAQ (`assets/help.json`, then the statement `assets/statement-*.txt`) + feedback, and the
+//! Sponsor page.
 use super::parts::{NOLOG, RULE};
 use super::*;
 use crate::lang::{fmt, t};
@@ -9,11 +10,31 @@ pub(super) struct Qa {
     pub cat: String,
     pub q: String,
     pub a: String,
+    #[serde(default)]
+    pub store: Vec<(String, String)>,
 }
-pub(super) static FAQ: LazyLock<Vec<Qa>> = LazyLock::new(|| serde_json::from_str(include_str!("../../assets/help.json")).unwrap_or_default());
-static FAQ_TW: LazyLock<Vec<Qa>> = LazyLock::new(|| serde_json::from_str(include_str!("../../assets/help-tw.json")).unwrap_or_default());
-static FAQ_EN: LazyLock<Vec<Qa>> = LazyLock::new(|| serde_json::from_str(include_str!("../../assets/help-en.json")).unwrap_or_default());
-static FAQ_JA: LazyLock<Vec<Qa>> = LazyLock::new(|| serde_json::from_str(include_str!("../../assets/help-ja.json")).unwrap_or_default());
+impl Qa {
+    pub(super) fn said(&self, text: &str, store: bool) -> String {
+        self.store.iter().filter(|_| store).fold(text.to_owned(), |s, (from, to)| s.replace(from, to))
+    }
+}
+pub(super) static FAQ: LazyLock<Vec<Qa>> = LazyLock::new(|| read(include_str!("../../assets/help.json"), "软件声明"));
+static FAQ_TW: LazyLock<Vec<Qa>> = LazyLock::new(|| read(include_str!("../../assets/help-tw.json"), "軟體聲明"));
+static FAQ_EN: LazyLock<Vec<Qa>> = LazyLock::new(|| read(include_str!("../../assets/help-en.json"), "Statement"));
+static FAQ_JA: LazyLock<Vec<Qa>> = LazyLock::new(|| read(include_str!("../../assets/help-ja.json"), "ソフトウェア声明"));
+
+/// The software's statement, in Chinese and in English whatever the window's language.
+pub(super) const STATEMENT: [(&str, &str); 2] = [
+    ("软件声明（中文）", include_str!("../../assets/statement-zh.txt")),
+    ("Software Statement (English)", include_str!("../../assets/statement-en.txt")),
+];
+
+/// One language's questions, then the statement under a category of its own, `cat`.
+fn read(json: &str, cat: &str) -> Vec<Qa> {
+    let mut faq: Vec<Qa> = serde_json::from_str(json).unwrap_or_default();
+    faq.extend(STATEMENT.map(|(q, a)| Qa { cat: cat.into(), q: q.into(), a: a.into(), store: Vec::new() }));
+    faq
+}
 
 pub(super) struct HelpCategory {
     pub name: String,
@@ -66,6 +87,7 @@ pub(super) fn cat_of(faq_idx: usize) -> usize {
 const ROW: f32 = 48.0;
 const LINE_H: f32 = 24.0;
 const ANSWER: Ink = (15.0, 400, INK);
+const STRONG: Ink = (15.0, 600, INK);
 const SUBHEADING_INK: Ink = (14.5, 600, INK);
 const SUBHEADING_H: f32 = 22.0;
 const CALLOUT_INK: Ink = (14.5, 500, INK);
@@ -83,12 +105,18 @@ const BMC_BG: Color = Color::hex(0xffdd00, 1.0);
 const BMC_HOVER: Color = Color::hex(0xf2cf00, 1.0);
 const SPONSOR_COPY: Ink = (14.5, 400, EVEN);
 
+/// 反馈 waits for the window about the author's server, which the Store version names otherwise.
+fn consent(v: &View) -> &'static str {
+    if v.store { "help_feedback_consent_store" } else { "help_feedback_consent" }
+}
+
 /// Heading row (`帮助 | 赞赏` segmented pill + clickable `"反馈 ›"` on the Help sub-page), then active sub-page.
 pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     pen.section("feedback");
     let (left, right) = (pen.pane.0, pen.pane.1);
     let top_row = y + 10.0;
-    help_switch(pen, v, left, top_row);
+    let tabs = [(Hit::HelpTab(HelpTab::Help), "帮助"), (Hit::HelpTab(HelpTab::Sponsor), "赞赏")];
+    let switch_w = switch(pen, v, left, top_row, tabs, usize::from(v.help_tab == HelpTab::Sponsor), v.fx.help_tab);
 
     if v.help_tab == HelpTab::Sponsor {
         let top = top_row + 32.0 + 12.0;
@@ -101,6 +129,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         return bottom;
     }
 
+    let avail = (right - left).max(0.0);
     let fb = d.feedback;
     let is_open = fb.is_some_and(|f| f.open);
     let entry_label = if is_open { "收起反馈" } else { "反馈 ›" };
@@ -116,20 +145,78 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         },
     );
     let ew = pen.width(entry_label, entry_ink);
-    let btn_rect = Rect::new(right - ew - 16.0, top_row + 1.0, ew + 16.0, 30.0);
-    let line = btn_rect.y + base(30.0, 15.0);
+    let btn_w = (ew + 16.0).min(avail);
+    let rep_info = (!d.replies.is_empty()).then(|| {
+        let rep_label = "作者回信 ›";
+        let rep_ink = (15.0, 600, if v.hover == Some(Hit::FeedbackReplies) { INK } else { LINK });
+        let rw = pen.width(rep_label, rep_ink);
+        let dot_w = if v.replies_unread > 0 { 10.0 } else { 0.0 };
+        let rep_w = (rw + dot_w + 16.0).min(avail);
+        (rep_label, rep_ink, rw, dot_w, rep_w)
+    });
+
+    const ROW_GAP: f32 = 12.0;
+    const BTN_GAP: f32 = 10.0;
+    const BTN_H: f32 = 30.0;
+    let actions_w = rep_info.map_or(btn_w, |(_, _, _, _, rep_w)| rep_w + BTN_GAP + btn_w);
+    let (rep_rect, btn_rect, header_bottom) = if switch_w + ROW_GAP + actions_w <= avail {
+        let btn = Rect::new(right - btn_w, top_row + 1.0, btn_w, BTN_H);
+        let rep = rep_info.map(|(_, _, _, _, rep_w)| Rect::new(btn.x - BTN_GAP - rep_w, top_row + 1.0, rep_w, BTN_H));
+        (rep, btn, top_row + 32.0)
+    } else {
+        let row2_y = top_row + 32.0 + 8.0;
+        match rep_info {
+            Some((_, _, _, _, rep_w)) if rep_w + BTN_GAP + btn_w <= avail => {
+                let rep = Rect::new(left, row2_y, rep_w, BTN_H);
+                let btn = Rect::new(rep.right() + BTN_GAP, row2_y, btn_w, BTN_H);
+                (Some(rep), btn, row2_y + BTN_H)
+            }
+            Some((_, _, _, _, rep_w)) => {
+                let rep = Rect::new(left, row2_y, rep_w, BTN_H);
+                let row3_y = row2_y + BTN_H + 6.0;
+                let btn = Rect::new(left, row3_y, btn_w, BTN_H);
+                (Some(rep), btn, row3_y + BTN_H)
+            }
+            None => {
+                let btn = Rect::new(left, row2_y, btn_w, BTN_H);
+                (None, btn, row2_y + BTN_H)
+            }
+        }
+    };
+
+    let btn_line = btn_rect.y + base(BTN_H, 15.0);
     if v.prefs.share_asked && (v.hover == Some(Hit::Feedback) || is_open) {
         pen.fill(btn_rect.x, btn_rect.y, btn_rect.w, btn_rect.h, 6.0, HOVER);
     }
-    pen.text(entry_label, right - 8.0, line, Align::Right, entry_ink);
+    if ew + 16.0 > avail {
+        pen.ell(entry_label, btn_rect.x + 8.0, btn_line, (btn_rect.w - 16.0).max(0.0), Align::Left, entry_ink);
+    } else {
+        pen.text(entry_label, btn_rect.right() - 8.0, btn_line, Align::Right, entry_ink);
+    }
     if v.prefs.share_asked {
         pen.hit(btn_rect, Hit::Feedback);
         pen.tip(btn_rect, "help_feedback");
     } else {
-        pen.tip(btn_rect, "help_feedback_consent");
+        pen.tip(btn_rect, consent(v));
+    }
+    if let (Some((rep_label, rep_ink, rw, dot_w, _)), Some(rep_rect)) = (rep_info, rep_rect) {
+        let rep_line = rep_rect.y + base(BTN_H, 15.0);
+        if v.hover == Some(Hit::FeedbackReplies) {
+            pen.fill(rep_rect.x, rep_rect.y, rep_rect.w, rep_rect.h, 6.0, HOVER);
+        }
+        if v.replies_unread > 0 {
+            pen.fill(rep_rect.x + 8.0, rep_rect.y + 12.0, 6.0, 6.0, 3.0, Color::hex(0xf4be37, 1.0));
+        }
+        if rw + dot_w + 16.0 > avail {
+            pen.ell(rep_label, rep_rect.x + 8.0 + dot_w, rep_line, (rep_rect.w - dot_w - 16.0).max(0.0), Align::Left, rep_ink);
+        } else {
+            pen.text(rep_label, rep_rect.right() - 8.0, rep_line, Align::Right, rep_ink);
+        }
+        pen.hit(rep_rect, Hit::FeedbackReplies);
+        pen.tip(rep_rect, "help_feedback_replies");
     }
 
-    let mut bottom = top_row + 32.0 + 12.0;
+    let mut bottom = header_bottom + 12.0;
     let s_tab = anim::ease_at(&anim::PAGE_SLIDE, v.fx.help_tab, anim::PAGE_SLIDE_D);
     let a_tab = anim::ease_at(&anim::PAGE_FADE, v.fx.help_tab, anim::PAGE_FADE_D);
     pen.with_group(12.0 * v.fx.help_tab_dir * (1.0 - s_tab), 0.0, 1.0, (0.0, 0.0), a_tab, |pen| {
@@ -171,44 +258,53 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         let top = category_bar(pen, v, cats, active_cat, left, right, top) + 10.0;
         let active_items: &[usize] = cats.get(active_cat).map_or(&[], |c| c.items.as_slice());
         let room = right - left - 32.0;
-        let opened = v.help.filter(|i| active_items.contains(i)).and_then(|i| faq.get(i).map(|qa| (i, cached_answer(pen, i, v.prefs.lang, &qa.a, room))));
+        let opened = v.help.filter(|i| active_items.contains(i)).and_then(|i| faq.get(i).map(|qa| (i, cached_answer(pen, i, v.prefs.lang, v.store, qa, room))));
         let ans_t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.help_open, anim::DRAWER_OPEN_D);
         let ans_a = anim::ease_at(&anim::PAGE_FADE, v.fx.help_open, anim::PAGE_FADE_D);
         let extra = opened.as_ref().map_or(0.0, |(_, layout)| (layout.height + 10.0) * ans_t);
         let s_cat = anim::ease_at(&anim::PAGE_SLIDE, v.fx.help_cat, anim::PAGE_SLIDE_D);
         let a_cat = anim::ease_at(&anim::PAGE_FADE, v.fx.help_cat, anim::PAGE_FADE_D);
         pen.with_group(10.0 * v.fx.help_cat_dir * (1.0 - s_cat), 0.0, 1.0, (0.0, 0.0), a_cat, |pen| {
-            pen.fill(left, top, right - left, ROW * active_items.len() as f32 + extra, 8.0, WHITE);
+            let (vis_top, vis_bot) = (pen.clip.y, pen.clip.bottom());
+            let has_vis = pen.clip.h > 0.0;
+            let card_h = ROW * active_items.len() as f32 + extra;
+            if has_vis && top + card_h >= vis_top && top <= vis_bot {
+                pen.fill(left, top, right - left, card_h, 8.0, WHITE);
+            }
             let mut y = top;
             for (pos, &i) in active_items.iter().enumerate() {
                 let Some(qa) = faq.get(i) else { continue };
                 let (hit, open) = (Hit::Help(i), v.help == Some(i));
-                if pos > 0 {
-                    pen.hairline(left + 16.0, y, right - left - 32.0);
+                if has_vis && y + ROW >= vis_top && y <= vis_bot {
+                    if pos > 0 {
+                        pen.hairline(left + 16.0, y, right - left - 32.0);
+                    }
+                    let r = Rect::new(left, y, right - left, ROW);
+                    if v.hover == Some(hit) || open {
+                        pen.fill(r.x, r.y, r.w, r.h, 8.0, HOVER);
+                    }
+                    pen.hit(r, hit);
+                    let line = y + 12.0 + base(24.0, 16.0);
+                    pen.text(if open { "−" } else { "+" }, right - 16.0, line, Align::Right, (16.0, 500, MUTE));
+                    pen.cut(&qa.said(&qa.q, v.store), left + 16.0, line, room - 24.0, Align::Left, (16.0, 600, INK));
                 }
-                let r = Rect::new(left, y, right - left, ROW);
-                if v.hover == Some(hit) || open {
-                    pen.fill(r.x, r.y, r.w, r.h, 8.0, HOVER);
-                }
-                pen.hit(r, hit);
-                let line = y + 12.0 + base(24.0, 16.0);
-                pen.text(if open { "−" } else { "+" }, right - 16.0, line, Align::Right, (16.0, 500, MUTE));
-                pen.cut(&qa.q, left + 16.0, line, room - 24.0, Align::Left, (16.0, 600, INK));
                 y += ROW;
                 if let Some((_, layout)) = opened.as_ref().filter(|(at, _)| *at == i) {
                     let clip_h = ((layout.height + 10.0) * ans_t).max(0.0);
                     if ans_t >= 0.999 && ans_a >= 0.999 {
                         y = draw_answer(pen, layout, left + 16.0, y) + 10.0;
                     } else {
-                        let whole = pen.clip;
-                        let area = Rect::new(left, y, right - left, clip_h);
-                        pen.item(Kind::PushClip { rect: area, radius: 0.0 });
-                        pen.clip = parts::within(area, whole);
-                        pen.with_group(0.0, 6.0 * (1.0 - ans_t), 1.0, (0.0, 0.0), ans_a, |pen| {
-                            draw_answer(pen, layout, left + 16.0, y);
-                        });
-                        pen.item(Kind::PopClip);
-                        pen.clip = whole;
+                        if has_vis && clip_h > 0.0 && y + clip_h >= vis_top && y <= vis_bot {
+                            let whole = pen.clip;
+                            let area = Rect::new(left, y, right - left, clip_h);
+                            pen.item(Kind::PushClip { rect: area, radius: 0.0 });
+                            pen.clip = parts::within(area, whole);
+                            pen.with_group(0.0, 6.0 * (1.0 - ans_t), 1.0, (0.0, 0.0), ans_a, |pen| {
+                                draw_answer(pen, layout, left + 16.0, y);
+                            });
+                            pen.item(Kind::PopClip);
+                            pen.clip = whole;
+                        }
                         y += clip_h;
                     }
                 }
@@ -238,6 +334,10 @@ fn category_bar(pen: &mut Pen, v: &View, cats: &[HelpCategory], active_cat: usiz
         }
         rects.push((Rect::new(cx, cy, pill_w, pill_h), ink, on, hover));
         cx += pill_w + gap_x;
+    }
+    let bar_bottom = cy + pill_h;
+    if pen.clip.h <= 0.0 || bar_bottom < pen.clip.y || top > pen.clip.bottom() {
+        return bar_bottom;
     }
     let to = rects[active_cat].0;
     let from = rects.get(v.fx.help_cat_from).map(|x| x.0).filter(|f| (f.y - to.y).abs() < 1.0).unwrap_or(to);
@@ -274,6 +374,8 @@ pub(super) struct AnswerLayout {
 #[derive(Clone)]
 enum AnswerBlock {
     Paragraph { lines: Vec<String> },
+    /// A paragraph that is `**…**` as a whole.
+    Strong { lines: Vec<String> },
     Subheading { lines: Vec<String> },
     Bullet { lines: Vec<String> },
     Callout { lines: Vec<String>, height: f32 },
@@ -286,22 +388,38 @@ struct TableLayout {
     col_w: Vec<f32>,
     row_heights: Vec<f32>,
     cells: Vec<Vec<Vec<String>>>,
+    /// True only when a cell has an unbreakable line wider than its column inner box.
+    cell_overflows: Vec<Vec<bool>>,
     total_h: f32,
 }
 
-fn cached_answer(pen: &Pen, idx: usize, lang: Lang, text: &str, room: f32) -> AnswerLayout {
+fn cached_answer(pen: &Pen, idx: usize, lang: Lang, store: bool, qa: &Qa, room: f32) -> std::rc::Rc<AnswerLayout> {
     use std::cell::RefCell;
+    use std::rc::Rc;
+    const SLOTS: usize = 4;
+    type Entry = (usize, Lang, bool, u32, Rc<AnswerLayout>);
     thread_local! {
-        static CACHE: RefCell<Option<(usize, Lang, u32, AnswerLayout)>> = const { RefCell::new(None) };
+        static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     }
     let bits = room.to_bits();
     if let Some(hit) = CACHE.with(|c| {
-        c.borrow().as_ref().and_then(|(i, l, b, layout)| (*i == idx && *l == lang && *b == bits).then(|| layout.clone()))
+        let mut entries = c.borrow_mut();
+        let pos = entries.iter().position(|(i, l, st, b, _)| *i == idx && *l == lang && *st == store && *b == bits)?;
+        let entry = entries.remove(pos);
+        let rc = Rc::clone(&entry.4);
+        entries.push(entry);
+        Some(rc)
     }) {
         return hit;
     }
-    let built = layout_answer(pen, text, room);
-    CACHE.with(|c| *c.borrow_mut() = Some((idx, lang, bits, built.clone())));
+    let built = Rc::new(layout_answer(pen, &qa.said(&qa.a, store), room));
+    CACHE.with(|c| {
+        let mut entries = c.borrow_mut();
+        if entries.len() >= SLOTS {
+            entries.remove(0);
+        }
+        entries.push((idx, lang, store, bits, Rc::clone(&built)));
+    });
     built
 }
 
@@ -349,6 +467,9 @@ pub(super) fn layout_answer(pen: &Pen, text: &str, room: f32) -> AnswerLayout {
                     blocks.push(AnswerBlock::Paragraph { lines: wrap(raw, room.max(16.0), &|s| pen.wide(s, ANSWER)) });
                 }
             }
+        } else if let Some(bold) = line.strip_prefix("**").and_then(|l| l.strip_suffix("**")) {
+            blocks.push(AnswerBlock::Strong { lines: wrap(bold, room.max(16.0), &|s| pen.wide(s, STRONG)) });
+            idx += 1;
         } else {
             blocks.push(AnswerBlock::Paragraph { lines: wrap(line, room.max(16.0), &|s| pen.wide(s, ANSWER)) });
             idx += 1;
@@ -365,27 +486,53 @@ pub(super) fn layout_answer(pen: &Pen, text: &str, room: f32) -> AnswerLayout {
 }
 
 pub(super) fn draw_answer(pen: &mut Pen, layout: &AnswerLayout, x: f32, y: f32) -> f32 {
+    draw_answer_inner(pen, layout, x, y, true)
+}
+
+fn draw_answer_inner(pen: &mut Pen, layout: &AnswerLayout, x: f32, y: f32, cull: bool) -> f32 {
+    let (vis_top, vis_bot) = if cull {
+        if pen.clip.h <= 0.0 || y + layout.height < pen.clip.y || y > pen.clip.bottom() {
+            return y + layout.height;
+        }
+        (pen.clip.y, pen.clip.bottom())
+    } else {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    };
     let mut cur_y = y;
     for (i, block) in layout.blocks.iter().enumerate() {
         let prev = i.checked_sub(1).and_then(|p| layout.blocks.get(p));
         cur_y += block_gap(prev, block);
+        let bh = block_height(block);
+        if cur_y + bh < vis_top || cur_y > vis_bot {
+            cur_y += bh;
+            continue;
+        }
         match block {
-            AnswerBlock::Paragraph { lines } => {
+            AnswerBlock::Paragraph { lines } | AnswerBlock::Strong { lines } => {
+                let ink = if matches!(block, AnswerBlock::Strong { .. }) { STRONG } else { ANSWER };
                 for l in lines {
-                    pen.put(l, x, cur_y + base(LINE_H, ANSWER.0), Align::Left, ANSWER);
+                    if cur_y + LINE_H >= vis_top && cur_y <= vis_bot {
+                        pen.put(l, x, cur_y + base(LINE_H, ink.0), Align::Left, ink);
+                    }
                     cur_y += LINE_H;
                 }
             }
             AnswerBlock::Subheading { lines } => {
                 for l in lines {
-                    pen.put(l, x, cur_y + base(SUBHEADING_H, SUBHEADING_INK.0), Align::Left, SUBHEADING_INK);
+                    if cur_y + SUBHEADING_H >= vis_top && cur_y <= vis_bot {
+                        pen.put(l, x, cur_y + base(SUBHEADING_H, SUBHEADING_INK.0), Align::Left, SUBHEADING_INK);
+                    }
                     cur_y += SUBHEADING_H;
                 }
             }
             AnswerBlock::Bullet { lines } => {
-                pen.put("•", x + 4.0, cur_y + base(LINE_H, ANSWER.0), Align::Left, ANSWER);
+                if cur_y + LINE_H >= vis_top && cur_y <= vis_bot {
+                    pen.put("•", x + 4.0, cur_y + base(LINE_H, ANSWER.0), Align::Left, ANSWER);
+                }
                 for l in lines {
-                    pen.put(l, x + 16.0, cur_y + base(LINE_H, ANSWER.0), Align::Left, ANSWER);
+                    if cur_y + LINE_H >= vis_top && cur_y <= vis_bot {
+                        pen.put(l, x + 16.0, cur_y + base(LINE_H, ANSWER.0), Align::Left, ANSWER);
+                    }
                     cur_y += LINE_H;
                 }
             }
@@ -394,13 +541,15 @@ pub(super) fn draw_answer(pen: &mut Pen, layout: &AnswerLayout, x: f32, y: f32) 
                 pen.fill(x, cur_y, 3.0, *height, 1.5, EVEN);
                 let mut ty = cur_y + 8.0;
                 for l in lines {
-                    pen.put(l, x + 14.0, ty + base(CALLOUT_H, CALLOUT_INK.0), Align::Left, CALLOUT_INK);
+                    if ty + CALLOUT_H >= vis_top && ty <= vis_bot {
+                        pen.put(l, x + 14.0, ty + base(CALLOUT_H, CALLOUT_INK.0), Align::Left, CALLOUT_INK);
+                    }
                     ty += CALLOUT_H;
                 }
                 cur_y += *height;
             }
             AnswerBlock::Table(t) => {
-                draw_table(pen, t, x, cur_y);
+                draw_table_inner(pen, t, x, cur_y, cull);
                 cur_y += t.total_h;
             }
         }
@@ -421,7 +570,7 @@ fn block_gap(prev: Option<&AnswerBlock>, cur: &AnswerBlock) -> f32 {
 
 fn block_height(block: &AnswerBlock) -> f32 {
     match block {
-        AnswerBlock::Paragraph { lines } | AnswerBlock::Bullet { lines } => lines.len().max(1) as f32 * LINE_H,
+        AnswerBlock::Paragraph { lines } | AnswerBlock::Strong { lines } | AnswerBlock::Bullet { lines } => lines.len().max(1) as f32 * LINE_H,
         AnswerBlock::Subheading { lines } => lines.len().max(1) as f32 * SUBHEADING_H,
         AnswerBlock::Callout { height, .. } => *height,
         AnswerBlock::Table(t) => t.total_h,
@@ -515,56 +664,100 @@ fn layout_table(pen: &Pen, raw_lines: &[&str], room: f32) -> Option<TableLayout>
     col_w[ncols - 1] = (room - sum_init).max(0.0);
 
     let mut cells = Vec::with_capacity(rows.len());
+    let mut cell_overflows = Vec::with_capacity(rows.len());
     let mut row_heights = Vec::with_capacity(rows.len());
     for (r, row) in rows.iter().enumerate() {
         let mut wrapped_row = Vec::with_capacity(ncols);
+        let mut overflow_row = Vec::with_capacity(ncols);
         let mut max_lines = 1_usize;
         for (c, cell) in row.iter().enumerate() {
             let ink = table_cell_ink(r, c);
             let wrap_w = (col_w[c] - 2.0 * TABLE_PAD_X).max(1.0);
             let wrapped = wrap(cell, wrap_w, &|s| pen.wide(s, ink));
+            let max_draw_w = (col_w[c] - TABLE_PAD_X - 2.0).max(0.0);
+            let overflows = wrapped.iter().any(|l| !l.is_empty() && pen.wide(l, ink) > max_draw_w + 0.01);
             max_lines = max_lines.max(wrapped.len());
             wrapped_row.push(wrapped);
+            overflow_row.push(overflows);
         }
         row_heights.push(max_lines as f32 * TABLE_LINE_H + 2.0 * TABLE_PAD_Y);
         cells.push(wrapped_row);
+        cell_overflows.push(overflow_row);
     }
 
     let total_h: f32 = row_heights.iter().sum();
-    Some(TableLayout { width: room, col_w, row_heights, cells, total_h })
+    Some(TableLayout { width: room, col_w, row_heights, cells, cell_overflows, total_h })
 }
 
+#[cfg(test)]
 fn draw_table(pen: &mut Pen, t: &TableLayout, x: f32, y: f32) {
+    draw_table_inner(pen, t, x, y, true);
+}
+
+fn draw_table_inner(pen: &mut Pen, t: &TableLayout, x: f32, y: f32, cull: bool) {
+    let (vis_top, vis_bot) = if cull {
+        if pen.clip.h <= 0.0 || y + t.total_h <= pen.clip.y || y >= pen.clip.bottom() {
+            return;
+        }
+        (pen.clip.y, pen.clip.bottom())
+    } else {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    };
+    let table_rect = Rect::new(x, y, t.width, t.total_h);
+    let table_clip = if cull { parts::within(table_rect, pen.clip) } else { table_rect };
+
     pen.fill(x, y, t.width, t.total_h, 6.0, WHITE);
     let hdr_h = t.row_heights[0];
-    pen.fill(x, y, t.width, hdr_h, 6.0, GROUND);
-    if t.row_heights.len() > 1 && hdr_h > 12.0 {
-        pen.fill(x, y + 6.0, t.width, hdr_h - 6.0, 0.0, GROUND);
+    if y + hdr_h >= vis_top && y <= vis_bot {
+        pen.fill(x, y, t.width, hdr_h, 6.0, GROUND);
+        if t.row_heights.len() > 1 && hdr_h > 12.0 {
+            pen.fill(x, y + 6.0, t.width, hdr_h - 6.0, 0.0, GROUND);
+        }
+    }
+
+    // One table-level clip instead of per-cell clips; only overflowing cells emit a column clip.
+    let pushed_table_clip = table_clip.w > 0.0 && table_clip.h > 0.0;
+    if pushed_table_clip {
+        pen.item(Kind::PushClip { rect: table_clip, radius: 0.0 });
     }
     let mut row_y = y;
-    for (r, (row, &rh)) in t.cells.iter().zip(&t.row_heights).enumerate() {
-        if r > 0 {
-            pen.hairline(x, row_y, t.width);
-        }
-        let mut col_x = x;
-        for (c, (cell_lines, &cw)) in row.iter().zip(&t.col_w).enumerate() {
-            let ink = table_cell_ink(r, c);
-            pen.item(Kind::PushClip { rect: Rect::new(col_x + 2.0, row_y, (cw - 4.0).max(0.0), rh), radius: 0.0 });
-            for (li, line_str) in cell_lines.iter().enumerate() {
-                let baseline = row_y + TABLE_PAD_Y + li as f32 * TABLE_LINE_H + base(TABLE_LINE_H, ink.0);
-                pen.put(line_str, col_x + TABLE_PAD_X, baseline, Align::Left, ink);
+    for (r, ((row, overflows_row), &rh)) in t.cells.iter().zip(&t.cell_overflows).zip(&t.row_heights).enumerate() {
+        let row_bot = row_y + rh;
+        if row_bot >= vis_top && row_y <= vis_bot {
+            if r > 0 {
+                pen.hairline(x, row_y, t.width);
             }
-            pen.item(Kind::PopClip);
-            col_x += cw;
+            let mut col_x = x;
+            for (c, ((cell_lines, &overflows), &cw)) in row.iter().zip(overflows_row).zip(&t.col_w).enumerate() {
+                let ink = table_cell_ink(r, c);
+                if overflows {
+                    pen.item(Kind::PushClip { rect: Rect::new(col_x + 2.0, row_y, (cw - 4.0).max(0.0), rh), radius: 0.0 });
+                }
+                for (li, line_str) in cell_lines.iter().enumerate() {
+                    let line_top = row_y + TABLE_PAD_Y + li as f32 * TABLE_LINE_H;
+                    if line_top + TABLE_LINE_H >= vis_top && line_top <= vis_bot {
+                        let baseline = line_top + base(TABLE_LINE_H, ink.0);
+                        pen.put(line_str, col_x + TABLE_PAD_X, baseline, Align::Left, ink);
+                    }
+                }
+                if overflows {
+                    pen.item(Kind::PopClip);
+                }
+                col_x += cw;
+            }
         }
-        row_y += rh;
+        row_y = row_bot;
     }
+    if pushed_table_clip {
+        pen.item(Kind::PopClip);
+    }
+
     let mut col_x = x;
     for &cw in t.col_w.iter().take(t.col_w.len().saturating_sub(1)) {
         col_x += cw;
         pen.fill(col_x, y, pen.hair, t.total_h, 0.0, LINE);
     }
-    pen.item(Kind::Border { rect: Rect::new(x, y, t.width, t.total_h), radius: 6.0, color: RULE, width: 1.0 });
+    pen.item(Kind::Border { rect: table_rect, radius: 6.0, color: RULE, width: 1.0 });
     pen.next();
 }
 
@@ -676,7 +869,7 @@ fn feedback_card(pen: &mut Pen, f: FeedbackView<'_>, v: &View, top: f32) -> f32 
     if can_send {
         pen.hit(send_rect, Hit::FeedbackSend);
     } else if !v.prefs.share_asked {
-        pen.tip(send_rect, "help_feedback_consent");
+        pen.tip(send_rect, consent(v));
     }
 
     let cancel_ink = choice(14.5, false, v.hover == Some(Hit::FeedbackCancel));
@@ -693,8 +886,296 @@ fn feedback_card(pen: &mut Pen, f: FeedbackView<'_>, v: &View, top: f32) -> f32 
     bottom
 }
 
-fn help_switch(pen: &mut Pen, v: &View, x: f32, top: f32) {
-    let items = [(HelpTab::Help, "帮助"), (HelpTab::Sponsor, "赞赏")];
+const REPLY_MODAL_W: f32 = 600.0;
+const REPLY_MODAL_PAD: f32 = 24.0;
+const GOLD_BADGE_BG: Color = Color::hex(0xfdf3d1, 1.0);
+const GOLD_BADGE_FG: Color = Color::hex(0x8c5a00, 1.0);
+const REV_BADGE_BG: Color = Color::hex(0xe8f0fb, 1.0);
+const REV_BADGE_FG: Color = Color::hex(0x0a64c8, 1.0);
+
+fn format_reply_time(raw: &str) -> String {
+    if raw.len() >= 16 && raw.as_bytes().get(10) == Some(&b'T') && raw.bytes().all(|b| b.is_ascii_graphic()) {
+        format!("{} {} UTC", &raw[..10], &raw[11..16])
+    } else {
+        raw.to_string()
+    }
+}
+
+const REPLY_ID_INK: Ink = (13.5, 600, INK);
+const REPLY_TIME_INK: Ink = (12.5, 400, MUTE);
+const REPLY_HDR_TIME_GAP: f32 = 10.0;
+
+struct ReplyBadge {
+    label: &'static str,
+    bg: Color,
+    fg: Color,
+    dx: f32,
+    dy: f32,
+    w: f32,
+}
+
+struct ReplyHeader {
+    /// Total height including the 8px gap before the quote box or reply body.
+    height: f32,
+    id_room: f32,
+    id_fits: bool,
+    badges: [Option<ReplyBadge>; 2],
+    time_base: f32,
+    time_right: bool,
+    time_fits: bool,
+}
+
+struct LaidReply {
+    id: String,
+    at: String,
+    header: ReplyHeader,
+    orig: Option<(Vec<String>, f32)>,
+    body: AnswerLayout,
+}
+
+fn layout_reply_header(pen: &Pen, it: &AuthorReplyView, at: &str, room: f32) -> ReplyHeader {
+    let room = room.max(0.0);
+    let id_w = pen.wide(&it.id, REPLY_ID_INK);
+    let at_w = pen.wide(at, REPLY_TIME_INK);
+    let is_new = it.unread || it.just_read;
+    let revised = it.rev > 1;
+
+    let mut raw: [Option<(&'static str, Color, Color, f32)>; 2] = [None, None];
+    let mut n_badges = 0usize;
+    if is_new {
+        let w = (pen.width("新", (11.5, 600, GOLD_BADGE_FG)) + 10.0).min(room);
+        raw[n_badges] = Some(("新", GOLD_BADGE_BG, GOLD_BADGE_FG, w));
+        n_badges += 1;
+    }
+    if revised {
+        let w = (pen.width("已修订", (11.5, 600, REV_BADGE_FG)) + 10.0).min(room);
+        raw[n_badges] = Some(("已修订", REV_BADGE_BG, REV_BADGE_FG, w));
+        n_badges += 1;
+    }
+
+    let badges_w: f32 = raw.iter().flatten().map(|b| b.3).sum::<f32>() + if n_badges > 1 { 6.0 } else { 0.0 };
+    let left_w = if n_badges > 0 { id_w + 8.0 + badges_w } else { id_w };
+    let id_fits = id_w <= room;
+
+    if left_w <= room {
+        let mut badges: [Option<ReplyBadge>; 2] = [None, None];
+        let mut bx = id_w + 8.0;
+        for (slot, b) in badges.iter_mut().zip(raw.into_iter().flatten()) {
+            *slot = Some(ReplyBadge { label: b.0, bg: b.1, fg: b.2, dx: bx, dy: 3.0, w: b.3 });
+            bx += b.3 + 6.0;
+        }
+        if left_w + REPLY_HDR_TIME_GAP + at_w <= room {
+            return ReplyHeader {
+                height: 24.0 + 8.0,
+                id_room: room,
+                id_fits,
+                badges,
+                time_base: base(24.0, 13.5),
+                time_right: true,
+                time_fits: true,
+            };
+        }
+        let time_dy = 26.0;
+        return ReplyHeader {
+            height: time_dy + 18.0 + 8.0,
+            id_room: room,
+            id_fits,
+            badges,
+            time_base: time_dy + base(18.0, 12.5),
+            time_right: false,
+            time_fits: at_w <= room,
+        };
+    }
+
+    let mut cur_y = 26.0;
+    let mut badges: [Option<ReplyBadge>; 2] = [None, None];
+    let mut bx = 0.0_f32;
+    for (slot, b) in badges.iter_mut().zip(raw.into_iter().flatten()) {
+        if bx > 0.0 && bx + b.3 > room {
+            bx = 0.0;
+            cur_y += 22.0;
+        }
+        *slot = Some(ReplyBadge { label: b.0, bg: b.1, fg: b.2, dx: bx, dy: cur_y, w: b.3 });
+        bx += b.3 + 6.0;
+    }
+    let used_on_row = if bx > 0.0 { bx - 6.0 } else { 0.0 };
+    if used_on_row > 0.0 && used_on_row + REPLY_HDR_TIME_GAP + at_w <= room {
+        ReplyHeader {
+            height: cur_y + 18.0 + 8.0,
+            id_room: room,
+            id_fits,
+            badges,
+            time_base: cur_y + base(18.0, 12.5),
+            time_right: true,
+            time_fits: true,
+        }
+    } else {
+        if used_on_row > 0.0 {
+            cur_y += 22.0;
+        }
+        ReplyHeader {
+            height: cur_y + 18.0 + 8.0,
+            id_room: room,
+            id_fits,
+            badges,
+            time_base: cur_y + base(18.0, 12.5),
+            time_right: false,
+            time_fits: at_w <= room,
+        }
+    }
+}
+
+fn draw_reply_header(pen: &mut Pen, item: &LaidReply, x: f32, y: f32, line_w: f32) {
+    let hdr = &item.header;
+    let id_line = y + base(24.0, 13.5);
+    if hdr.id_fits {
+        pen.put(&item.id, x, id_line, Align::Left, REPLY_ID_INK);
+    } else {
+        pen.cut(&item.id, x, id_line, hdr.id_room, Align::Left, REPLY_ID_INK);
+    }
+    for b in hdr.badges.iter().flatten() {
+        let bx = x + b.dx;
+        let by = y + b.dy;
+        let badge_ink = (11.5, 600, b.fg);
+        pen.fill(bx, by, b.w, 18.0, 4.0, b.bg);
+        let text_room = (b.w - 10.0).max(0.0);
+        if pen.width(b.label, badge_ink) > text_room + 0.01 {
+            pen.ell(b.label, bx + 5.0, by + base(18.0, 11.5), text_room, Align::Left, badge_ink);
+        } else {
+            pen.text(b.label, bx + b.w / 2.0, by + base(18.0, 11.5), Align::Center, badge_ink);
+        }
+    }
+    let time_line = y + hdr.time_base;
+    if hdr.time_right {
+        pen.put(&item.at, x + line_w, time_line, Align::Right, REPLY_TIME_INK);
+    } else if hdr.time_fits {
+        pen.put(&item.at, x, time_line, Align::Left, REPLY_TIME_INK);
+    } else {
+        pen.cut(&item.at, x, time_line, line_w, Align::Left, REPLY_TIME_INK);
+    }
+}
+
+const ORIG_BODY_TOP: f32 = 25.0;
+const ORIG_LINE_H: f32 = 20.0;
+const ORIG_PAD_BOTTOM: f32 = 9.0;
+
+fn layout_replies(pen: &Pen, items: &[AuthorReplyView], room: f32) -> (Vec<LaidReply>, f32) {
+    let mut laid = Vec::with_capacity(items.len());
+    let mut total = 0.0;
+    let body_ink = (13.5, 400, MUTE);
+    let orig_wrap_w = (room - 24.0).max(16.0);
+    for (idx, it) in items.iter().enumerate() {
+        if idx > 0 {
+            total += 21.0; // gap + hairline + gap
+        }
+        let at = format_reply_time(&it.replied_at_utc);
+        let header = layout_reply_header(pen, it, &at, room);
+        let orig = it.orig_text.as_deref().filter(|s| !s.trim().is_empty()).map(|s| {
+            let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+            let mut lines = Vec::new();
+            for para in normalized.split('\n') {
+                if para.is_empty() {
+                    lines.push(String::new());
+                } else {
+                    lines.extend(wrap(para, orig_wrap_w, &|p| pen.wide(p, body_ink)));
+                }
+            }
+            let h = ORIG_BODY_TOP + lines.len().max(1) as f32 * ORIG_LINE_H + ORIG_PAD_BOTTOM;
+            (lines, h)
+        });
+        let body = layout_answer(pen, &it.text, room);
+        let h = header.height + orig.as_ref().map_or(0.0, |o| o.1 + 10.0) + body.height;
+        total += h;
+        laid.push(LaidReply { id: it.id.clone(), at, header, orig, body });
+    }
+    if items.is_empty() {
+        total = 48.0;
+    }
+    (laid, total)
+}
+
+/// Modal dialog listing author replies (`v.replies_open`), reusing `letter::window`'s style and `layout_answer`.
+pub(super) fn replies_window(pen: &mut Pen, d: &Lists, v: &View) {
+    if !v.replies_open {
+        return;
+    }
+    pen.cover();
+    pen.section("feedback-replies");
+    let (w, h) = v.size;
+    let (bg_a, card_s, card_a) = super::update::modal_fx(v);
+    pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45 * bg_a, ..INK });
+    let card_w = REPLY_MODAL_W.min((w - 16.0).max(320.0));
+    let inner = card_w - 2.0 * REPLY_MODAL_PAD;
+    let narrow = (inner - BAR - 6.0).max(16.0);
+    let chrome = REPLY_MODAL_PAD + 30.0 + 14.0 + 16.0 + 36.0 + REPLY_MODAL_PAD;
+    let room = (h - 16.0 - chrome).max(0.0);
+    let (mut laid, mut content) = layout_replies(pen, d.replies, inner);
+    if content - room >= 0.5 {
+        let next = layout_replies(pen, d.replies, narrow);
+        laid = next.0;
+        content = next.1;
+    }
+    let shown = content.min(room);
+    let card_h = chrome + shown;
+    let (left, top) = ((w - card_w) / 2.0, ((h - card_h) / 2.0).max(8.0));
+    let (x, right) = (left + REPLY_MODAL_PAD, left + card_w - REPLY_MODAL_PAD);
+    pen.with_group(0.0, 10.0 * (1.0 - card_s), 0.96 + 0.04 * card_s, (left + card_w / 2.0, top + card_h / 2.0), card_a, |pen| {
+        pen.fill(left, top, card_w, card_h, 12.0, WHITE);
+        pen.text("作者回信", x, top + REPLY_MODAL_PAD + base(30.0, 20.0), Align::Left, (20.0, 600, INK));
+        let area = Rect::new(x, top + REPLY_MODAL_PAD + 30.0 + 14.0, inner, shown);
+        let mut scroll = v.log;
+        pen.log = Bar::new(area, content, &mut scroll);
+        let line_w = if pen.log.is_some() { narrow } else { inner };
+        let whole = pen.clip;
+        pen.item(Kind::PushClip { rect: area, radius: 0.0 });
+        pen.clip = parts::within(area, whole);
+        let mut y = area.y - scroll.offset();
+        if laid.is_empty() {
+            pen.text("暂时还没有作者回信", x, y + base(48.0, 14.5), Align::Left, (14.5, 400, MUTE));
+        } else {
+            for (idx, item) in laid.iter().enumerate() {
+                if idx > 0 {
+                    pen.hairline(x, y + 10.0, line_w);
+                    y += 21.0;
+                }
+                draw_reply_header(pen, item, x, y, line_w);
+                y += item.header.height;
+                if let Some((lines, oh)) = &item.orig {
+                    pen.fill(x, y, line_w, *oh, 6.0, GROUND);
+                    pen.fill(x, y, 3.0, *oh, 1.5, RULE);
+                    pen.text("你的反馈", x + 12.0, y + 7.0 + base(16.0, 12.0), Align::Left, (12.0, 600, MUTE));
+                    let mut oy = y + ORIG_BODY_TOP;
+                    for l in lines {
+                        if !l.is_empty() {
+                            pen.put(l, x + 12.0, oy + base(ORIG_LINE_H, 13.5), Align::Left, (13.5, 400, MUTE));
+                        }
+                        oy += ORIG_LINE_H;
+                    }
+                    y += *oh + 10.0;
+                }
+                // Author replies modal stays unculled so its outer scroll clip governs visibility without breaking full-card layout tests.
+                draw_answer_inner(pen, &item.body, x, y, false);
+                y += item.body.height;
+            }
+        }
+        pen.item(Kind::PopClip);
+        pen.clip = whole;
+        if let Some(bar) = pen.log {
+            pen.bar(&bar, &scroll, Hit::LogBar, parts::THUMB);
+        }
+        let (row, ink) = (area.bottom() + 16.0, (15.0, 600, WHITE));
+        let wide = pen.width("关闭", ink) + 36.0;
+        let rect = Rect::new(right - wide, row, wide, 36.0);
+        pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::FeedbackRepliesClose) { EVEN } else { INK } });
+        pen.next();
+        pen.text("关闭", right - wide / 2.0, row + 7.0 + base(22.0, 15.0), Align::Center, ink);
+        pen.hit(rect, Hit::FeedbackRepliesClose);
+    });
+}
+
+/// Two pages under one tab, the one on show in the pill, which got there `since` seconds ago; 32 high.
+/// Returns the track width.
+pub(super) fn switch(pen: &mut Pen, v: &View, x: f32, top: f32, items: [(Hit, &str); 2], active_idx: usize, since: f32) -> f32 {
     let (pad_x, track_pad, gap, seg_h, track_h) = (14.0, 3.0, 2.0, 26.0, 32.0);
     let widths: Vec<f32> = items.iter().map(|(_, label)| 2.0 * pad_x + pen.width(label, (14.0, 600, INK))).collect();
     let total = 2.0 * track_pad + widths.iter().sum::<f32>() + gap;
@@ -705,21 +1186,21 @@ fn help_switch(pen: &mut Pen, v: &View, x: f32, top: f32) {
         rects.push(Rect::new(sx, top + track_pad, seg_w, seg_h));
         sx += seg_w + gap;
     }
-    let active_idx = usize::from(v.help_tab == HelpTab::Sponsor);
     let from_idx = 1 - active_idx;
     let to = rects[active_idx];
     let from = rects[from_idx];
-    let t = anim::ease_at(&anim::INDICATOR, v.fx.help_tab, anim::INDICATOR_D);
+    let t = anim::ease_at(&anim::INDICATOR, since, anim::INDICATOR_D);
     let pill = Rect::new(from.x + (to.x - from.x) * t, to.y, from.w + (to.w - from.w) * t, to.h);
     pen.fill(pill.x, pill.y, pill.w, pill.h, 6.0, WHITE);
     pen.item(Kind::Border { rect: pill, radius: 6.0, color: RULE, width: 1.0 });
-    for ((sub, label), r) in items.into_iter().zip(rects) {
-        let on = sub == v.help_tab;
-        let hover = v.hover == Some(Hit::HelpTab(sub));
+    for (i, ((hit, label), r)) in items.into_iter().zip(rects).enumerate() {
+        let on = i == active_idx;
+        let hover = v.hover == Some(hit);
         let ink = (14.0, if on { 600 } else { 500 }, if on || hover { INK } else { SEG_LABEL_OFF });
         pen.text(label, r.x + r.w / 2.0, r.y + base(seg_h, 14.0), Align::Center, ink);
-        pen.hit(r, Hit::HelpTab(sub));
+        pen.hit(r, hit);
     }
+    total
 }
 
 fn sponsor_card(pen: &mut Pen, v: &View, top: f32) -> f32 {
@@ -869,8 +1350,8 @@ fn draw_sponsor_heading(pen: &mut Pen, x: f32, y: f32, w: f32) -> f32 {
 
 fn draw_sponsor_copy(pen: &mut Pen, x: f32, mut y: f32, w: f32, line_h: f32) -> f32 {
     let paras = [
-        "海猴通鉴最初只是我业余写给自己打随机战的小工具。它一直免费、无广告，以后也不会设任何付费门槛，所有功能大家放心白嫖。",
-        "不过缓存服务器和 AI Token 每月都有固定开销。如果它曾帮你避过坑、看过局，方便的话可以请我喝杯咖啡，顺便给服务器续口命。赞赏全凭自愿，玩得开心最重要，祝各位舰长把把顺风！",
+        "海猴通鉴最初只是我业余时间写给自己打随机战用的小工具。它一直免费、无广告，以后也不会设任何付费门槛，所有功能大家放心使用。",
+        "不过缓存服务器和 AI 订阅每月都有固定开销。如果它曾帮你避过坑、看过局，方便的话可以请我喝杯咖啡，顺便给服务器续口命。赞赏全凭自愿，玩得开心最重要，祝各位舰长把把顺风！",
     ];
     for (i, para) in paras.iter().enumerate() {
         for line_str in wrap(&t(para), w, &|s| pen.wide(s, SPONSOR_COPY)) {
@@ -1063,6 +1544,9 @@ Intro paragraph.
         let origin_y = 24.0;
         draw_table(&mut pen, t, origin_x, origin_y);
 
+        assert!(!t.cell_overflows[0][0] && !t.cell_overflows[0][1] && !t.cell_overflows[1][1]);
+        assert!(t.cell_overflows[1][0], "unbreakable token should be marked overflowing");
+
         let mut push_rects = Vec::new();
         let mut depth = 0_i32;
         for item in &pen.items {
@@ -1070,31 +1554,1166 @@ Intro paragraph.
                 Kind::PushClip { rect, radius } => {
                     assert_eq!(radius, 0.0);
                     depth += 1;
-                    assert_eq!(depth, 1);
+                    assert!(depth <= 2);
                     push_rects.push(rect);
                 }
                 Kind::PopClip => {
                     depth -= 1;
-                    assert_eq!(depth, 0);
+                    assert!(depth >= 0);
                 }
                 _ => {}
             }
         }
         assert_eq!(depth, 0);
-        assert_eq!(push_rects.len(), t.row_heights.len() * t.col_w.len());
+        // 1 table-level clip + 1 column clip for the single overflowing cell (none for the 3 normal cells).
+        assert_eq!(push_rects.len(), 2);
+        let table_clip = push_rects[0];
+        assert!(table_clip.x >= origin_x - 1e-4 && table_clip.right() <= origin_x + t.width + 1e-4);
+        assert!(table_clip.y >= origin_y - 1e-4 && table_clip.bottom() <= origin_y + t.total_h + 1e-4);
 
-        let mut idx = 0;
-        let mut row_y = origin_y;
-        for &rh in &t.row_heights {
-            let mut col_x = origin_x;
-            for &cw in &t.col_w {
-                let clip = push_rects[idx];
-                assert!(clip.x >= col_x && clip.right() <= col_x + cw + 1e-4, "clip {clip:?} outside [{col_x}, {}]", col_x + cw);
-                assert!(clip.y >= row_y && clip.bottom() <= row_y + rh + 1e-4, "clip {clip:?} outside [{row_y}, {}]", row_y + rh);
-                idx += 1;
-                col_x += cw;
+        let cell_clip = push_rects[1];
+        let row1_y = origin_y + t.row_heights[0];
+        assert!(cell_clip.x >= origin_x && cell_clip.right() <= origin_x + t.col_w[0] + 1e-4);
+        assert!(cell_clip.y >= row1_y && cell_clip.bottom() <= row1_y + t.row_heights[1] + 1e-4);
+
+        // Normal wrappable table emits only the single table-level clip, zero per-cell clips.
+        let mut pen_normal = test_pen();
+        let normal_md = "| Col A | Col B |\n| --- | --- |\n| Short A | Short B |";
+        let normal_layout = layout_answer(&pen_normal, normal_md, 240.0);
+        let Some(AnswerBlock::Table(tn)) = normal_layout.blocks.first() else { panic!("expected table") };
+        assert!(tn.cell_overflows.iter().flatten().all(|&o| !o));
+        draw_table(&mut pen_normal, tn, origin_x, origin_y);
+        let normal_clips = pen_normal.items.iter().filter(|it| matches!(it.kind, Kind::PushClip { .. })).count();
+        assert_eq!(normal_clips, 1);
+    }
+
+    #[test]
+    fn format_reply_time_handles_valid_short_non_t_and_multibyte_utf8() {
+        // Valid ISO UTC timestamps
+        assert_eq!(format_reply_time("2026-12-26T02:34:56Z"), "2026-12-26 02:34 UTC");
+        assert_eq!(format_reply_time("2026-12-26T02:34"), "2026-12-26 02:34 UTC");
+
+        // Too short or byte 10 is not 'T' -> returned unchanged
+        for raw in ["", "2026-12-26T02:3", "2026-12-26 02:34:56Z", "invalid"] {
+            assert_eq!(format_reply_time(raw), raw);
+        }
+
+        // Multi-byte UTF-8 where byte 10 is 'T' and byte 16 splits a character (panicked before fix)
+        for raw in ["2026-12-26T中文中文", "中文字aT中文中文"] {
+            assert!(raw.len() >= 16);
+            assert_eq!(raw.as_bytes().get(10), Some(&b'T'));
+            assert!(!raw.is_char_boundary(16));
+            assert_eq!(format_reply_time(raw), raw);
+        }
+
+        // Multi-byte UTF-8 prefix where byte 10 is 'T' even on char boundaries -> returned unchanged
+        let utf8_prefix = "中文字aT12:34";
+        assert_eq!(utf8_prefix.len(), 16);
+        assert_eq!(utf8_prefix.as_bytes().get(10), Some(&b'T'));
+        assert_eq!(format_reply_time(utf8_prefix), utf8_prefix);
+
+        // ASCII control chars or whitespace -> returned unchanged (not sliced or suffixed with " UTC")
+        for raw in [
+            "2026-12-26T\x1b[31m",
+            "2026-12-26T02:34\n",
+            "2026-12-26T02:34\x7f",
+            "          T     ",
+            " 2026-12-6T02:34",
+            "2026-12-26T02:34 ",
+        ] {
+            assert!(raw.is_ascii() && raw.len() >= 16 && raw.as_bytes().get(10) == Some(&b'T'));
+            assert_eq!(format_reply_time(raw), raw);
+        }
+        assert_eq!(format_reply_time(" 2026-12-26T02:34"), " 2026-12-26T02:34");
+    }
+
+    /// Wider text metric approximating bold DirectWrite faces (Barlow 600 / Yu Gothic UI 600),
+    /// where EN/JA labels exceed `Flat`'s 0.5em ASCII estimate.
+    struct WideMeasure;
+    impl TextMeasure for WideMeasure {
+        fn width(&self, text: &str, _: Face, size: f32, _: u16) -> f32 {
+            text.chars().map(|c| if c >= '\u{2e80}' { size * 1.05 } else { size * 0.62 }).sum()
+        }
+    }
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        a.x < b.right() - 1e-3 && b.x < a.right() - 1e-3 && a.y < b.bottom() - 1e-3 && b.y < a.bottom() - 1e-3
+    }
+
+    fn rect_inside(inner: Rect, outer: Rect) -> bool {
+        inner.x >= outer.x - 1e-3
+            && inner.right() <= outer.right() + 1e-3
+            && inner.y >= outer.y - 1e-3
+            && inner.bottom() <= outer.bottom() + 1e-3
+    }
+
+    fn label_matches(drawn: &str, want: &str) -> bool {
+        drawn == want || drawn.strip_suffix('…').is_some_and(|prefix| !prefix.is_empty() && want.starts_with(prefix))
+    }
+
+    fn text_bounds<'a>(item: &'a Item<Style>, measure: &dyn TextMeasure) -> Option<(&'a str, Rect)> {
+        let Kind::Text { text, x, y, align, font, size, weight, .. } = &item.kind else {
+            return None;
+        };
+        let w = measure.width(text, Style::face(*font), *size, *weight);
+        let left = match align {
+            Align::Left => *x,
+            Align::Center => *x - w / 2.0,
+            Align::Right => *x - w,
+        };
+        Some((text.as_str(), Rect::new(left, *y - *size * 0.5, w, *size)))
+    }
+
+    fn modal_clip_slice(items: &[Item<Style>]) -> (Rect, &[Item<Style>]) {
+        let start = items.iter().position(|it| matches!(it.kind, Kind::PushClip { .. })).expect("missing scroll clip");
+        let Kind::PushClip { rect, .. } = &items[start].kind else { unreachable!() };
+        let rect = *rect;
+        let mut depth = 0usize;
+        for (offset, it) in items[start..].iter().enumerate() {
+            match it.kind {
+                Kind::PushClip { .. } => depth += 1,
+                Kind::PopClip => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (rect, &items[start + 1..start + offset]);
+                    }
+                }
+                _ => {}
             }
-            row_y += rh;
+        }
+        panic!("unclosed scroll clip");
+    }
+
+    fn sample_reply(id: &str) -> AuthorReplyView {
+        AuthorReplyView {
+            id: id.into(),
+            rev: 2,
+            text: "收到，下版本已修复。".into(),
+            replied_at_utc: "2026-12-26T02:15:00Z".into(),
+            orig_text: Some("开局闪退".into()),
+            unread: true,
+            just_read: false,
+        }
+    }
+
+    /// Validates a single reply card's header, badges, optional quote box, and plain-paragraph body.
+    /// Returns `(min_y, max_bottom)` across the card's drawn elements.
+    fn assert_reply_card_layout(
+        ctx: &str,
+        reply: &AuthorReplyView,
+        card_items: &[Item<Style>],
+        measure: &dyn TextMeasure,
+        content_left: f32,
+        content_right: f32,
+    ) -> (f32, f32) {
+        let line_w = content_right - content_left;
+        let want_new = reply.unread || reply.just_read;
+        let want_rev = reply.rev > 1;
+        let want_orig = reply.orig_text.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+        let mut id_rects = Vec::new();
+        let mut time_rects = Vec::new();
+        let mut orig_label_rects = Vec::new();
+        let mut orig_text_rects = Vec::new();
+        let mut body_rects = Vec::new();
+        let mut new_badges = Vec::new();
+        let mut rev_badges = Vec::new();
+        let mut orig_boxes = Vec::new();
+
+        let mut i = 0;
+        while i < card_items.len() {
+            match &card_items[i].kind {
+                Kind::Fill { rect, color, .. } if *color == GOLD_BADGE_BG => {
+                    let text_r = card_items
+                        .get(i + 1)
+                        .and_then(|it| text_bounds(it, measure))
+                        .unwrap_or_else(|| panic!("{ctx}: missing new badge text"))
+                        .1;
+                    assert!(rect_inside(text_r, *rect), "{ctx}: new badge text {text_r:?} outside {rect:?}");
+                    new_badges.push(*rect);
+                    i += 2;
+                    continue;
+                }
+                Kind::Fill { rect, color, .. } if *color == REV_BADGE_BG => {
+                    let text_r = card_items
+                        .get(i + 1)
+                        .and_then(|it| text_bounds(it, measure))
+                        .unwrap_or_else(|| panic!("{ctx}: missing revised badge text"))
+                        .1;
+                    assert!(rect_inside(text_r, *rect), "{ctx}: revised badge text {text_r:?} outside {rect:?}");
+                    rev_badges.push(*rect);
+                    i += 2;
+                    continue;
+                }
+                Kind::Fill { rect, color, .. } if *color == GROUND => {
+                    orig_boxes.push(*rect);
+                }
+                Kind::Text { text, size, weight, color, .. } => {
+                    assert!(!text.contains('\n') && !text.contains('\r'), "{ctx}: drawn text contains newline: {text:?}");
+                    let r = text_bounds(&card_items[i], measure).unwrap().1;
+                    if (*size - 13.5).abs() < 1e-3 && *weight == 600 && *color == INK {
+                        id_rects.push(r);
+                    } else if (*size - 12.5).abs() < 1e-3 && *color == MUTE {
+                        time_rects.push(r);
+                    } else if (*size - 12.0).abs() < 1e-3 && *weight == 600 && *color == MUTE {
+                        orig_label_rects.push(r);
+                    } else if (*size - 13.5).abs() < 1e-3 && *weight == 400 && *color == MUTE {
+                        orig_text_rects.push(r);
+                    } else if (*size - 15.0).abs() < 1e-3 && *color == INK {
+                        body_rects.push(r);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
+        assert_eq!(id_rects.len(), 1, "{ctx}: expected 1 id text, got {}", id_rects.len());
+        assert_eq!(time_rects.len(), 1, "{ctx}: expected 1 time text, got {}", time_rects.len());
+        assert_eq!(new_badges.len(), usize::from(want_new), "{ctx}: unexpected new badge count");
+        assert_eq!(rev_badges.len(), usize::from(want_rev), "{ctx}: unexpected revised badge count");
+        assert_eq!(orig_boxes.len(), usize::from(want_orig), "{ctx}: unexpected orig quote box count");
+        assert!(!body_rects.is_empty(), "{ctx}: missing reply body text");
+
+        let mut header_parts: Vec<(&str, Rect)> = Vec::with_capacity(4);
+        header_parts.push(("id", id_rects[0]));
+        if let Some(&r) = new_badges.first() {
+            header_parts.push(("new", r));
+        }
+        if let Some(&r) = rev_badges.first() {
+            header_parts.push(("revised", r));
+        }
+        header_parts.push(("time", time_rects[0]));
+
+        let body_min_y = body_rects.iter().map(|r| r.y).fold(f32::INFINITY, f32::min);
+        let body_max_bottom = body_rects.iter().map(Rect::bottom).fold(f32::NEG_INFINITY, f32::max);
+        let next_top = orig_boxes.first().map_or(body_min_y, |b| b.y);
+
+        for &(name, r) in &header_parts {
+            assert!(
+                r.x >= content_left - 1e-3 && r.right() <= content_right + 1e-3,
+                "{ctx}: header {name} {r:?} outside [{content_left}, {content_right}]"
+            );
+            assert!(
+                r.bottom() <= next_top + 1e-3,
+                "{ctx}: header {name} {r:?} runs into content below (top={next_top})"
+            );
+        }
+        for a_idx in 0..header_parts.len() {
+            for b_idx in (a_idx + 1)..header_parts.len() {
+                let (na, a) = header_parts[a_idx];
+                let (nb, b) = header_parts[b_idx];
+                assert!(!rects_overlap(a, b), "{ctx}: {na} {a:?} overlaps {nb} {b:?}");
+            }
+        }
+
+        if let Some(&orig_box) = orig_boxes.first() {
+            assert!(
+                (orig_box.x - content_left).abs() < 1e-3 && (orig_box.w - line_w).abs() < 1e-3,
+                "{ctx}: quote box {orig_box:?} width mismatch (expected x={content_left}, w={line_w})"
+            );
+            assert_eq!(orig_label_rects.len(), 1, "{ctx}: expected 1 quote label");
+            assert!(rect_inside(orig_label_rects[0], orig_box), "{ctx}: quote label {:?} outside {orig_box:?}", orig_label_rects[0]);
+            assert!(!orig_text_rects.is_empty(), "{ctx}: missing quote text lines");
+            for r in &orig_text_rects {
+                assert!(rect_inside(*r, orig_box), "{ctx}: quote line {r:?} outside {orig_box:?}");
+                assert!(
+                    r.y >= orig_label_rects[0].bottom() - 1e-3,
+                    "{ctx}: quote line {r:?} overlaps quote label {:?}",
+                    orig_label_rects[0]
+                );
+            }
+            assert!(
+                orig_box.bottom() <= body_min_y + 1e-3,
+                "{ctx}: quote box {orig_box:?} overlaps body (min_y={body_min_y})"
+            );
+        } else {
+            assert!(orig_label_rects.is_empty() && orig_text_rects.is_empty(), "{ctx}: unexpected quote text without quote box");
+        }
+
+        for r in &body_rects {
+            assert!(
+                r.x >= content_left - 1e-3 && r.right() <= content_right + 1e-3,
+                "{ctx}: body line {r:?} outside [{content_left}, {content_right}]"
+            );
+        }
+
+        let min_y = header_parts.iter().map(|(_, r)| r.y).fold(f32::INFINITY, f32::min);
+        let max_bottom = header_parts
+            .iter()
+            .map(|(_, r)| r.bottom())
+            .chain(orig_boxes.iter().map(Rect::bottom))
+            .chain(std::iter::once(body_max_bottom))
+            .fold(f32::NEG_INFINITY, f32::max);
+        (min_y, max_bottom)
+    }
+
+    #[test]
+    fn help_top_row_wraps_without_overlap_at_narrow_pane_widths() {
+        let reply = sample_reply("F20261226-0123abcd");
+        let idle = FeedbackStatus::Idle;
+        let measures: [(&dyn TextMeasure, &str); 2] = [(&Flat, "Flat"), (&WideMeasure, "WideMeasure")];
+        let unread_dot_color = Color::hex(0xf4be37, 1.0);
+
+        // 640px landscape (pane width 368px, and 358px with scrollbar) plus 320px portrait (pane width 268px).
+        let narrow_cases = [(640.0, 500.0, false), (640.0, 500.0, true), (320.0, 500.0, false), (320.0, 500.0, true)];
+
+        for (measure, mname) in measures {
+            for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+                for &(w, h, with_bar) in &narrow_cases {
+                    for open in [true, false] {
+                        for unread in [1usize, 0usize] {
+                            for has_replies in [true, false] {
+                                for share_asked in [true, false] {
+                                    let ctx = format!(
+                                        "{mname} {lang:?} {w} bar={with_bar} open={open} unread={unread} replies={has_replies} share={share_asked}"
+                                    );
+                                    let v = View {
+                                        size: (w, h),
+                                        scale: 1.0,
+                                        tab: Tab::Help,
+                                        replies_unread: unread,
+                                        prefs: Prefs { lang, share_asked, ..Prefs::default() },
+                                        ..Default::default()
+                                    };
+                                    let replies_slice = if has_replies { std::slice::from_ref(&reply) } else { &[] };
+                                    let d = Lists {
+                                        feedback: Some(FeedbackView { open, draft: "", remaining: 3, status: &idle }),
+                                        replies: replies_slice,
+                                        ..Lists::default()
+                                    };
+                                    let mut pen = Pen::new(&v, measure);
+                                    if with_bar {
+                                        pen.pane.1 -= BAR;
+                                    }
+                                    let (pane_left, pane_right) = pen.pane;
+                                    if (w - 640.0).abs() < 1e-3 && !with_bar {
+                                        assert!(((pane_right - pane_left) - 368.0).abs() < 1e-3);
+                                    }
+                                    page(&mut pen, &d, &v, NAV);
+
+                                    let hit_rect = |want: Hit| -> Rect {
+                                        pen.hits
+                                            .iter()
+                                            .find(|(_, hit)| *hit == want)
+                                            .map(|(r, _)| *r)
+                                            .unwrap_or_else(|| panic!("{ctx}: missing {want:?}"))
+                                    };
+                                    let switch_track = pen
+                                        .items
+                                        .iter()
+                                        .find_map(|it| match it.kind {
+                                            Kind::Fill { rect, color, .. } if color == SEG_TRACK => Some(rect),
+                                            _ => None,
+                                        })
+                                        .expect("missing segmented switch track");
+                                    let help_tab = hit_rect(Hit::HelpTab(HelpTab::Help));
+                                    let sponsor_tab = hit_rect(Hit::HelpTab(HelpTab::Sponsor));
+                                    let below = hit_rect(if open { Hit::FeedbackInput } else { Hit::HelpCat(0) });
+
+                                    // Switch tab labels stay inside their own Hit boxes.
+                                    for (label_key, tab_rect) in [("帮助", help_tab), ("赞赏", sponsor_tab)] {
+                                        let want = t(label_key);
+                                        let tab_text = pen
+                                            .items
+                                            .iter()
+                                            .filter_map(|it| match &it.kind {
+                                                Kind::Text { size, .. } if (*size - 14.0).abs() < 1e-3 => text_bounds(it, measure),
+                                                _ => None,
+                                            })
+                                            .find(|(txt, _)| *txt == want.as_ref())
+                                            .map(|(_, r)| r)
+                                            .unwrap_or_else(|| panic!("{ctx}: missing switch label {label_key}"));
+                                        assert!(rect_inside(tab_text, tab_rect), "{ctx}: switch label {tab_text:?} outside {tab_rect:?}");
+                                    }
+
+                                    let fb_btn = if share_asked {
+                                        hit_rect(Hit::Feedback)
+                                    } else {
+                                        assert!(!pen.hits.iter().any(|(_, hit)| *hit == Hit::Feedback), "{ctx}: disabled feedback should have no Hit");
+                                        pen.tips
+                                            .iter()
+                                            .find(|(_, key)| *key == "help_feedback_consent")
+                                            .map(|(r, _)| *r)
+                                            .unwrap_or_else(|| panic!("{ctx}: missing help_feedback_consent tip"))
+                                    };
+                                    let entry_want = t(if open { "收起反馈" } else { "反馈 ›" });
+                                    let (fb_text_rect, fb_text_color) = pen
+                                        .items
+                                        .iter()
+                                        .find_map(|it| match &it.kind {
+                                            Kind::Text { text, size, weight, color, .. }
+                                                if (*size - 15.0).abs() < 1e-3 && *weight == 600 && label_matches(text, entry_want.as_ref()) =>
+                                            {
+                                                Some((text_bounds(it, measure).unwrap().1, *color))
+                                            }
+                                            _ => None,
+                                        })
+                                        .unwrap_or_else(|| panic!("{ctx}: missing feedback button label"));
+                                    assert!(rect_inside(fb_text_rect, fb_btn), "{ctx}: feedback text {fb_text_rect:?} outside {fb_btn:?}");
+                                    if !share_asked {
+                                        assert_eq!(fb_text_color, DEAD, "{ctx}: disabled feedback text should use DEAD color");
+                                    }
+
+                                    let yellow_dots: Vec<Rect> = pen
+                                        .items
+                                        .iter()
+                                        .filter_map(|it| match it.kind {
+                                            Kind::Fill { rect, color, .. } if color == unread_dot_color => Some(rect),
+                                            _ => None,
+                                        })
+                                        .collect();
+
+                                    // Switch and feedback button stay inside the pane width, don't overlap each other or content below.
+                                    for (name, r) in [("switch", switch_track), ("feedback", fb_btn)] {
+                                        assert!(
+                                            r.x >= pane_left - 1e-3 && r.right() <= pane_right + 1e-3,
+                                            "{ctx}: {name} {r:?} outside [{pane_left}, {pane_right}]"
+                                        );
+                                    }
+                                    for (na, a, nb, b) in [
+                                        ("switch", switch_track, "feedback", fb_btn),
+                                        ("help_tab", help_tab, "feedback", fb_btn),
+                                        ("sponsor_tab", sponsor_tab, "feedback", fb_btn),
+                                    ] {
+                                        assert!(!rects_overlap(a, b), "{ctx}: {na} {a:?} overlaps {nb} {b:?}");
+                                    }
+                                    assert!(fb_btn.bottom() <= below.y + 1e-3, "{ctx}: feedback {fb_btn:?} overlaps content below {below:?}");
+
+                                    if has_replies {
+                                        let rep_btn = hit_rect(Hit::FeedbackReplies);
+                                        let rep_want = t("作者回信 ›");
+                                        let rep_text_rect = pen
+                                            .items
+                                            .iter()
+                                            .find_map(|it| match &it.kind {
+                                                Kind::Text { text, size, weight, .. }
+                                                    if (*size - 15.0).abs() < 1e-3 && *weight == 600 && label_matches(text, rep_want.as_ref()) =>
+                                                {
+                                                    Some(text_bounds(it, measure).unwrap().1)
+                                                }
+                                                _ => None,
+                                            })
+                                            .unwrap_or_else(|| panic!("{ctx}: missing replies button label"));
+                                        assert!(rect_inside(rep_text_rect, rep_btn), "{ctx}: replies text {rep_text_rect:?} outside {rep_btn:?}");
+
+                                        if unread > 0 {
+                                            assert_eq!(yellow_dots.len(), 1, "{ctx}: expected 1 unread dot");
+                                            let dot = yellow_dots[0];
+                                            assert!(rect_inside(dot, rep_btn), "{ctx}: unread dot {dot:?} outside {rep_btn:?}");
+                                            assert!(!rects_overlap(dot, rep_text_rect), "{ctx}: unread dot {dot:?} overlaps text {rep_text_rect:?}");
+                                            assert!(dot.right() <= rep_text_rect.x + 1e-3, "{ctx}: unread dot {dot:?} runs into text {rep_text_rect:?}");
+                                        } else {
+                                            assert!(yellow_dots.is_empty(), "{ctx}: unexpected unread dot when replies_unread == 0");
+                                        }
+
+                                        assert!(
+                                            rep_btn.x >= pane_left - 1e-3 && rep_btn.right() <= pane_right + 1e-3,
+                                            "{ctx}: replies {rep_btn:?} outside [{pane_left}, {pane_right}]"
+                                        );
+                                        for (na, a, nb, b) in [
+                                            ("switch", switch_track, "replies", rep_btn),
+                                            ("help_tab", help_tab, "replies", rep_btn),
+                                            ("sponsor_tab", sponsor_tab, "replies", rep_btn),
+                                            ("replies", rep_btn, "feedback", fb_btn),
+                                        ] {
+                                            assert!(!rects_overlap(a, b), "{ctx}: {na} {a:?} overlaps {nb} {b:?}");
+                                        }
+                                        assert!(rep_btn.bottom() <= below.y + 1e-3, "{ctx}: replies {rep_btn:?} overlaps content below {below:?}");
+                                    } else {
+                                        assert!(
+                                            !pen.hits.iter().any(|(_, hit)| *hit == Hit::FeedbackReplies),
+                                            "{ctx}: replies button should be absent when replies is empty"
+                                        );
+                                        assert!(yellow_dots.is_empty(), "{ctx}: unread dot should be absent when replies is empty");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Wide window (1060px default) preserves single-row top bar.
+                let wide_v = View {
+                    size: (1060.0, PAGE_H),
+                    scale: 1.0,
+                    tab: Tab::Help,
+                    replies_unread: 1,
+                    prefs: Prefs { lang, share_asked: true, ..Prefs::default() },
+                    ..Default::default()
+                };
+                let d = Lists {
+                    feedback: Some(FeedbackView { open: true, draft: "", remaining: 3, status: &idle }),
+                    replies: std::slice::from_ref(&reply),
+                    ..Lists::default()
+                };
+                let mut pen = Pen::new(&wide_v, measure);
+                page(&mut pen, &d, &wide_v, NAV);
+                let switch_track = pen
+                    .items
+                    .iter()
+                    .find_map(|it| match it.kind {
+                        Kind::Fill { rect, color, .. } if color == SEG_TRACK => Some(rect),
+                        _ => None,
+                    })
+                    .unwrap();
+                let rep_btn = pen.hits.iter().find(|(_, h)| *h == Hit::FeedbackReplies).unwrap().0;
+                let fb_btn = pen.hits.iter().find(|(_, h)| *h == Hit::Feedback).unwrap().0;
+                let dot = pen
+                    .items
+                    .iter()
+                    .find_map(|it| match it.kind {
+                        Kind::Fill { rect, color, .. } if color == unread_dot_color => Some(rect),
+                        _ => None,
+                    })
+                    .expect("missing unread dot in wide window");
+                let rep_want = t("作者回信 ›");
+                let rep_text_rect = pen
+                    .items
+                    .iter()
+                    .find_map(|it| match &it.kind {
+                        Kind::Text { text, size, weight, .. } if (*size - 15.0).abs() < 1e-3 && *weight == 600 && label_matches(text, rep_want.as_ref()) => {
+                            Some(text_bounds(it, measure).unwrap().1)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(rect_inside(dot, rep_btn) && !rects_overlap(dot, rep_text_rect));
+                assert!(rect_inside(rep_text_rect, rep_btn));
+                assert!(
+                    rep_btn.y < switch_track.bottom()
+                        && fb_btn.y < switch_track.bottom()
+                        && switch_track.right() <= rep_btn.x
+                        && rep_btn.right() <= fb_btn.x,
+                    "{mname} {lang:?}: wide window should keep single-row top bar: switch={switch_track:?} rep={rep_btn:?} fb={fb_btn:?}"
+                );
+            }
+        }
+        crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn replies_modal_header_wraps_without_overlap_in_narrow_windows() {
+        let single = [sample_reply("F20261226-0123abcd")];
+        let no_badge = [AuthorReplyView { unread: false, just_read: false, rev: 1, ..sample_reply("F20261226-nobadge1") }];
+        let no_badge_long_id = [AuthorReplyView {
+            unread: false,
+            just_read: false,
+            rev: 1,
+            ..sample_reply("F20261226-nobadge-very-long-feedback-identifier-9999")
+        }];
+        let only_new = [AuthorReplyView { unread: true, just_read: false, rev: 1, ..sample_reply("F20261226-onlynew1") }];
+        let only_rev = [AuthorReplyView { unread: false, just_read: false, rev: 2, ..sample_reply("F20261226-onlyrev2") }];
+        let many = [
+            sample_reply("F20261226-0123abcd"),
+            AuthorReplyView {
+                unread: false,
+                just_read: true,
+                rev: 1,
+                text: "第二条回信正文，只有新徽章。".into(),
+                orig_text: Some("第二条反馈原文".into()),
+                ..sample_reply("F20261226-second02")
+            },
+            AuthorReplyView {
+                unread: false,
+                just_read: false,
+                rev: 3,
+                text: "第三条回信正文，只有已修订徽章。".into(),
+                orig_text: Some("第三条反馈原文".into()),
+                ..sample_reply("F20261226-third003")
+            },
+            AuthorReplyView {
+                unread: false,
+                just_read: false,
+                rev: 1,
+                text: "第四条回信正文，无徽章且无原反馈引用。".into(),
+                orig_text: None,
+                ..sample_reply("F20261226-fourth04-very-long-feedback-identifier-8888")
+            },
+        ];
+        let long_id = [sample_reply("F20261226-0123abcd-very-long-feedback-identifier-9999")];
+        let measures: [(&dyn TextMeasure, &str); 2] = [(&Flat, "Flat"), (&WideMeasure, "WideMeasure")];
+
+        for (measure, mname) in measures {
+            for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+                for (label, replies, w, h) in [
+                    ("single-320", &single[..], 320.0_f32, 560.0_f32),
+                    ("single-480", &single[..], 480.0_f32, 560.0_f32),
+                    ("no-badge-320", &no_badge[..], 320.0_f32, 560.0_f32),
+                    ("no-badge-longid-320", &no_badge_long_id[..], 320.0_f32, 560.0_f32),
+                    ("only-new-320", &only_new[..], 320.0_f32, 560.0_f32),
+                    ("only-rev-320", &only_rev[..], 320.0_f32, 560.0_f32),
+                    ("scroll-320", &many[..], 320.0_f32, 360.0_f32),
+                    ("scroll-480", &many[..], 480.0_f32, 360.0_f32),
+                    ("longid-320", &long_id[..], 320.0_f32, 560.0_f32),
+                ] {
+                    let ctx = format!("{mname} {lang:?} {label}");
+                    let v = View {
+                        size: (w, h),
+                        scale: 1.0,
+                        replies_open: true,
+                        prefs: Prefs { lang, ..Prefs::default() },
+                        ..Default::default()
+                    };
+                    let d = Lists { replies, ..Lists::default() };
+                    let mut pen = Pen::new(&v, measure);
+                    replies_window(&mut pen, &d, &v);
+
+                    let card = pen
+                        .items
+                        .iter()
+                        .find_map(|it| match it.kind {
+                            Kind::Fill { rect, radius, color } if color == WHITE && (radius - 12.0).abs() < 1e-3 => Some(rect),
+                            _ => None,
+                        })
+                        .expect("missing modal card");
+                    assert!(card.x >= -1e-3 && card.right() <= w + 1e-3, "{ctx}: card {card:?} outside [0, {w}]");
+
+                    let (clip, inside_clip) = modal_clip_slice(&pen.items);
+                    let content_left = card.x + REPLY_MODAL_PAD;
+                    let content_right = if pen.log.is_some() {
+                        card.right() - REPLY_MODAL_PAD - BAR - 6.0
+                    } else {
+                        card.right() - REPLY_MODAL_PAD
+                    };
+
+                    let hairlines: Vec<Rect> = inside_clip
+                        .iter()
+                        .filter_map(|it| match it.kind {
+                            Kind::Fill { rect, radius, color } if color == LINE && radius == 0.0 => Some(rect),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(hairlines.len(), replies.len().saturating_sub(1), "{ctx}: unexpected hairline count");
+
+                    let card_slices: Vec<&[Item<Style>]> = inside_clip
+                        .split(|it| matches!(it.kind, Kind::Fill { radius, color, .. } if color == LINE && radius == 0.0))
+                        .collect();
+                    assert_eq!(card_slices.len(), replies.len(), "{ctx}: unexpected card slice count");
+
+                    let mut prev_bottom: Option<f32> = None;
+                    let mut last_bottom = clip.y;
+                    for (idx, (reply, slice)) in replies.iter().zip(card_slices).enumerate() {
+                        let card_ctx = format!("{ctx} card#{idx}");
+                        let (min_y, max_bottom) = assert_reply_card_layout(&card_ctx, reply, slice, measure, content_left, content_right);
+                        if idx > 0 {
+                            let sep = hairlines[idx - 1];
+                            assert!(
+                                (sep.x - content_left).abs() < 1e-3 && (sep.w - (content_right - content_left)).abs() < 1e-3,
+                                "{card_ctx}: hairline {sep:?} outside [{content_left}, {content_right}]"
+                            );
+                            assert!(
+                                prev_bottom.unwrap() <= sep.y + 1e-3,
+                                "{card_ctx}: previous card bottom {} overlaps hairline {sep:?}",
+                                prev_bottom.unwrap()
+                            );
+                            assert!(sep.bottom() <= min_y + 1e-3, "{card_ctx}: hairline {sep:?} overlaps card top {min_y}");
+                        }
+                        prev_bottom = Some(max_bottom);
+                        last_bottom = max_bottom;
+                    }
+
+                    if replies.len() == 1 {
+                        assert!(pen.log.is_none(), "{ctx}: single reply should fit without scroll");
+                        assert!(last_bottom <= clip.bottom() + 1e-3, "{ctx}: card bottom {last_bottom} clipped past {clip:?}");
+                    } else {
+                        assert!(pen.log.is_some(), "{ctx}: multi-reply narrow view should enable scroll");
+                    }
+                }
+
+                // Wide modal (1060px) preserves single-row header layout.
+                let wide_v = View {
+                    size: (1060.0, PAGE_H),
+                    scale: 1.0,
+                    replies_open: true,
+                    prefs: Prefs { lang, ..Prefs::default() },
+                    ..Default::default()
+                };
+                let d = Lists { replies: &single, ..Lists::default() };
+                let mut pen = Pen::new(&wide_v, measure);
+                replies_window(&mut pen, &d, &wide_v);
+                let new_badge = pen
+                    .items
+                    .iter()
+                    .find_map(|it| match it.kind {
+                        Kind::Fill { rect, color, .. } if color == GOLD_BADGE_BG => Some(rect),
+                        _ => None,
+                    })
+                    .unwrap();
+                let rev_badge = pen
+                    .items
+                    .iter()
+                    .find_map(|it| match it.kind {
+                        Kind::Fill { rect, color, .. } if color == REV_BADGE_BG => Some(rect),
+                        _ => None,
+                    })
+                    .unwrap();
+                let time_rect = pen
+                    .items
+                    .iter()
+                    .filter_map(|it| text_bounds(it, measure))
+                    .find(|(txt, _)| *txt == "2026-12-26 02:15 UTC")
+                    .unwrap()
+                    .1;
+                assert!(
+                    time_rect.y < new_badge.bottom() && rev_badge.right() <= time_rect.x,
+                    "{mname} {lang:?}: wide modal should keep single-row header: rev={rev_badge:?} time={time_rect:?}"
+                );
+            }
+        }
+        crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn reply_header_double_badges_wrap_to_separate_rows_when_very_narrow() {
+        let reply = sample_reply("F20261226-0123abcd");
+        let measures: [(&dyn TextMeasure, &str); 2] = [(&Flat, "Flat"), (&WideMeasure, "WideMeasure")];
+
+        for (measure, mname) in measures {
+            for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+                for room in [60.0_f32, 40.0_f32] {
+                    let ctx = format!("{mname} {lang:?} room={room}");
+                    let v = View { size: (320.0, 480.0), scale: 1.0, prefs: Prefs { lang, ..Prefs::default() }, ..Default::default() };
+                    let mut pen = Pen::new(&v, measure);
+                    let (laid, _) = layout_replies(&pen, std::slice::from_ref(&reply), room);
+                    let item = &laid[0];
+                    let b0 = item.header.badges[0].as_ref().expect("missing first badge");
+                    let b1 = item.header.badges[1].as_ref().expect("missing second badge");
+                    assert!(b1.dy > b0.dy, "{ctx}: expected second badge to wrap below first (b0.dy={}, b1.dy={})", b0.dy, b1.dy);
+                    assert_eq!(b1.dx, 0.0, "{ctx}: wrapped badge should reset to x=0");
+
+                    let (x0, y0) = (24.0_f32, 40.0_f32);
+                    draw_reply_header(&mut pen, item, x0, y0, room);
+
+                    let id_rect = pen
+                        .items
+                        .iter()
+                        .find_map(|it| match &it.kind {
+                            Kind::Text { size, weight, color, .. } if (*size - 13.5).abs() < 1e-3 && *weight == 600 && *color == INK => {
+                                Some(text_bounds(it, measure).unwrap().1)
+                            }
+                            _ => None,
+                        })
+                        .expect("missing id text");
+                    let time_rect = pen
+                        .items
+                        .iter()
+                        .find_map(|it| match &it.kind {
+                            Kind::Text { size, color, .. } if (*size - 12.5).abs() < 1e-3 && *color == MUTE => {
+                                Some(text_bounds(it, measure).unwrap().1)
+                            }
+                            _ => None,
+                        })
+                        .expect("missing time text");
+
+                    let new_idx = pen
+                        .items
+                        .iter()
+                        .position(|it| matches!(it.kind, Kind::Fill { color, .. } if color == GOLD_BADGE_BG))
+                        .expect("missing new badge");
+                    let Kind::Fill { rect: new_badge, .. } = &pen.items[new_idx].kind else { unreachable!() };
+                    let new_badge = *new_badge;
+                    let (_, new_text) = text_bounds(&pen.items[new_idx + 1], measure).expect("missing new badge text");
+
+                    let rev_idx = pen
+                        .items
+                        .iter()
+                        .position(|it| matches!(it.kind, Kind::Fill { color, .. } if color == REV_BADGE_BG))
+                        .expect("missing revised badge");
+                    let Kind::Fill { rect: rev_badge, .. } = &pen.items[rev_idx].kind else { unreachable!() };
+                    let rev_badge = *rev_badge;
+                    let (rev_label, rev_text) = text_bounds(&pen.items[rev_idx + 1], measure).expect("missing revised badge text");
+
+                    assert!(rect_inside(new_text, new_badge), "{ctx}: new badge text {new_text:?} outside {new_badge:?}");
+                    assert!(rect_inside(rev_text, rev_badge), "{ctx}: revised badge text {rev_text:?} outside {rev_badge:?}");
+                    if (room - 40.0).abs() < 1e-3 {
+                        assert!(rev_label.ends_with('…'), "{ctx}: expected clamped revised badge label to ellipsize, got {rev_label:?}");
+                    }
+                    assert!(rev_badge.y >= new_badge.bottom() - 1e-3, "{ctx}: wrapped badge {rev_badge:?} overlaps first {new_badge:?}");
+
+                    let parts = [("id", id_rect), ("new", new_badge), ("revised", rev_badge), ("time", time_rect)];
+                    for (name, r) in parts {
+                        assert!(r.x >= x0 - 1e-3 && r.right() <= x0 + room + 1e-3, "{ctx}: {name} {r:?} outside [{x0}, {}]", x0 + room);
+                        assert!(r.bottom() <= y0 + item.header.height + 1e-3, "{ctx}: {name} {r:?} exceeds header height");
+                    }
+                    for i in 0..parts.len() {
+                        for j in (i + 1)..parts.len() {
+                            assert!(!rects_overlap(parts[i].1, parts[j].1), "{ctx}: {} overlaps {}", parts[i].0, parts[j].0);
+                        }
+                    }
+                }
+            }
+        }
+        crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn replies_modal_multiline_orig_text_stays_inside_quote_box_and_total_height() {
+        let replies = [
+            AuthorReplyView {
+                id: "F20261226-multi001".into(),
+                rev: 2,
+                text: "收到，第一条多行引用回复正文。\n\n第二段正文确认没有被引用盒遮挡。".into(),
+                replied_at_utc: "2026-12-26T02:15:00Z".into(),
+                orig_text: Some(
+                    "第一行反馈内容\n\n第三行是一段很长的反馈说明文字，用来确保无论是三百二十像素四百八十像素还是默认宽窗六百像素弹窗，在自动折行后依然完整落在灰色引用盒子里面。\r\n第四行用CRLF换行\r第五行用CR换行"
+                        .into(),
+                ),
+                unread: true,
+                just_read: false,
+            },
+            AuthorReplyView {
+                id: "F20261226-multi002".into(),
+                rev: 1,
+                text: "第二条回复的最终一行正文。".into(),
+                replied_at_utc: "2026-12-26T03:45:00Z".into(),
+                orig_text: Some("次条首行\n\n次条末行较长文本用于验证多条卡片累加高度与最后一行正文不被裁剪。".into()),
+                unread: false,
+                just_read: false,
+            },
+        ];
+        let measures: [(&dyn TextMeasure, &str); 2] = [(&Flat, "Flat"), (&WideMeasure, "WideMeasure")];
+
+        for (measure, mname) in measures {
+            for w in [320.0_f32, 480.0_f32, 1060.0_f32] {
+                for (h, expect_scroll) in [(2000.0_f32, false), (360.0_f32, true)] {
+                    let ctx = format!("{mname} w={w} h={h}");
+                    let v = View {
+                        size: (w, h),
+                        scale: 1.0,
+                        replies_open: true,
+                        prefs: Prefs { lang: Lang::Zh, ..Prefs::default() },
+                        ..Default::default()
+                    };
+                    let d = Lists { replies: &replies, ..Lists::default() };
+                    let mut pen = Pen::new(&v, measure);
+                    replies_window(&mut pen, &d, &v);
+
+                    assert_eq!(pen.log.is_some(), expect_scroll, "{ctx}: unexpected scrollbar state");
+                    let card = pen
+                        .items
+                        .iter()
+                        .find_map(|it| match it.kind {
+                            Kind::Fill { rect, radius, color } if color == WHITE && (radius - 12.0).abs() < 1e-3 => Some(rect),
+                            _ => None,
+                        })
+                        .expect("missing modal card");
+                    let (clip, inside_clip) = modal_clip_slice(&pen.items);
+                    let content_left = card.x + REPLY_MODAL_PAD;
+                    let content_right = if pen.log.is_some() {
+                        card.right() - REPLY_MODAL_PAD - BAR - 6.0
+                    } else {
+                        card.right() - REPLY_MODAL_PAD
+                    };
+                    let line_w = content_right - content_left;
+
+                    let (laid, expected_content) = layout_replies(&pen, &replies, line_w);
+                    let orig0 = &laid[0].orig.as_ref().expect("missing first orig layout").0;
+                    let orig1 = &laid[1].orig.as_ref().expect("missing second orig layout").0;
+                    assert!(orig0.len() > 5, "{ctx}: expected wrapped multi-line orig0, got {}", orig0.len());
+                    assert!(orig0.iter().any(String::is_empty), "{ctx}: expected blank line preserved in orig0");
+                    assert!(orig1.len() >= 3 && orig1.iter().any(String::is_empty), "{ctx}: expected blank line preserved in orig1");
+                    assert!(
+                        orig0.iter().chain(orig1.iter()).all(|l| !l.contains('\n') && !l.contains('\r')),
+                        "{ctx}: laid orig lines must not contain raw newlines"
+                    );
+
+                    let hairlines: Vec<Rect> = inside_clip
+                        .iter()
+                        .filter_map(|it| match it.kind {
+                            Kind::Fill { rect, radius, color } if color == LINE && radius == 0.0 => Some(rect),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(hairlines.len(), 1, "{ctx}: expected 1 hairline between 2 cards");
+
+                    let card_slices: Vec<&[Item<Style>]> = inside_clip
+                        .split(|it| matches!(it.kind, Kind::Fill { radius, color, .. } if color == LINE && radius == 0.0))
+                        .collect();
+                    assert_eq!(card_slices.len(), 2, "{ctx}: expected 2 card slices");
+
+                    let mut prev_bottom: Option<f32> = None;
+                    for (idx, ((reply, laid_reply), &slice)) in replies.iter().zip(&laid).zip(&card_slices).enumerate() {
+                        let card_ctx = format!("{ctx} card#{idx}");
+                        let (min_y, max_bottom) = assert_reply_card_layout(&card_ctx, reply, slice, measure, content_left, content_right);
+                        if idx > 0 {
+                            let sep = hairlines[idx - 1];
+                            assert!(prev_bottom.unwrap() <= sep.y + 1e-3 && sep.bottom() <= min_y + 1e-3, "{card_ctx}: hairline overlap");
+                        }
+                        prev_bottom = Some(max_bottom);
+
+                        let orig_box = slice
+                            .iter()
+                            .find_map(|it| match it.kind {
+                                Kind::Fill { rect, color, .. } if color == GROUND => Some(rect),
+                                _ => None,
+                            })
+                            .expect("missing quote box");
+                        let orig_lines_drawn: Vec<(&str, f32, Rect)> = slice
+                            .iter()
+                            .filter_map(|it| match &it.kind {
+                                Kind::Text { text, y, size, weight, color, .. }
+                                    if (*size - 13.5).abs() < 1e-3 && *weight == 400 && *color == MUTE =>
+                                {
+                                    let line_top = *y + 0.3806 * *size - base(ORIG_LINE_H, *size);
+                                    Some((text.as_str(), line_top, text_bounds(it, measure).unwrap().1))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let expected_non_empty = laid_reply.orig.as_ref().unwrap().0.iter().filter(|l| !l.is_empty()).count();
+                        assert_eq!(orig_lines_drawn.len(), expected_non_empty, "{card_ctx}: drawn quote line count mismatch");
+                        for &(txt, line_top, r) in &orig_lines_drawn {
+                            assert!(!txt.contains('\n') && !txt.contains('\r'), "{card_ctx}: newline in drawn quote line {txt:?}");
+                            assert!(
+                                line_top >= orig_box.y + ORIG_BODY_TOP - 1e-3
+                                    && line_top + ORIG_LINE_H <= orig_box.bottom() - ORIG_PAD_BOTTOM + 1e-3,
+                                "{card_ctx}: quote line box [{line_top}, {}] exceeds quote box {orig_box:?}",
+                                line_top + ORIG_LINE_H
+                            );
+                            assert!(
+                                r.x >= orig_box.x + 12.0 - 1e-3 && r.right() <= orig_box.right() - 12.0 + 1e-3,
+                                "{card_ctx}: quote line {r:?} exceeds horizontal padding of {orig_box:?}"
+                            );
+                        }
+                        // Line 0 -> blank line -> line 2: vertical step must be 2 * ORIG_LINE_H (40px).
+                        assert!(
+                            ((orig_lines_drawn[1].1 - orig_lines_drawn[0].1) - 2.0 * ORIG_LINE_H).abs() < 1e-3,
+                            "{card_ctx}: blank line vertical gap lost: {} -> {}",
+                            orig_lines_drawn[0].1,
+                            orig_lines_drawn[1].1
+                        );
+                    }
+
+                    // Last card's final body line box bottom matches `clip.y + expected_content` to the pixel.
+                    let last_body_bottom = card_slices[1]
+                        .iter()
+                        .filter_map(|it| match &it.kind {
+                            Kind::Text { y, size, color, .. } if (*size - 15.0).abs() < 1e-3 && *color == INK => {
+                                Some(*y + 0.3806 * *size - base(LINE_H, *size) + LINE_H)
+                            }
+                            _ => None,
+                        })
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    assert!(
+                        ((last_body_bottom - clip.y) - expected_content).abs() < 1e-3,
+                        "{ctx}: accumulated card height {} != expected_content {expected_content}",
+                        last_body_bottom - clip.y
+                    );
+                    if let Some(bar) = pen.log {
+                        assert!((bar.content - expected_content).abs() < 1e-3, "{ctx}: bar.content {} != {expected_content}", bar.content);
+                    } else {
+                        assert!((clip.h - expected_content).abs() < 1e-3, "{ctx}: clip.h {} != {expected_content}", clip.h);
+                        assert!(last_body_bottom <= clip.bottom() + 1e-3, "{ctx}: final body line {last_body_bottom} clipped past {}", clip.bottom());
+                    }
+                }
+            }
+        }
+        crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn replies_modal_scrollbar_threshold_matches_bar_width() {
+        let chrome = REPLY_MODAL_PAD + 30.0 + 14.0 + 16.0 + 36.0 + REPLY_MODAL_PAD;
+        let measures: [(&dyn TextMeasure, &str); 2] = [(&Flat, "Flat"), (&WideMeasure, "WideMeasure")];
+
+        for (measure, mname) in measures {
+            for w in [320.0_f32, 480.0_f32, 620.0_f32] {
+                let card_w = REPLY_MODAL_W.min((w - 16.0).max(320.0));
+                let inner = card_w - 2.0 * REPLY_MODAL_PAD;
+                let narrow = (inner - BAR - 6.0).max(16.0);
+
+                let probe_v = View { size: (w, 600.0), scale: 1.0, prefs: Prefs { lang: Lang::Zh, ..Prefs::default() }, ..Default::default() };
+                let probe = Pen::new(&probe_v, measure);
+                // Pick an id whose width sits strictly between `narrow` and `inner`, so `id_fits` flips across the threshold.
+                let mut boundary_id = String::from("F-");
+                while probe.wide(&boundary_id, REPLY_ID_INK) <= narrow + 2.0 {
+                    boundary_id.push('a');
+                }
+                assert!(
+                    probe.wide(&boundary_id, REPLY_ID_INK) < inner - 1.0,
+                    "{mname} w={w}: boundary id width {} not inside ({narrow}, {inner})",
+                    probe.wide(&boundary_id, REPLY_ID_INK)
+                );
+
+                let reply = AuthorReplyView {
+                    id: boundary_id,
+                    rev: 2,
+                    text: "普通回复段落。\n\n> 引用块底色宽度直接反映 body 的排版宽度。".into(),
+                    replied_at_utc: "2026-12-26T02:15:00Z".into(),
+                    orig_text: Some("用户反馈原文，用于核对引用盒宽度。".into()),
+                    unread: true,
+                    just_read: false,
+                };
+                let (_, content_inner) = layout_replies(&probe, std::slice::from_ref(&reply), inner);
+
+                for (delta, expect_bar) in [(0.0_f32, false), (0.25_f32, false), (0.4375_f32, false), (0.5_f32, true), (1.0_f32, true)] {
+                    let ctx = format!("{mname} w={w} delta={delta}");
+                    let h = content_inner - delta + 16.0 + chrome;
+                    let v = View {
+                        size: (w, h),
+                        scale: 1.0,
+                        replies_open: true,
+                        prefs: Prefs { lang: Lang::Zh, ..Prefs::default() },
+                        ..Default::default()
+                    };
+                    let d = Lists { replies: std::slice::from_ref(&reply), ..Lists::default() };
+                    let mut pen = Pen::new(&v, measure);
+                    replies_window(&mut pen, &d, &v);
+
+                    assert_eq!(pen.log.is_some(), expect_bar, "{ctx}: scrollbar presence mismatch");
+                    let expect_w = if expect_bar { narrow } else { inner };
+                    let card = pen
+                        .items
+                        .iter()
+                        .find_map(|it| match it.kind {
+                            Kind::Fill { rect, radius, color } if color == WHITE && (radius - 12.0).abs() < 1e-3 => Some(rect),
+                            _ => None,
+                        })
+                        .expect("missing modal card");
+                    let content_left = card.x + REPLY_MODAL_PAD;
+                    let (_, inside_clip) = modal_clip_slice(&pen.items);
+
+                    let ground_boxes: Vec<Rect> = inside_clip
+                        .iter()
+                        .filter_map(|it| match it.kind {
+                            Kind::Fill { rect, color, .. } if color == GROUND => Some(rect),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(ground_boxes.len(), 2, "{ctx}: expected orig quote box + callout box");
+                    assert!(
+                        (ground_boxes[0].w - expect_w).abs() < 1e-3,
+                        "{ctx}: orig box width {} != expected {expect_w}",
+                        ground_boxes[0].w
+                    );
+                    assert!(
+                        (ground_boxes[1].w - expect_w).abs() < 1e-3,
+                        "{ctx}: body callout width {} != expected {expect_w}",
+                        ground_boxes[1].w
+                    );
+
+                    let (drawn_id, id_rect) = inside_clip
+                        .iter()
+                        .find_map(|it| match &it.kind {
+                            Kind::Text { size, weight, color, .. } if (*size - 13.5).abs() < 1e-3 && *weight == 600 && *color == INK => {
+                                text_bounds(it, measure)
+                            }
+                            _ => None,
+                        })
+                        .expect("missing drawn id");
+                    if expect_bar {
+                        assert!(drawn_id.ends_with('…'), "{ctx}: id should ellipsize when laid out at narrow width");
+                    } else {
+                        assert_eq!(drawn_id, reply.id.as_str(), "{ctx}: id should not ellipsize when laid out at inner width");
+                    }
+                    assert!(
+                        id_rect.right() <= content_left + expect_w + 1e-3,
+                        "{ctx}: id {id_rect:?} exceeds expected width {expect_w}"
+                    );
+                }
+            }
+        }
+        crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn help_page_viewport_culling_preserves_height_and_skips_offscreen_primitives() {
+        let targets = [
+            "实时伤害和赛后伤害是怎么算、怎么估的？各服有什么区别？",
+            "阵容里的评分颜色、底色和车队标签咋看？",
+        ];
+        let w = 1060.0_f32;
+        let vis_h = 460.0_f32;
+        let area = Rect::new(SIDE, NAV, w - SIDE, vis_h - NAV);
+
+        for q in targets {
+            let idx = FAQ.iter().position(|qa| qa.q == q).unwrap_or_else(|| panic!("missing FAQ: {q}"));
+            let cat = cat_of(idx);
+            let v_full = View { size: (w, 8000.0), scale: 1.0, tab: Tab::Help, help_cat: cat, help: Some(idx), ..Default::default() };
+            let mut pen_full = Pen::new(&v_full, &Flat);
+            pen_full.pane.1 -= BAR;
+            pen_full.clip = Rect::new(SIDE, NAV, w - SIDE, 8000.0 - NAV);
+            let full_h = page(&mut pen_full, &Lists::default(), &v_full, NAV) - NAV;
+            assert!(full_h > area.h * 1.5, "{q}: expected scrollable height, got {full_h} <= {}", area.h * 1.5);
+
+            let room = pen_full.pane.1 - pen_full.pane.0 - 32.0;
+            let layout = cached_answer(&pen_full, idx, Lang::Zh, false, &FAQ[idx], room);
+            let (table_count, total_cells) = layout.blocks.iter().fold((0usize, 0usize), |(tc, cc), b| match b {
+                AnswerBlock::Table(t) => (tc + 1, cc + t.row_heights.len() * t.col_w.len()),
+                _ => (tc, cc),
+            });
+            assert!(table_count >= 2 && total_cells >= 20, "{q}: unexpected table stats ({table_count}, {total_cells})");
+
+            let full_texts = pen_full.items.iter().filter(|it| it.id.0 == "faq" && matches!(it.kind, Kind::Text { .. })).count();
+            let full_push = pen_full.items.iter().filter(|it| it.id.0 == "faq" && matches!(it.kind, Kind::PushClip { .. })).count();
+            let full_pop = pen_full.items.iter().filter(|it| it.id.0 == "faq" && matches!(it.kind, Kind::PopClip)).count();
+            assert_eq!(full_push, full_pop, "{q}: mismatched clips in full draw");
+            assert_eq!(full_push, table_count, "{q}: normal tables must emit only one table-level clip each (got {full_push} vs {total_cells} cells)");
+            assert!(
+                !pen_full.items.iter().any(|it| matches!(it.kind, Kind::PushGroup { .. })),
+                "{q}: idle help page should not emit PushGroup"
+            );
+
+            let max_scroll = (full_h - area.h).max(0.0);
+            let v_vis = View { size: (w, vis_h), scale: 1.0, tab: Tab::Help, help_cat: cat, help: Some(idx), ..Default::default() };
+            for frac in [0.0_f32, 0.35, 0.7, 1.0] {
+                let offset = max_scroll * frac;
+                let start_y = NAV - offset;
+                let mut pen = Pen::new(&v_vis, &Flat);
+                pen.pane.1 -= BAR;
+                pen.clip = area;
+                let got_h = page(&mut pen, &Lists::default(), &v_vis, start_y) - start_y;
+                assert!(
+                    (got_h - full_h).abs() < 1e-3,
+                    "{q} frac={frac}: culled height {got_h} != full height {full_h}"
+                );
+
+                let vis_texts = pen.items.iter().filter(|it| it.id.0 == "faq" && matches!(it.kind, Kind::Text { .. })).count();
+                assert!(
+                    vis_texts < full_texts * 3 / 4,
+                    "{q} frac={frac}: expected culled texts ({vis_texts}) well below full ({full_texts})"
+                );
+
+                let push_c = pen.items.iter().filter(|it| it.id.0 == "faq" && matches!(it.kind, Kind::PushClip { .. })).count();
+                let pop_c = pen.items.iter().filter(|it| it.id.0 == "faq" && matches!(it.kind, Kind::PopClip)).count();
+                assert_eq!(push_c, pop_c, "{q} frac={frac}: mismatched PushClip/PopClip");
+                assert!(
+                    push_c <= table_count,
+                    "{q} frac={frac}: expected <= {table_count} table clips, got {push_c}"
+                );
+                assert!(
+                    !pen.items.iter().any(|it| matches!(it.kind, Kind::PushGroup { .. })),
+                    "{q} frac={frac}: idle scroll should not emit PushGroup"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_answer_hits_across_alternating_full_and_narrow_widths() {
+        let q0 = "实时伤害和赛后伤害是怎么算、怎么估的？各服有什么区别？";
+        let q1 = "阵容里的评分颜色、底色和车队标签咋看？";
+        let idx0 = FAQ.iter().position(|qa| qa.q == q0).expect("missing damage FAQ");
+        let idx1 = FAQ.iter().position(|qa| qa.q == q1).expect("missing rating FAQ");
+        let pen = test_pen();
+        let full_room = 760.0_f32;
+        let narrow_room = full_room - BAR;
+
+        let a0_full = cached_answer(&pen, idx0, Lang::Zh, false, &FAQ[idx0], full_room);
+        let a0_narrow = cached_answer(&pen, idx0, Lang::Zh, false, &FAQ[idx0], narrow_room);
+        let a1_full = cached_answer(&pen, idx1, Lang::Zh, false, &FAQ[idx1], full_room);
+        let a1_narrow = cached_answer(&pen, idx1, Lang::Zh, false, &FAQ[idx1], narrow_room);
+
+        assert!(!std::rc::Rc::ptr_eq(&a0_full, &a0_narrow));
+        assert!(!std::rc::Rc::ptr_eq(&a1_full, &a1_narrow));
+
+        // Alternating full/narrow hits all 4 cached slots without rebuilding.
+        for _ in 0..3 {
+            assert!(std::rc::Rc::ptr_eq(&a0_full, &cached_answer(&pen, idx0, Lang::Zh, false, &FAQ[idx0], full_room)));
+            assert!(std::rc::Rc::ptr_eq(&a0_narrow, &cached_answer(&pen, idx0, Lang::Zh, false, &FAQ[idx0], narrow_room)));
+            assert!(std::rc::Rc::ptr_eq(&a1_full, &cached_answer(&pen, idx1, Lang::Zh, false, &FAQ[idx1], full_room)));
+            assert!(std::rc::Rc::ptr_eq(&a1_narrow, &cached_answer(&pen, idx1, Lang::Zh, false, &FAQ[idx1], narrow_room)));
         }
     }
 }

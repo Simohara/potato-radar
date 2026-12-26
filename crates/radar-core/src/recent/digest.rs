@@ -1,6 +1,6 @@
 //! Results packet of a replay -> `Row`. Columns by client version: resources/results-columns.json.
 use super::log::truthy;
-use super::{Log, Row};
+use super::{Log, Row, TierRoom};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -107,6 +107,36 @@ fn weapon(id: &Value) -> String {
     kind.into()
 }
 
+/// Matchmaking tier spread from a replay's `results` packet using `tier_of` (ship_id -> 1..=11).
+pub fn room_from_results(results: &Value, tier_of: impl Fn(&str) -> Option<u8>) -> Option<TierRoom> {
+    let me = results["accountDBID"].as_i64()?;
+    let rows = results["playersPublicInfo"].as_object()?;
+    let int = |r: &[Value], i: usize| r.get(i).and_then(Value::as_i64);
+    let mut my_team = None;
+    let mut my_tier = None;
+    let mut all = Vec::new();
+    let mut enemies = Vec::new();
+    for r in rows.values().filter_map(Value::as_array) {
+        let Some(acc) = int(r, ACCOUNT) else { continue };
+        let Some(t) = r.get(SHIP).and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string()))).and_then(|id| tier_of(&id)).filter(|&t| t > 0) else {
+            continue;
+        };
+        let team = int(r, TEAM);
+        if acc == me {
+            my_team = team;
+            my_tier = Some(t);
+        }
+        all.push((team, t));
+    }
+    let (my_tier, my_team) = (my_tier?, my_team?);
+    for (team, t) in &all {
+        if *team != Some(my_team) {
+            enemies.push(*t);
+        }
+    }
+    TierRoom::from_tiers(my_tier, all.iter().map(|&(_, t)| t), enemies)
+}
+
 /// The recording player's battle as his row of `results` has it; `id` is the replay's name prefix. `Row.log` stays empty.
 /// None when the packet has no row for him or its columns are of no known layout.
 pub fn row(arena: &Value, results: &Value, id: &str) -> Option<Row> {
@@ -160,8 +190,10 @@ pub fn row(arena: &Value, results: &Value, id: &str) -> Option<Row> {
         left: [count(true, &alive), count(false, &alive)],
         lost7: [count(true, &early), count(false, &early)],
         account: (me > 0).then_some(me),
+        owner_inferred: false,
         region: crate::game::Region::from_account(me),
         name: mine.get(1).and_then(Value::as_str).or_else(|| arena["playerName"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned),
+        room: None,
         log: Log::default(),
     })
 }

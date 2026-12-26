@@ -350,9 +350,9 @@ mod tests {
         assert_eq!(Region::from_account(1_999_999_999), Some(Region::Na));
         assert_eq!(Region::from_account(2_000_000_000), Some(Region::Asia));
         // real test replay ids
-        assert_eq!(Region::from_account(676_290_577), Some(Region::Eu));
-        assert_eq!(Region::from_account(2_031_646_775), Some(Region::Asia));
-        assert_eq!(Region::from_account(7_050_069_746), Some(Region::Cn));
+        assert_eq!(Region::from_account(500_000_901), Some(Region::Eu));
+        assert_eq!(Region::from_account(2_000_000_910), Some(Region::Asia));
+        assert_eq!(Region::from_account(7_000_000_908), Some(Region::Cn));
     }
 
     #[test]

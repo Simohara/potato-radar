@@ -1,0 +1,66 @@
+## 1. About This Software
+Potato Radar (海猴通鉴) is a free third-party tool for player statistics and battle analysis, independently developed and maintained by World of Warships players. It is meant to help players understand their own performance, look back on their battles, and carry out statistics and research on game data.
+This software is an unofficial community project. It has no affiliation, agency or business partnership with Wargaming or its affiliated companies.
+All rights to World of Warships and its related trademarks, art assets and game resources belong to their respective owners.
+
+## 2. Fair Play
+This software respects and follows the principles of fair play.
+- It does not read or modify the memory of the game process.
+- It does not inject code into the game process or operate on it intrusively.
+- It does not modify game mechanics, ship performance or combat parameters.
+- It does not offer auto-aim, auto-fire, auto-navigation or any other feature that plays in the player's place.
+- It does not offer wallhacks, real-time positions of undetected enemy ships or any other feature that undermines fair competition.
+- It does not ask players for their game account password or login credentials.
+This software analyzes data from public statistics interfaces and from the battle files and replay files the game normally generates. Features that involve an optional game mod ask for the user's separate consent before anything is installed.
+The predictions, ratings, estimates and analysis results provided by the software are for reference only and do not represent official game data or official evaluations.
+
+## 3. Principles of Data Collection and Upload
+> All collection, upload, sharing and consolidation of data by this software follows the principles of informed, voluntary and free choice by the player. Data is collected and used only within the scope the player has agreed to.
+- Players have the right to decide for themselves whether to take part in data sharing and upload.
+- Players can choose separately which battle modes may be uploaded.
+- Players can turn the related features off in the software's settings at any time.
+- Declining data sharing and upload does not affect the software's basic local statistics and analysis features.
+- This software must not collect, use or share related data beyond the scope authorized by the player.
+For information that involves other players, this software follows the principles of necessity and minimization, and respects those players' privacy and data rights.
+
+## 4. Scope and Purposes of Data Collection
+Depending on the features the user chooses to enable, this software may process the following data.
+| Data category | Main purposes |
+| --- | --- |
+| Public game statistics | Stats lookup, statistical analysis and shared cache |
+| Player nicknames and game account IDs | Player identification, stats matching and data verification |
+| Ship, map and battle information | Battle statistics and post-battle review |
+| Battle progress and results data | Game performance analysis and statistical research |
+| Software version, running status and interface response | Software maintenance, performance optimization and troubleshooting |
+| Feedback submitted by the user and related logs | Locating problems and improving the software |
+The battle upload feature of this software does not upload original game replay files, and does not collect the text of in-game chat, account passwords, payment information or personal files unrelated to the software's functions.
+
+## 5. Data Security and Privacy Protection
+This software takes necessary technical measures to protect user data against unauthorized access, use, disclosure and tampering.
+- Uploaded battle data is protected by encryption.
+- Access to the data and the scope of its use are restricted.
+- Player data is not sold, rented or traded.
+- Player data is not used for advertising, marketing, commercial profiling or other commercial activities.
+Players who have questions about how their own data is used may contact the developer to request access to, correction of or deletion of the related data.
+
+## 6. Intellectual Property and Confidential Content
+This software respects the intellectual property and confidentiality requirements of Wargaming and other rights holders.
+Without the permission of the rights holders, protected game products, art assets and related resources must not be used for artificial intelligence training or any other unauthorized purpose.
+This software does not encourage or support users uploading or spreading test content covered by a non-disclosure agreement (NDA), unreleased game resources or other confidential information.
+
+## 7. Non-Commercial Use
+> This software is a completely free, non-commercial player community project.
+This software and the data it collects, organizes and analyzes are used only for game statistics in which players take part voluntarily, analysis of personal performance, technical research and improvement of the software's features.
+Voluntary tips go only toward running costs such as servers and do not unlock any feature.
+The following are strictly prohibited:
+- Selling this software, licensing it for a fee or distributing it commercially.
+- Offering paid lookups, paid memberships or other for-profit services through this software.
+- Selling, trading or otherwise commercializing the data collected by this software.
+- Using this software or its data for commercial promotion, advertising, marketing or commercial profiling.
+- Using this software or its related services to gain commercial benefit, directly or indirectly.
+No third party may carry out unauthorized commercial activities in the name of this software.
+
+## 8. Reasonable Use
+This software is meant to help players understand game data and improve their game experience, and it advocates a rational, friendly and fair game environment.
+Do not use the data or analysis results provided by this software for personal attacks, malicious exposure, discrimination, harassment or other acts that harm players' legitimate rights and interests.
+All statistical results may be affected by data completeness, sample size and calculation methods, and should not be used as grounds for concluding that a player has cheated, broken the rules or behaved improperly.

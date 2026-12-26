@@ -54,7 +54,7 @@ pub(super) async fn player_clan(vortex: &Http, wg: &Http, region: Region, id: &s
 }
 
 /// Vortex's `/{id}/clans/` answer. One refused for good (a 404 for an account vortex keeps no clan record of, as
-/// 7050000004 on the China server) is no clan where no public API can say otherwise; None for "ask again".
+/// 7000000907 on the China server) is no clan where no public API can say otherwise; None for "ask again".
 pub(super) fn vortex_clan(region: Region, answer: Result<Value>) -> Option<PlayerClan> {
     match answer {
         Ok(v) => crate::relay::parse_checked_vortex_clan(&v),
@@ -97,9 +97,13 @@ pub(super) async fn yuyuko_recent(http: &Http, region: Region, id: &str) -> Resu
 
 /// Yuyuko's whole answer, for the shared cache (`relay_proto::yuyuko_slim`).
 pub(super) async fn yuyuko_answer(http: &Http, region: Region, id: &str) -> Result<Value> {
-    let mut url = reqwest::Url::parse(YUYUKO_URL)?;
+    yuyuko_answer_at(http, YUYUKO_URL, region, id).await
+}
+
+async fn yuyuko_answer_at(http: &Http, base: &str, region: Region, id: &str) -> Result<Value> {
+    let mut url = reqwest::Url::parse(base)?;
     url.query_pairs_mut().append_pair("server", region.code()).append_pair("accountId", id);
-    let v = http.json(url.as_str(), &[], false).await?;
+    let v = http.json(url.as_str(), &[("User-Agent", "potato-radar")], false).await?;
     // 541: a hidden profile, nothing to show (and to keep: the shared cache stops asking for a day)
     anyhow::ensure!(matches!(v["code"].as_i64(), Some(200 | 405 | 412 | 541)), "近期战绩服务返回 {}", v["code"]);
     Ok(v)
@@ -162,6 +166,27 @@ mod tests {
         assert!(hit["ship"].is_null());
         assert_eq!(hit["solo"]["default_mask"],31);
         assert_ne!(p.research("100",&catalog)["ship_status"],"invalid");
+    }
+
+    #[tokio::test]
+    async fn yuyuko_is_told_who_asks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/list", server.local_addr().unwrap());
+        let http = Http::new(api::ApiConfig { retry_attempts: 0, ..Default::default() }).unwrap();
+        let heard = async {
+            let (mut s, _) = server.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"code\":405}").await.unwrap();
+            String::from_utf8(head).unwrap().to_lowercase()
+        };
+        let (answer, head) = tokio::join!(yuyuko_answer_at(&http, &base, Region::Asia, "5"), heard);
+        assert_eq!(answer.unwrap()["code"], 405);
+        assert!(head.starts_with("get /list?server=asia&accountid=5 "), "{head}");
+        assert!(head.contains("\r\nuser-agent: potato-radar\r\n") && head.matches("user-agent:").count() == 1, "{head}");
     }
 
     #[test]

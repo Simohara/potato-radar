@@ -1,45 +1,105 @@
-//! J04 final (original experts) + D19 real-time damage joint session driver and telemetry.
+//! Drives the joint library through a battle: win chance, damage, sinking warning, and their telemetry.
 use crate::capture::Capture;
+use crate::damage::live::{Answer, Candidates, Row, D19};
+use crate::sink::{Sink, SinkRow};
 use radar_core::{
     battle::BattleView,
     game::Region,
     live::{
+        away::{self, Away},
         decoder::{JointCursor, JointWatermark},
         Decoder,
     },
     ships::Catalog,
 };
-use radar_joint::{DamageSnapshot, Prediction, Session, Start, Update};
-use serde::{Deserialize, Serialize};
+use radar_joint::{story::Story, DamageSnapshot, Prediction, Session, Start, Update, Volatility};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-/// Display-only side channel for J04 win probability and D19 real-time damage estimates.
+/// The first second the model has no number for.
+const LAST_SEC: i64 = 1200;
+
+/// Display-only side channel of the joint model: win probability, damage estimates, sinking warning.
 /// Never written back into `LiveModel`, `Capture`, `Served.live`, `stakes`, or upload packs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct JointDisplay {
     pub rev: u64,
     pub active: bool,
     pub lib_id: String,
+    /// Raw `Prediction.p` of the newest second: for evaluation and diagnostics, never drawn.
     pub p: Option<f64>,
+    /// `Prediction.display_p` of the newest second, moved by whoever is `away`: the one number the win-rate readout shows.
+    pub display_p: Option<f64>,
     pub opening: Option<f64>,
     pub five: Option<f64>,
     pub has_credit: bool,
-    /// Ordered by battle second: `(second, arrival_ms, p)`.
-    pub curve: Vec<(i32, u32, f64)>,
+    /// Ordered by battle second, the last prediction of each: `(second, arrival_ms, p, display_p)`.
+    pub curve: Vec<(i32, u32, f64, f64)>,
+    pub away: Vec<Away>,
     /// D19 positive estimates (`points > 0`) keyed by unique non-zero `account_id`, excluding self (`-1`) and `0`.
     pub damage_est: Vec<(i64, i32)>,
     pub d19_stop: Option<String>,
+    /// 沉没预警 (crate::sink): empty = not of this battle, "wait" = no numbers yet, "on", "stopped".
+    pub sink_status: &'static str,
+    /// The battle second of the numbers in `sink_rows`.
+    pub sink_sec: u32,
+    pub sink_rows: Vec<SinkRow>,
+    /// The battle and the account whose view it is all of: the window drops a snapshot of another.
+    pub battle: Option<String>,
+    pub viewer: Option<i64>,
+    /// How likely the win chance is to move much within a minute: the last one said.
+    pub volatility: Option<Volatile>,
+    /// The win chance by what is known during the countdown.
+    pub preview: Option<f64>,
+    /// What everybody but the user has dealt so far (`damage::live`). It does not hang on `active` or `d19_stop`.
+    pub damage_live: Vec<Row>,
+    /// The same of the whole battle, once it is over.
+    pub damage_final: Vec<Candidates>,
+    /// What the opening win chance is made of (`crate::opening`).
+    pub parts: Option<crate::opening::Opening>,
+    #[serde(serialize_with = "within")]
+    pub story: Option<Arc<Story>>,
+    pub seats: Vec<i64>,
+    /// How many of `rev` were its: nothing else moved with them (`http::swings_key`).
+    #[serde(skip)]
+    pub beside: u64,
+}
+
+fn within<S: serde::Serializer>(v: &Option<Arc<Story>>, s: S) -> Result<S::Ok, S::Error> {
+    v.as_deref().serialize(s)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Volatile {
+    pub second: i32,
+    pub probability: f64,
+    /// 0 low .. 3 very high.
+    pub level: u8,
+    pub first_alert: bool,
+}
+
+impl From<Volatility> for Volatile {
+    fn from(v: Volatility) -> Self {
+        Self { second: v.second, probability: v.probability, level: v.level, first_alert: v.first_alert }
+    }
 }
 
 impl JointDisplay {
+    /// The win chance and curve on screen are the joint model's; else the original model's (radar-app `Model::joint_p`).
+    pub fn on_show(&self) -> bool {
+        self.active && self.display_p.is_some() && !self.curve.is_empty()
+    }
+
     pub fn clear_damage(&mut self) -> bool {
-        if self.damage_est.is_empty() {
+        if self.damage_est.is_empty() && self.damage_live.is_empty() && self.damage_final.is_empty() {
             return false;
         }
         self.damage_est.clear();
+        self.damage_live.clear();
+        self.damage_final.clear();
         self.rev = self.rev.wrapping_add(1).max(1);
         true
     }
@@ -94,8 +154,21 @@ pub struct JointTelemetry {
     pub open_attempts: u64,
     pub open_ok: u64,
     pub open_rejected_by_reason: BTreeMap<String, u64>,
-    pub preview_calls: u64,
-    pub preview_valid: u64,
+    /// The sinking warning: packets in, five-second marks with numbers, why it stopped.
+    pub sink_packets: u64,
+    pub sink_issues: u64,
+    pub sink_stops: BTreeMap<String, u64>,
+    /// Its time on packets without and with numbers.
+    pub lat_sink: LatencyTracker,
+    pub lat_sink_issue: LatencyTracker,
+    /// Sessions by the `[duration_limit, win_score, lose_score]` their header went out with: the library reads them
+    /// there alone, and anything but `[1200,1000,0]` is a battle of other rules to it.
+    pub open_rules: BTreeMap<String, u64>,
+    /// Every `Prediction` handed back, and how `display_p` relates to the raw `p`.
+    pub predictions: u64,
+    pub predictions_same_second: u64,
+    pub display_adjusted: u64,
+    pub display_direction_mismatch: u64,
     pub push_calls: u64,
     pub finish_calls: u64,
     pub opening_battles: u64,
@@ -113,9 +186,15 @@ pub struct JointTelemetry {
     pub d19_stop_reasons: BTreeMap<String, u64>,
     pub fallbacks_by_reason: BTreeMap<String, u64>,
     pub lat_open: LatencyTracker,
-    pub lat_preview: LatencyTracker,
     pub lat_push: LatencyTracker,
     pub lat_finish: LatencyTracker,
+    /// The live damage estimates (`damage::live`): how often, how long, what was passed over for a newer one, and each
+    /// player's number by where it came from and why it fell back.
+    pub damage_answers: u64,
+    pub damage_passed_over: u64,
+    pub damage_sources: BTreeMap<String, u64>,
+    pub damage_reasons: BTreeMap<String, u64>,
+    pub lat_damage: LatencyTracker,
 }
 
 static GLOBAL_TELEMETRY: OnceLock<Mutex<JointTelemetry>> = OnceLock::new();
@@ -250,6 +329,69 @@ fn region_upper(region: Region) -> &'static str {
 
 type JointIdentity = (Option<i64>, Vec<(i64, i64, i64, bool)>);
 
+/// The countdown as the session was given it, put together in one packet, to be asked again with other players in the
+/// seats (`crate::opening`).
+#[derive(Clone)]
+pub struct Lead {
+    start: Start,
+    clock: f64,
+    live: Value,
+    /// Every player's seat and record by place, as the revisions so far leave them.
+    seats: BTreeMap<u64, Value>,
+    records: BTreeMap<u64, Value>,
+    applied_utc_ms: Value,
+    callbacks: Vec<Value>,
+    maxima: Vec<Value>,
+}
+
+impl Lead {
+    fn new(start: Start) -> Self {
+        Self { start, clock: 0.0, live: Value::Null, seats: BTreeMap::new(), records: BTreeMap::new(), applied_utc_ms: Value::Null, callbacks: Vec::new(), maxima: Vec::new() }
+    }
+
+    /// Takes in one packet, its revisions as the session does (`radar_joint::stats::Roster::revise`). Of a battle that
+    /// runs only those: records may still come in.
+    fn take(&mut self, clock: f64, live: &Value, inputs: &[Value], callbacks: &[Value], maxima: &[Value]) {
+        if live["stage"] == 1 {
+            (self.clock, self.live) = (clock, live.clone());
+            self.callbacks.extend_from_slice(callbacks);
+            self.maxima.extend_from_slice(maxima);
+        }
+        let rows = |v: &Value| -> Vec<(u64, Value)> { v.as_array().into_iter().flatten().filter_map(|r| Some((r[0].as_u64()?, r[1].clone()))).collect() };
+        for v in inputs {
+            if v["stats_missing"] == true {
+                self.records.clear();
+            }
+            self.seats.extend(rows(&v["seats"]));
+            self.records.extend(rows(&v["stats"]));
+            for (i, change) in rows(&v["seat_floats"]) {
+                if let (Some(seat), Some(change)) = (self.seats.get_mut(&i), change.as_object()) {
+                    change.iter().for_each(|(k, x)| seat[k] = x.clone());
+                }
+            }
+            self.applied_utc_ms = v["applied_utc_ms"].clone();
+        }
+    }
+
+    /// Refresh31_s's chance for this countdown with each player of `partner` in the other's seat, given what the old
+    /// model says of that.
+    pub fn again(&self, partner: &std::collections::HashMap<i64, i64>, own: &radar_model_sys::Own, divisions: &impl Serialize) -> Option<f64> {
+        use crate::opening::{exchanged, RECORD_KEYS, SEAT_KEYS};
+        let mut live = self.live.clone();
+        (live["p"], live["own"], live["divisions"]) = (json!(own.with), json!(own), json!(divisions));
+        let packet = json!({
+            "clock": self.clock, "live": live, "callbacks": self.callbacks, "maxima": self.maxima,
+            "inputs": [{
+                "input_revision": 0, "before_frame": 0, "applied_sec": null, "prediction_sec": null, "applied_utc_ms": self.applied_utc_ms,
+                "seats": exchanged(&self.seats, partner, &SEAT_KEYS), "stats": exchanged(&self.records, partner, &RECORD_KEYS),
+            }],
+        });
+        let mut session = Session::open(&self.start)?;
+        session.push(1, packet.to_string())?;
+        session.preview()?
+    }
+}
+
 struct FrozenFrame {
     _frame_idx: usize,
     clock: f64,
@@ -257,21 +399,24 @@ struct FrozenFrame {
     watermark: Option<JointWatermark>,
     inputs: Vec<(Value, Vec<String>)>,
     identity: JointIdentity,
-    has_divisions_change: bool,
     header_roster: Option<Vec<Value>>,
     header_rules: Option<Value>,
+    /// `Decoder::joint_away`.
+    away: Vec<(i64, bool)>,
 }
 
 enum State {
     WaitingForHeader { buffered: Vec<FrozenFrame> },
     Active {
-        session: Session,
+        /// None once the win chance is out: the sinking warning goes on without it.
+        session: Option<Session>,
+        /// The countdown, for the parts of the opening win chance.
+        lead: Option<Lead>,
+        sink: Option<Sink>,
         seq: u64,
         roster_accounts: Vec<i64>,
         initial_identity: JointIdentity,
         ended: bool,
-        previewed_once: bool,
-        saw_inputs: bool,
         d19_eligible: bool,
         d19_had_step: bool,
         saw_opening: bool,
@@ -289,17 +434,40 @@ pub struct JointConfig {
     pub arena_vehicles: Vec<radar_core::arena::Vehicle>,
 }
 
+impl JointConfig {
+    /// `battle_meta` is the capture's. The session opens during the countdown, before the stream tells the battle's
+    /// length, so the arena's goes in for the header.
+    pub fn new(region: Region, start_utc: Option<u64>, battle_meta: &Value, arena: &radar_core::arena::Arena) -> Self {
+        let mut battle_meta_base = battle_meta.clone();
+        if let Some(secs) = arena.duration.as_ref().and_then(Value::as_i64).filter(|s| (1..=86400).contains(s)) {
+            battle_meta_base["duration_limit"] = json!(secs);
+        }
+        Self { region, start_utc, battle_meta_base, arena_vehicles: arena.vehicles.clone() }
+    }
+}
+
 pub struct JointRunner {
     cfg: JointConfig,
     state: State,
     frame_idx: usize,
     obs_cursor: JointCursor,
     input_cursor: usize,
-    last_divisions: Value,
-    curve_map: BTreeMap<i32, (u32, f64)>,
+    curve_map: BTreeMap<i32, (u32, f64, f64)>,
     damage_cache: BTreeMap<i64, i32>,
+    /// The live model's last numbers, zeros too, while it runs.
+    d19: Option<D19>,
     display: JointDisplay,
+    /// When the last packet came, and the last sinking numbers.
+    last_packet: Instant,
+    last_issue: Instant,
+    /// Monotonic high-water `battle_sec` observed by `note_away`.
+    away_sec: i64,
 }
+
+/// The numbers come every five battle seconds: closer together than this, an old battle is being read again.
+const CATCHING_UP: Duration = Duration::from_secs(2);
+/// With nothing from the game for so long, the ships on the list may be gone.
+const SILENT: Duration = Duration::from_secs(10);
 
 const MAX_HEADER_BUFFER: usize = 64;
 
@@ -309,10 +477,7 @@ impl JointRunner {
             lib_id: radar_joint::LIB_ID.to_string(),
             ..Default::default()
         };
-        let state = if !crate::preload::enabled() {
-            Self::record_fallback("disabled");
-            State::Disabled { _reason: "disabled" }
-        } else if cfg.region == Region::Ru {
+        let state = if cfg.region == Region::Ru {
             Self::record_fallback("ru_unsupported");
             State::Disabled { _reason: "ru_unsupported" }
         } else if cfg.battle_meta_base.get("match_group").and_then(Value::as_str) == Some("clan") {
@@ -338,15 +503,60 @@ impl JointRunner {
             frame_idx: 0,
             obs_cursor: JointCursor::default(),
             input_cursor: 0,
-            last_divisions: Value::Null,
             curve_map: BTreeMap::new(),
             damage_cache: BTreeMap::new(),
+            d19: None,
             display,
+            last_packet: Instant::now(),
+            last_issue: Instant::now(),
+            away_sec: -1,
         }
     }
 
     pub fn display(&self) -> &JointDisplay {
         &self.display
+    }
+
+    /// The countdown as Refresh31_s was given it; None in a battle it does not read.
+    pub fn lead(&self) -> Option<&Lead> {
+        match &self.state {
+            State::Active { session: Some(_), lead, .. } => lead.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// 胜率解读 off (0), on (1), or on with its details open (2), at any time; whether that is news. The forecasts are the
+    /// same either way.
+    pub fn explain(&mut self, level: u8) -> bool {
+        if let State::Active { session: Some(session), ended: false, .. } = &mut self.state {
+            session.explain(level > 0, level > 1);
+        }
+        self.explained()
+    }
+
+    /// Shows what 胜率解读 has come to since: it works beside the forecast, on a thread of its own.
+    pub fn explained(&mut self) -> bool {
+        let story = match &mut self.state {
+            State::Active { session: Some(session), ended: false, .. } => session.story(),
+            _ => None,
+        };
+        if self.display.story == story {
+            return false;
+        }
+        self.display.story = story;
+        self.bump_rev();
+        self.display.beside += 1;
+        true
+    }
+
+    /// Shows `parts` from now on; whether that is news.
+    pub fn show_parts(&mut self, parts: Option<&crate::opening::Opening>) -> bool {
+        if self.display.parts.as_ref() == parts {
+            return false;
+        }
+        self.display.parts = parts.cloned();
+        self.bump_rev();
+        true
     }
 
     #[allow(dead_code)]
@@ -365,20 +575,155 @@ impl JointRunner {
     }
 
     fn disable(&mut self, reason: &'static str) -> bool {
-        Self::record_fallback(reason);
         self.state = State::Disabled { _reason: reason };
-        self.curve_map.clear();
-        self.damage_cache.clear();
-        self.display.active = false;
-        self.display.p = None;
-        self.display.opening = None;
-        self.display.five = None;
-        self.display.has_credit = false;
-        self.display.curve.clear();
-        self.display.damage_est.clear();
-        self.display.d19_stop = Some(reason.to_string());
+        self.clear_win(reason);
+        self.stop_sink(reason);
         self.bump_rev();
         true
+    }
+
+    /// Ends the win chance and the damage estimates alone; the window goes back to the original model, number and curve
+    /// together.
+    fn drop_win(&mut self, reason: &'static str) -> bool {
+        match &mut self.state {
+            State::Active { session, sink: Some(_), .. } => *session = None,
+            _ => return self.disable(reason),
+        }
+        self.clear_win(reason);
+        self.bump_rev();
+        true
+    }
+
+    fn clear_win(&mut self, reason: &'static str) {
+        Self::record_fallback(reason);
+        self.curve_map.clear();
+        self.damage_cache.clear();
+        self.away_sec = -1;
+        self.display = JointDisplay {
+            rev: self.display.rev,
+            lib_id: std::mem::take(&mut self.display.lib_id),
+            d19_stop: Some(reason.to_string()),
+            sink_status: self.display.sink_status,
+            sink_sec: self.display.sink_sec,
+            sink_rows: std::mem::take(&mut self.display.sink_rows),
+            battle: self.display.battle.take(),
+            viewer: self.display.viewer,
+            damage_live: std::mem::take(&mut self.display.damage_live),
+            damage_final: std::mem::take(&mut self.display.damage_final),
+            parts: self.display.parts.take(),
+            seats: std::mem::take(&mut self.display.seats),
+            beside: self.display.beside,
+            ..Default::default()
+        };
+        self.d19 = None;
+    }
+
+    /// Names the battle as the history and the window do: "20261213_215811".
+    pub fn of(mut self, arena: &radar_core::arena::Arena) -> Self {
+        let parts: Vec<&str> = arena.date_time.as_deref().unwrap_or_default().split(['.', ' ', ':']).collect();
+        if let [d, mo, y, h, mi, s] = parts[..] {
+            self.display.battle = Some(format!("{y}{mo}{d}_{h}{mi}{s}"));
+        }
+        self
+    }
+
+    pub fn d19(&self) -> Option<&D19> {
+        self.d19.as_ref()
+    }
+
+    /// The newest live estimates, or with `over` those of the whole battle.
+    pub fn show_damage(&mut self, answer: Answer, over: bool) -> bool {
+        if let Ok(mut g) = global_telemetry().lock() {
+            g.damage_answers += 1;
+            g.damage_passed_over += answer.passed_over;
+            g.lat_damage.record(answer.took.as_micros() as u64);
+            answer.failed.iter().for_each(|why| inc(&mut g.damage_reasons, why));
+            for r in &answer.rows {
+                inc(&mut g.damage_sources, &serde_json::to_string(&r.source).unwrap_or_default());
+                r.reason.iter().for_each(|why| inc(&mut g.damage_reasons, why));
+            }
+        }
+        let after = if over { answer.candidates } else { Vec::new() };
+        if self.display.damage_live == answer.rows && self.display.damage_final == after {
+            return false;
+        }
+        (self.display.damage_live, self.display.damage_final) = (answer.rows, after);
+        self.bump_rev();
+        true
+    }
+
+    /// The stream broke off: what it said last is no number of now.
+    pub fn drop_damage(&mut self) -> bool {
+        self.d19 = None;
+        self.display.clear_damage()
+    }
+
+    fn stop_sink(&mut self, reason: &str) {
+        if let State::Active { sink, .. } = &mut self.state {
+            *sink = None;
+        }
+        self.display.sink_rows.clear();
+        if !matches!(self.display.sink_status, "" | "stopped") {
+            self.display.sink_status = "stopped";
+            if let Ok(mut g) = global_telemetry().lock() {
+                inc(&mut g.sink_stops, reason);
+            }
+        }
+    }
+
+    /// The list of a stream that went quiet: its clock stands still, so its rows would never grow old by themselves.
+    pub fn idle(&mut self) -> bool {
+        self.idle_for(self.last_packet.elapsed())
+    }
+
+    fn idle_for(&mut self, quiet: Duration) -> bool {
+        let State::Active { sink: Some(sink), .. } = &mut self.state else { return false };
+        if quiet < SILENT || !sink.clear() {
+            return false;
+        }
+        self.display.sink_rows.clear();
+        self.bump_rev();
+        true
+    }
+
+    /// Before a frame of a recording: it is read faster than it was played, and none of it is late.
+    pub fn on_time(&mut self) {
+        self.last_issue = Instant::now().checked_sub(CATCHING_UP).unwrap_or(self.last_issue);
+    }
+
+    /// The packet's part of the sinking warning. Its callbacks are the ones the win chance gets: drained once for both.
+    fn advance_sink(&mut self, clock: f64, live: &Value, callbacks: &[Value], inputs: &[Value]) -> bool {
+        let State::Active { sink: Some(sink), .. } = &mut self.state else { return false };
+        let fresh = self.last_issue.elapsed() >= CATCHING_UP;
+        let issued = sink.issued;
+        let t0 = Instant::now();
+        sink.stats(inputs);
+        let out = sink.step(clock, live, callbacks, fresh);
+        let took = t0.elapsed().as_micros() as u64;
+        let (issued, rows) = (sink.issued != issued, sink.rows());
+        if let Ok(mut g) = global_telemetry().lock() {
+            g.sink_packets += 1;
+            g.sink_issues += u64::from(issued);
+            if issued { &mut g.lat_sink_issue } else { &mut g.lat_sink }.record(took);
+        }
+        let changed = match out {
+            Ok(changed) => changed,
+            Err(e) => {
+                eprintln!("沉没预警停了: {e:?}");
+                self.stop_sink(&format!("{e:?}"));
+                return true;
+            }
+        };
+        if issued {
+            self.last_issue = Instant::now();
+            self.display.sink_sec = live["sec"].as_u64().unwrap_or(0) as u32;
+        }
+        let first = issued && self.display.sink_status == "wait";
+        if first {
+            self.display.sink_status = "on";
+        }
+        self.display.sink_rows = rows;
+        changed || first
     }
 
     fn live_subset(raw_live: &Value) -> Value {
@@ -403,6 +748,20 @@ impl JointRunner {
             }
         }
         Value::Object(out)
+    }
+
+    /// Whether a header built now holds the battle's rules. Without its length from either side, the session waits for
+    /// the battle to run.
+    fn rules_ready(battle_meta_base: &Value, r: &Value) -> bool {
+        let length = !r["duration_limit"].is_null() || !battle_meta_base["duration_limit"].is_null();
+        let has_rule = !r["duration_limit"].is_null() || !r["win_score"].is_null();
+        let zones_ready = r.get("zones").and_then(Value::as_array).is_none_or(|zs| {
+            zs.is_empty()
+                || zs
+                    .iter()
+                    .any(|z| z.get(1).is_some_and(|v| !v.is_null()) || z.get(3).is_some_and(|v| !v.is_null()))
+        });
+        length && has_rule && zones_ready
     }
 
     /// Validates that `roster` has 1..=12 unique non-zero accounts per side, valid ship/team/vehicle, and 1 self.
@@ -489,7 +848,10 @@ impl JointRunner {
         let mut meta = battle_meta_base.clone();
         if let (Some(m_obj), Some(r_obj)) = (meta.as_object_mut(), rules.as_object()) {
             for (k, v) in r_obj {
-                m_obj.insert(k.clone(), v.clone());
+                // a rule the stream has not told yet does not erase the arena's
+                if !v.is_null() || !m_obj.contains_key(k) {
+                    m_obj.insert(k.clone(), v.clone());
+                }
             }
             m_obj.insert(
                 "team_size_actual".to_string(),
@@ -523,6 +885,7 @@ impl JointRunner {
         capture: &Capture,
         _view: &BattleView,
     ) -> bool {
+        self.display.viewer = self.display.viewer.or_else(|| decoder.me().and_then(|p| p.account).filter(|a| *a > 0));
         if matches!(self.state, State::Disabled { .. }) {
             return false;
         }
@@ -534,16 +897,12 @@ impl JointRunner {
         if raw_live.is_null() || raw_live["settled"] == true {
             return false;
         }
+        self.last_packet = Instant::now();
         let frame_idx = self.frame_idx;
         self.frame_idx = self.frame_idx.saturating_add(1);
 
         let live_subset = Self::live_subset(raw_live);
         let inputs = capture.inputs_with_names_until(&mut self.input_cursor, frame_idx);
-        let cur_div = live_subset.get("divisions").cloned().unwrap_or(Value::Null);
-        let has_divisions_change = cur_div != self.last_divisions;
-        if has_divisions_change {
-            self.last_divisions = cur_div;
-        }
 
         let frozen = FrozenFrame {
             _frame_idx: frame_idx,
@@ -552,26 +911,16 @@ impl JointRunner {
             watermark: decoder.joint_watermark(),
             inputs,
             identity: decoder.joint_identity(),
-            has_divisions_change,
             header_roster: decoder.joint_roster(catalog),
             header_rules: decoder.joint_rules(),
+            away: decoder.joint_away(),
         };
 
         if let State::WaitingForHeader { buffered } = &mut self.state {
             buffered.push(frozen);
             let latest = buffered.last().unwrap();
             let stage = latest.live_subset.get("stage").and_then(Value::as_i64);
-            let rules_ready = latest.header_rules.as_ref().is_some_and(|r| {
-                let has_rule = !r["duration_limit"].is_null() || !r["win_score"].is_null();
-                let zones_arr = r.get("zones").and_then(Value::as_array);
-                let zones_ready = zones_arr.is_none_or(|zs| {
-                    zs.is_empty()
-                        || zs
-                            .iter()
-                            .any(|z| z.get(1).is_some_and(|v| !v.is_null()) || z.get(3).is_some_and(|v| !v.is_null()))
-                });
-                has_rule && zones_ready
-            });
+            let rules_ready = latest.header_rules.as_ref().is_some_and(|r| Self::rules_ready(&self.cfg.battle_meta_base, r));
             let built = latest
                 .header_roster
                 .as_deref()
@@ -581,6 +930,8 @@ impl JointRunner {
                 });
 
             if let Some((header, roster_accounts)) = built.filter(|_| rules_ready || stage == Some(0)) {
+                let sent: Value = serde_json::from_str(&header).unwrap_or_default();
+                let limits = json!(["duration_limit", "win_score", "lose_score"].map(|k| &sent["research"]["battle_meta"][k])).to_string();
                 let start = Start {
                     start_utc: self.cfg.start_utc.unwrap(),
                     region: region_upper(self.cfg.region).to_string(),
@@ -592,18 +943,26 @@ impl JointRunner {
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 if let Ok(mut g) = global_telemetry().lock() {
                     g.open_attempts += 1;
+                    inc(&mut g.open_rules, &limits);
                     g.lat_open.record(elapsed_us);
                 }
-                let Some(session) = session else {
+                let sink = Sink::new(region_upper(self.cfg.region), &sent["research"]).map_err(|why| eprintln!("这局没有沉没预警: {why}")).ok();
+                self.display.sink_status = if sink.is_some() { "wait" } else { "" };
+                if session.is_none() {
                     if let Ok(mut g) = global_telemetry().lock() {
                         inc(&mut g.open_rejected_by_reason, "session_open_none");
                     }
-                    return self.disable("open_rejected");
-                };
-                let d19_stop_init = session.reason().map(str::to_string);
+                    if sink.is_none() {
+                        return self.disable("open_rejected");
+                    }
+                    Self::record_fallback("open_rejected");
+                }
+                let opened = session.is_some();
+                let lead = opened.then(|| Lead::new(start));
+                let d19_stop_init = session.as_ref().map_or(Some("open_rejected"), |s| s.reason()).map(str::to_string);
                 let d19_eligible = d19_stop_init.is_none();
                 if let Ok(mut g) = global_telemetry().lock() {
-                    g.open_ok += 1;
+                    g.open_ok += u64::from(opened);
                     if d19_eligible {
                         g.d19_eligible_battles += 1;
                     } else if let Some(r) = d19_stop_init.as_deref() {
@@ -615,12 +974,12 @@ impl JointRunner {
                     &mut self.state,
                     State::Active {
                         session,
+                        lead,
+                        sink,
                         seq: 1,
                         roster_accounts,
                         initial_identity,
                         ended: false,
-                        previewed_once: false,
-                        saw_inputs: false,
                         d19_eligible,
                         d19_had_step: false,
                         saw_opening: false,
@@ -632,7 +991,8 @@ impl JointRunner {
                     State::WaitingForHeader { buffered } => buffered,
                     _ => unreachable!(),
                 };
-                self.display.active = true;
+                self.display.active = opened;
+                self.display.seats = ["allies", "enemies"].iter().flat_map(|side| sent["battle"][side]["players"].as_array().into_iter().flatten()).filter_map(|p| p["account_id"].as_i64()).collect();
                 self.display.d19_stop = d19_stop_init;
                 let mut changed = true;
                 for item in to_replay {
@@ -823,6 +1183,21 @@ impl JointRunner {
             battle_sec,
             item.watermark.as_ref(),
         );
+        let sink_changed = self.advance_sink(item.clock, &item.live_subset, &callbacks, &inputs);
+        if sink_changed {
+            self.bump_rev();
+        }
+        if matches!(self.state, State::Active { session: None, sink: None, .. }) {
+            return self.disable("stopped");
+        }
+        // a battle played to its last second: the model refuses 20:00 itself, and its last number stands
+        if battle_sec.is_some_and(|sec| sec >= LAST_SEC) {
+            return sink_changed;
+        }
+
+        if let State::Active { lead: Some(lead), .. } = &mut self.state {
+            lead.take(item.clock, &item.live_subset, &inputs, &callbacks, &maxima);
+        }
 
         let mut pkt = serde_json::Map::new();
         pkt.insert("clock".to_string(), json!(item.clock));
@@ -842,21 +1217,20 @@ impl JointRunner {
             res,
             d19_reason_after,
             roster_accounts,
-            should_preview,
+            volatility,
+            preview,
         ) = match &mut self.state {
             State::Active {
-                session,
+                session: Some(session),
                 seq,
                 roster_accounts,
                 ended,
-                previewed_once,
-                saw_inputs,
                 d19_eligible,
                 saw_297_300,
                 ..
             } => {
                 if *ended {
-                    return false;
+                    return sink_changed;
                 }
                 if stage == Some(0) {
                     if let Some(sec) = battle_sec {
@@ -896,16 +1270,8 @@ impl JointRunner {
                     g.lat_push.record(elapsed_us);
                 }
                 let reason = session.reason().map(str::to_string);
-                if !inputs.is_empty() {
-                    *saw_inputs = true;
-                }
-                let want_preview = *saw_inputs
-                    && stage == Some(1)
-                    && out.as_ref().is_some_and(|(u, _)| !u.ended)
-                    && (!*previewed_once || !inputs.is_empty() || item.has_divisions_change);
-                if want_preview {
-                    *previewed_once = true;
-                }
+                let volatility = session.volatility().map(Volatile::from);
+                let preview = if stage == Some(0) { None } else { session.preview().flatten().filter(|p| p.is_finite()) };
                 (
                     s,
                     *d19_eligible,
@@ -913,44 +1279,34 @@ impl JointRunner {
                     out,
                     reason,
                     roster_accounts.clone(),
-                    want_preview,
+                    volatility,
+                    preview,
                 )
             }
-            _ => return false,
+            _ => return sink_changed,
         };
         let _ = (seq_used, saw_297_300_flag);
 
         let Some((update, maybe_dmg)) = res else {
-            return self.disable("push_rejected");
+            return self.drop_win("push_rejected");
         };
 
-        let mut changed = self.apply_update(update);
-
-        if should_preview {
-            let t0 = Instant::now();
-            let prev = match &mut self.state {
-                State::Active { session, .. } => session.preview(),
-                _ => None,
-            };
-            let elapsed_us = t0.elapsed().as_micros() as u64;
-            if let Ok(mut g) = global_telemetry().lock() {
-                g.preview_calls += 1;
-                g.lat_preview.record(elapsed_us);
-            }
-            match prev {
-                None => return self.disable("preview_failed"),
-                Some(Some(p)) => {
-                    if let Ok(mut g) = global_telemetry().lock() {
-                        g.preview_valid += 1;
-                    }
-                    if self.display.opening != Some(p) || self.display.p != Some(p) {
-                        self.display.opening = Some(p);
-                        self.display.p = Some(p);
-                        changed = true;
-                    }
-                }
-                Some(None) => {}
-            }
+        let mut changed = false;
+        if let Some(sec) = battle_sec.filter(|sec| stage == Some(0) && *sec >= 0 && self.is_random()) {
+            changed = self.note_away(&item.identity, &item.away, sec);
+        }
+        changed |= self.apply_update(update);
+        if volatility.is_some() && volatility != self.display.volatility {
+            self.display.volatility = volatility;
+            changed = true;
+        }
+        if preview != self.display.preview {
+            self.display.preview = preview;
+            changed = true;
+        }
+        if matches!(self.state, State::Active { ended: true, .. }) {
+            self.stop_sink("finished");
+            changed = true;
         }
 
         if let Some(reason) = d19_reason_after {
@@ -962,6 +1318,7 @@ impl JointRunner {
             }
             if !self.damage_cache.is_empty() || !self.display.damage_est.is_empty() || !prev_stop {
                 self.damage_cache.clear();
+                self.d19 = None;
                 self.display.damage_est.clear();
                 self.display.d19_stop = Some(reason);
                 changed = true;
@@ -977,7 +1334,36 @@ impl JointRunner {
         if changed {
             self.bump_rev();
         }
-        changed
+        changed || sink_changed
+    }
+
+    fn is_random(&self) -> bool {
+        self.cfg.battle_meta_base.get("match_group").and_then(Value::as_str) == Some("pvp")
+    }
+
+    /// Who has no connection from `sec` on. Before the start it says who still loads, after the end who has left.
+    fn note_away(&mut self, identity: &JointIdentity, now: &[(i64, bool)], sec: i64) -> bool {
+        if sec < self.away_sec {
+            return false;
+        }
+        let Some(mine) = identity.1.iter().find(|s| s.3).map(|s| s.2) else { return false };
+        self.away_sec = sec;
+        let before = self.display.away.clone();
+        let spells = &mut self.display.away;
+        for a in spells.iter_mut().filter(|a| a.to.is_none()) {
+            let still = now.iter().find(|n| n.0 == a.account);
+            if still.is_none_or(|n| !n.1) {
+                (a.to, a.back) = (Some(sec), still.is_none());
+            }
+        }
+        // gone and back in one second: the curve has one value for it
+        spells.retain(|a| a.to.is_none_or(|to| to > a.from));
+        for &(_, account, team, _) in &identity.1 {
+            if now.contains(&(account, true)) && spells.iter().all(|a| a.account != account || a.to.is_some()) {
+                spells.push(Away { account, ally: team == mine, from: sec, to: None, back: false });
+            }
+        }
+        *spells != before
     }
 
     fn apply_update(&mut self, u: Update) -> bool {
@@ -1022,36 +1408,50 @@ impl JointRunner {
                 }
             }
         }
+        // In the order returned: a later prediction of the same second replaces the earlier one (same-second
+        // critical updates), a late one for an older second only fills that second. The map keeps the library's
+        // own `display_p`, `away` comes on top.
         for Prediction {
             second,
             arrival_ms,
             p,
+            display_p,
         } in u.predictions
         {
+            if let Ok(mut g) = global_telemetry().lock() {
+                g.predictions += 1;
+                if self.curve_map.contains_key(&second) {
+                    g.predictions_same_second += 1;
+                }
+                if display_p.to_bits() != p.to_bits() {
+                    g.display_adjusted += 1;
+                }
+                if (display_p >= 0.5) != (p >= 0.5) {
+                    g.display_direction_mismatch += 1;
+                }
+            }
             let replace = self
                 .curve_map
                 .get(&second)
-                .is_none_or(|&(prev_ms, prev_p)| arrival_ms >= prev_ms && (prev_ms != arrival_ms || prev_p != p));
-            if replace {
-                self.curve_map.insert(second, (arrival_ms, p));
+                .is_none_or(|&(prev_ms, ..)| arrival_ms >= prev_ms);
+            if replace && self.curve_map.insert(second, (arrival_ms, p, display_p)) != Some((arrival_ms, p, display_p)) {
                 changed = true;
             }
         }
-        if !self.curve_map.is_empty() {
-            let new_curve: Vec<(i32, u32, f64)> = self
-                .curve_map
-                .iter()
-                .map(|(&sec, &(ms, p))| (sec, ms, p))
-                .collect();
+        let new_curve: Vec<(i32, u32, f64, f64)> = self
+            .curve_map
+            .iter()
+            .map(|(&sec, &(ms, p, shown))| (sec, ms, p, away::moved(shown, away::shift(&self.display.away, sec.into()))))
+            .collect();
+        if let Some(&(_, _, latest_p, latest_shown)) = new_curve.last() {
             if self.display.curve != new_curve {
                 self.display.curve = new_curve;
                 changed = true;
             }
-            if let Some(&(_, _, latest_p)) = self.display.curve.last() {
-                if self.display.p != Some(latest_p) {
-                    self.display.p = Some(latest_p);
-                    changed = true;
-                }
+            if self.display.p != Some(latest_p) || self.display.display_p != Some(latest_shown) {
+                self.display.p = Some(latest_p);
+                self.display.display_p = Some(latest_shown);
+                changed = true;
             }
         }
         if u.ended {
@@ -1066,6 +1466,7 @@ impl JointRunner {
         if let State::Active { d19_had_step, .. } = &mut self.state {
             *d19_had_step = true;
         }
+        self.d19 = radar_joint::live_damage::from_snapshot(&snap, roster_accounts).ok();
         let mut next = BTreeMap::new();
         let mut pos_count = 0u64;
         for (i, &acc) in roster_accounts.iter().enumerate().take(24) {
@@ -1111,13 +1512,20 @@ impl JointRunner {
             self.state = prev;
             return false;
         };
+        // the battle is over: nothing is left to warn of, or to explain
+        let had_strip = self.display.story.take().is_some() || matches!(self.display.sink_status, "wait" | "on");
+        self.stop_sink("finished");
+        if had_strip {
+            self.bump_rev();
+        }
+        let Some(session) = session else { return had_strip };
         if d19_eligible && !d19_had_step {
             if let Ok(mut g) = global_telemetry().lock() {
                 g.d19_eligible_zero_step_battles += 1;
             }
         }
         if ended {
-            return false;
+            return had_strip;
         }
         let t0 = Instant::now();
         let out = session.finish();
@@ -1127,7 +1535,9 @@ impl JointRunner {
             g.lat_finish.record(elapsed_us);
         }
         let Some(u) = out else {
-            return self.disable("finish_rejected");
+            // what was on screen was sound: the number does not jump to the other model as the battle ends
+            Self::record_fallback("finish_rejected");
+            return had_strip;
         };
         if u.opening.is_some() && !saw_opening {
             if let Ok(mut g) = global_telemetry().lock() {
@@ -1148,7 +1558,7 @@ impl JointRunner {
         if changed {
             self.bump_rev();
         }
-        changed
+        changed || had_strip
     }
 
     pub fn abort(&mut self, reason: &'static str) -> bool {
@@ -1273,7 +1683,37 @@ mod tests {
     #[test]
     fn personal_cache_version_tracks_joint_lib_id() {
         assert!(!radar_joint::LIB_ID.is_empty());
-        assert!(radar_core::plan_a::personal::stamp().contains(radar_joint::LIB_ID));
+        assert!(radar_core::plan_a::personal::stamp().ends_with(&format!("/{}", radar_model_sys::stamp_lib_id())));
+        // this build forecasts as the one before it did: a new id without the old one in `stamp_lib_id` throws away what the
+        // users' corrections have learned. Goes when a build forecasts otherwise.
+        if !radar_model_sys::is_stub() && radar_joint::LIB_ID == radar_joint::PORTABLE_LIB_ID {
+            assert_ne!(radar_model_sys::stamp_lib_id(), radar_joint::LIB_ID);
+        }
+    }
+
+    #[test]
+    fn note_away_ignores_non_monotonic_battle_sec() {
+        let mut runner = JointRunner::new(JointConfig {
+            region: Region::Asia,
+            start_utc: None,
+            battle_meta_base: json!({"match_group":"pvp"}),
+            arena_vehicles: vec![],
+        });
+        let id: JointIdentity = (Some(1), vec![(1, 100, 0, true), (2, 101, 0, false), (3, 201, 1, false)]);
+        assert!(runner.note_away(&id, &[(101, true)], 65));
+        assert_eq!(runner.display.away, vec![Away { account: 101, ally: true, from: 65, to: None, back: false }]);
+        // A rewound sec must neither erase the active spell nor change anything.
+        assert!(!runner.note_away(&id, &[], 64));
+        assert_eq!(runner.display.away, vec![Away { account: 101, ally: true, from: 65, to: None, back: false }]);
+        // Close the spell at 70, then rewind to 66 with the player away: must not open a duplicate overlapping spell.
+        assert!(runner.note_away(&id, &[], 70));
+        assert_eq!(runner.display.away, vec![Away { account: 101, ally: true, from: 65, to: Some(70), back: true }]);
+        assert!(!runner.note_away(&id, &[(101, true)], 66));
+        assert_eq!(runner.display.away, vec![Away { account: 101, ally: true, from: 65, to: Some(70), back: true }]);
+        // Same-second update at 70 still applies.
+        assert!(runner.note_away(&id, &[(201, true)], 70));
+        assert_eq!(runner.display.away.len(), 2);
+        assert_eq!(runner.display.away[1], Away { account: 201, ally: false, from: 70, to: None, back: false });
     }
 
     #[test]
@@ -1590,13 +2030,13 @@ mod tests {
                 arena_vehicles: vec![],
             },
             state: State::Active {
-                session: Session::open(&start).unwrap(),
+                session: Session::open(&start),
+                lead: None,
+                sink: None,
                 seq: 1,
                 roster_accounts,
                 initial_identity: init_id,
                 ended: false,
-                previewed_once: false,
-                saw_inputs: false,
                 d19_eligible: true,
                 d19_had_step: false,
                 saw_opening: false,
@@ -1607,12 +2047,17 @@ mod tests {
             frame_idx: 0,
             obs_cursor: JointCursor::default(),
             input_cursor: 0,
-            last_divisions: Value::Null,
-            curve_map: BTreeMap::new(),
+            curve_map: BTreeMap::from([(5, (0, 0.6, 0.58))]),
             damage_cache: BTreeMap::new(),
+            d19: None,
+            last_packet: Instant::now(),
+            last_issue: Instant::now(),
+            away_sec: -1,
             display: JointDisplay {
                 active: true,
                 p: Some(0.6),
+                display_p: Some(0.58),
+                curve: vec![(5, 0, 0.6, 0.58)],
                 opening: Some(0.55),
                 damage_est: vec![(101, 20000)],
                 lib_id: radar_joint::LIB_ID.to_string(),
@@ -1632,9 +2077,9 @@ mod tests {
                 watermark: None,
                 inputs: vec![],
                 identity: (Some(20), vec![(1000, 100, 0, false)]),
-                has_divisions_change: false,
                 header_roster: None,
                 header_rules: None,
+                away: vec![],
             },
             &d,
             true,
@@ -1643,8 +2088,293 @@ mod tests {
         assert!(runner.is_disabled());
         assert!(!runner.display().active);
         assert_eq!(runner.display().p, None);
+        assert_eq!(runner.display().display_p, None);
+        assert!(runner.display().curve.is_empty());
         assert!(runner.display().damage_est.is_empty());
         assert_eq!(runner.display().d19_stop.as_deref(), Some("viewpoint_changed"));
+    }
+
+    fn bare_decoder() -> Decoder {
+        Decoder::new(
+            serde_json::from_str(r#"{"version":"15_11_0","types":[],"entities":[{"name":"Avatar","client":[],"internal":[],"base":[],"methods":[]}],"hooks":{},"players":{"player":{},"bot":{},"observer":{}}}"#).unwrap(),
+        )
+    }
+
+    /// A battle with both lanes running; None without the three-model library. Its viewer sails for the raw team `home`.
+    fn both_lanes(home: usize) -> Option<JointRunner> {
+        radar_joint::warm_up().then_some(())?;
+        let research = crate::sink::tests::research(home);
+        let (header, roster_accounts) = JointRunner::build_header(
+            &json!({"match_group":"pvp","source_kind":"live","service":"wg"}),
+            research["roster"].as_array().unwrap(),
+            &json!({"duration_limit": 1200, "win_score": 1000, "lose_score": 0, "zones": [[1, 0.0, 0.0, 500.0]]}),
+            &Catalog::load_for(None, false),
+        )
+        .unwrap();
+        let sent: Value = serde_json::from_str(&header).unwrap();
+        let mut runner = JointRunner::new(JointConfig {
+            region: Region::Asia,
+            start_utc: Some(1_798_000_000),
+            battle_meta_base: json!({"match_group":"pvp"}),
+            arena_vehicles: vec![],
+        });
+        runner.state = State::Active {
+            session: Session::open(&Start { start_utc: 1_798_000_000, region: "ASIA".into(), modern: true, header }),
+            lead: None,
+            sink: Some(Sink::new("ASIA", &sent["research"]).unwrap()),
+            seq: 1,
+            roster_accounts,
+            initial_identity: (None, vec![]),
+            ended: false,
+            d19_eligible: true,
+            d19_had_step: false,
+            saw_opening: false,
+            saw_297_300: false,
+            saw_five: false,
+            saw_credit: false,
+        };
+        runner.display.active = true;
+        runner.display.sink_status = "wait";
+        // as if the numbers before came five seconds ago
+        runner.last_issue = Instant::now() - CATCHING_UP;
+        Some(runner)
+    }
+
+    fn feed(runner: &mut JointRunner, live: Value) -> bool {
+        let clock = 40.0 + live["sec"].as_f64().unwrap_or(0.0);
+        runner.push_frozen(FrozenFrame { _frame_idx: 0, clock, live_subset: live, watermark: None, inputs: vec![], identity: (None, vec![]), header_roster: None, header_rules: None, away: vec![] }, &bare_decoder(), true)
+    }
+
+    fn to_the_first_warning(home: usize) -> Option<JointRunner> {
+        let mut runner = both_lanes(home)?;
+        for sec in 0..=90 {
+            feed(&mut runner, crate::sink::tests::live(home, sec, &[123, 114, 102]));
+        }
+        assert!(runner.display.on_show() && runner.display.sink_status == "on" && !runner.display.sink_rows.is_empty(), "{:?}", runner.display.sink_rows);
+        Some(runner)
+    }
+
+    #[test]
+    fn audit_j1222_2_both_lanes_read_one_battle_whatever_the_viewers_raw_team() {
+        for home in [0, 1] {
+            let Some(runner) = to_the_first_warning(home) else { return };
+            let d = &runner.display;
+            assert_eq!((d.sink_sec, d.curve.first().unwrap().0, d.curve.last().unwrap().0), (90, 0, 90));
+            assert_eq!(d.display_p, d.curve.last().map(|c| c.3), "the number is the curve's end");
+            assert!(d.sink_rows.iter().all(|r| r.alert == 1 && r.sec == 90));
+        }
+    }
+
+    /// User, 2026-12-25: "掉线就改，连回来再加回去". The same battle with everyone there beside it.
+    #[test]
+    fn a_lost_connection_is_in_the_chance_at_once_and_out_with_him_back() {
+        for home in [0, 1] {
+            let Some(mut there) = both_lanes(home) else { return };
+            let mut runner = both_lanes(home).unwrap();
+            let mut ranked = both_lanes(home).unwrap();
+            ranked.cfg.battle_meta_base["match_group"] = json!("ranked");
+            let seats: Vec<(i64, i64, i64, bool)> = crate::sink::tests::research(home)["roster"].as_array().unwrap().iter().map(|r| (r["vehicle_id"].as_i64().unwrap(), r["account_id"].as_i64().unwrap(), r["team_id"].as_i64().unwrap(), r["is_self"] == true)).collect();
+            let [mate, foe] = [true, false].map(|ours| seats.iter().find(|s| (s.2 == home as i64) == ours && !s.3).unwrap().1);
+            for r in [&mut there, &mut runner, &mut ranked] {
+                let State::Active { initial_identity, .. } = &mut r.state else { unreachable!() };
+                *initial_identity = (None, seats.clone());
+            }
+            let mut at = |stage: i64, sec: i64, away: &[(i64, bool)]| {
+                let mut live = crate::sink::tests::live(home, sec, &[]);
+                live["stage"] = json!(stage);
+                for (r, away) in [(&mut there, vec![]), (&mut runner, away.to_vec()), (&mut ranked, away.to_vec())] {
+                    let clock = 40.0 + sec as f64;
+                    r.push_frozen(FrozenFrame { _frame_idx: 0, clock, live_subset: live.clone(), watermark: None, inputs: vec![], identity: (None, seats.clone()), header_roster: None, header_rules: None, away }, &bare_decoder(), true);
+                }
+                assert_eq!(ranked.display.display_p.map(f64::to_bits), there.display.display_p.map(f64::to_bits), "non-pvp must not apply away");
+                assert!(ranked.display.away.is_empty());
+                [there.display.display_p.unwrap(), runner.display.display_p.unwrap()]
+            };
+            let costs = |[there, now]: [f64; 2], d: f64| assert!((now - away::moved(there, d)).abs() < 1e-12, "{there} -> {now}, not by {d}");
+            let same = |[there, now]: [f64; 2]| assert_eq!(there.to_bits(), now.to_bits());
+            // the first minute does not count, whoever is still away after it does
+            same(at(0, 57, &[(foe, true)]));
+            same(at(0, 58, &[(mate, true)]));
+            same(at(0, 59, &[(mate, true)]));
+            costs(at(0, 60, &[(mate, true)]), -0.6);
+            costs(at(0, 61, &[(mate, true)]), -0.6);
+            same(at(0, 62, &[]));
+            costs(at(0, 63, &[(foe, true)]), 0.6);
+            same(at(0, 64, &[(foe, true), (mate, true)]));
+            // his ship sank: the model counts that itself, and he may stay away
+            costs(at(0, 65, &[(foe, true), (mate, false)]), 0.6);
+            same(at(0, 66, &[(foe, false), (mate, false)]));
+            // two packets of one second: the second is what it ends as
+            costs(at(0, 67, &[(mate, true)]), -0.6);
+            same(at(0, 67, &[]));
+            // everyone leaving once it is over
+            same(at(2, 68, &[(mate, true), (foe, true)]));
+            let spell = |account, from, to, back| Away { account, ally: account == mate, from, to: Some(to), back };
+            assert_eq!(runner.display.away, [spell(foe, 57, 58, true), spell(mate, 58, 62, true), spell(foe, 63, 66, false), spell(mate, 64, 65, false)]);
+            // the seconds gone by stay as they were shown
+            assert_eq!(runner.display.p, there.display.p);
+            for (a, b) in there.display.curve.iter().zip(&runner.display.curve) {
+                costs([a.3, b.3], match a.0 { 60 | 61 => -0.6, 63 | 65 => 0.6, _ => 0. });
+            }
+            runner.clear_win("push_rejected");
+            assert!(runner.display.away.is_empty());
+        }
+    }
+
+    /// A replay of 2026-12-13 that ran its full 20 minutes lost the joint model's number and curve in the last second.
+    #[test]
+    fn a_battle_played_to_the_last_second_keeps_its_number() {
+        let Some(mut runner) = both_lanes(1) else { return };
+        for sec in [0, 1, 1198, 1199, 1200, 1201] {
+            feed(&mut runner, crate::sink::tests::live(1, sec, &[]));
+        }
+        assert!(runner.display.on_show() && runner.display.curve.last().unwrap().0 == 1199, "{:?}", runner.display.curve);
+        runner.finish();
+        assert!(runner.display.on_show() && runner.display.curve.last().unwrap().0 == 1199, "and after the end");
+    }
+
+    #[test]
+    fn one_lane_failing_leaves_the_other() {
+        let Some(mut runner) = to_the_first_warning(1) else { return };
+        let rows = runner.display.sink_rows.clone();
+        assert!(runner.drop_win("push_rejected"));
+        assert!(!runner.display.on_show() && runner.display.curve.is_empty() && runner.display.damage_est.is_empty());
+        assert_eq!((runner.display.sink_rows.clone(), runner.display.sink_status), (rows, "on"));
+        feed(&mut runner, crate::sink::tests::live(1, 95, &[123, 114, 102]));
+        assert_eq!((runner.display.sink_sec, runner.display.on_show(), runner.is_disabled()), (95, false, false));
+        // and the other way round
+        let mut runner = to_the_first_warning(1).unwrap();
+        runner.stop_sink("InvalidFrame");
+        assert!(runner.display.sink_rows.is_empty() && runner.display.sink_status == "stopped");
+        feed(&mut runner, crate::sink::tests::live(1, 95, &[123]));
+        assert!(runner.display.on_show() && runner.display.curve.last().unwrap().0 == 95 && runner.display.sink_rows.is_empty());
+    }
+
+    #[test]
+    fn the_list_goes_with_a_silent_stream_another_viewer_and_the_end() {
+        let Some(mut runner) = to_the_first_warning(0) else { return };
+        let rev = runner.display.rev;
+        assert!(!runner.idle_for(SILENT / 2) && !runner.display.sink_rows.is_empty());
+        assert!(runner.idle_for(SILENT) && runner.display.sink_rows.is_empty() && runner.display.rev > rev);
+        assert!(!runner.idle_for(SILENT), "said once");
+        // the stream is back: on the list again with the next numbers, not lit up again
+        feed(&mut runner, crate::sink::tests::live(0, 95, &[123, 114, 102]));
+        assert!(runner.display.sink_rows.iter().any(|r| r.alert == 1));
+
+        for end in [|r: &mut JointRunner| r.abort("stream_interrupted"), |r: &mut JointRunner| r.finish()] {
+            let mut runner = to_the_first_warning(0).unwrap();
+            assert!(end(&mut runner));
+            assert!(runner.display.sink_rows.is_empty() && runner.display.sink_status == "stopped");
+        }
+        // left with nobody named: the empty strip goes as well, so the window has to hear of it
+        let mut runner = both_lanes(0).unwrap();
+        for sec in 0..=90 {
+            feed(&mut runner, crate::sink::tests::live(0, sec, &[]));
+        }
+        let rev = runner.display.rev;
+        assert!(runner.display.sink_rows.is_empty() && runner.display.sink_status == "on");
+        assert!(runner.finish() && runner.display.rev > rev && runner.display.sink_status == "stopped");
+        let mut runner = to_the_first_warning(0).unwrap();
+        let mut frame = FrozenFrame { _frame_idx: 0, clock: 200.0, live_subset: crate::sink::tests::live(0, 95, &[]), watermark: None, inputs: vec![], identity: (Some(7), vec![]), header_roster: None, header_rules: None, away: vec![] };
+        frame.live_subset["sec"] = 95.into();
+        assert!(runner.push_frozen(frame, &bare_decoder(), true) && runner.is_disabled());
+        assert!(runner.display.sink_rows.is_empty() && !runner.display.on_show());
+    }
+
+    /// 胜率解读 on, off or turned in the middle: every number is the same, and what it says goes with its switch and with
+    /// the battle.
+    #[test]
+    fn explaining_moves_no_number_and_ends_with_the_battle() {
+        let Some(mut off) = both_lanes(0) else { return };
+        let (mut on, mut turned) = (both_lanes(0).unwrap(), both_lanes(0).unwrap());
+        let numbers = |r: &JointRunner| {
+            let d = &r.display;
+            let sinking: Vec<_> = d.sink_rows.iter().map(|s| (s.account, s.sec, s.probability)).collect();
+            format!("{:?}", (d.p, d.display_p, &d.d19_stop, &d.curve, &d.damage_est, d.opening, d.five, d.has_credit, sinking))
+        };
+        let told = |r: &mut JointRunner, sec: i32| {
+            let from = Instant::now();
+            while r.explained() || r.display.story.as_ref().is_none_or(|s| s.t != sec) {
+                assert!(from.elapsed() < Duration::from_secs(20), "nothing said of second {sec}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        on.explain(1);
+        for sec in 0..=90 {
+            let level = [0, 1, 2, 1][sec as usize / 8 % 4];
+            turned.explain(level);
+            for r in [&mut off, &mut on, &mut turned] {
+                feed(r, crate::sink::tests::live(0, sec, &[123, 114, 102]));
+            }
+            assert_eq!(numbers(&on), numbers(&off));
+            assert_eq!(numbers(&turned), numbers(&off), "second {sec}");
+            told(&mut on, sec as i32);
+            if level > 0 {
+                told(&mut turned, sec as i32);
+            }
+            assert_eq!(turned.display.story.is_some(), level > 0);
+        }
+        assert!(off.display.story.is_none() && off.display.beside == 0 && !off.explain(0));
+        let story = on.display.story.clone().unwrap();
+        assert!(story.stand.is_some() && story.origin.is_none(), "the details are closed");
+        assert!(story.live.iter().any(|f| f.ship.as_ref().is_some_and(|h| h.drops > 1)), "{story:?}");
+        let sent: Value = serde_json::from_str(&serde_json::to_string(&on.display).unwrap()).unwrap();
+        assert_eq!((sent["story"]["t"].as_i64(), sent["beside"].is_null()), (Some(90), true));
+
+        let rev = on.display.rev;
+        assert!(on.explain(0) && on.display.story.is_none() && on.display.rev > rev, "off at once");
+        for end in [|r: &mut JointRunner| r.abort("stream_interrupted"), |r: &mut JointRunner| r.finish(), |r: &mut JointRunner| r.drop_win("push_rejected")] {
+            let mut r = both_lanes(0).unwrap();
+            r.explain(1);
+            feed(&mut r, crate::sink::tests::live(0, 0, &[]));
+            told(&mut r, 0);
+            assert!(end(&mut r) && r.display.story.is_none());
+            assert!(!r.explain(1) && r.display.story.is_none(), "nothing more of a battle that is over");
+        }
+    }
+
+    /// Reading an old battle from its start, the marks come within moments of each other: a list, no light.
+    #[test]
+    fn catching_up_lights_nothing_up() {
+        let Some(mut runner) = both_lanes(0) else { return };
+        runner.last_issue = Instant::now();
+        for sec in 0..=95 {
+            feed(&mut runner, crate::sink::tests::live(0, sec, &[123, 114, 102]));
+        }
+        assert!(!runner.display.sink_rows.is_empty() && runner.display.sink_rows.iter().all(|r| r.alert == 0));
+    }
+
+    #[test]
+    fn display_p_follows_returned_order_and_keeps_raw_p_apart() {
+        let mut runner = JointRunner {
+            cfg: JointConfig { region: Region::Asia, start_utc: None, battle_meta_base: Value::Null, arena_vehicles: vec![] },
+            state: State::Disabled { _reason: "test" },
+            frame_idx: 0,
+            obs_cursor: JointCursor::default(),
+            input_cursor: 0,
+            curve_map: BTreeMap::new(),
+            damage_cache: BTreeMap::new(),
+            d19: None,
+            last_packet: Instant::now(),
+            last_issue: Instant::now(),
+            away_sec: -1,
+            display: JointDisplay::default(),
+        };
+        let pred = |second, arrival_ms, p, display_p| Prediction { second, arrival_ms, p, display_p };
+        let update = |predictions| Update { predictions, ..Default::default() };
+        // two predictions of one second in one batch: the later one is shown, the raw value stays raw
+        assert!(runner.apply_update(update(vec![pred(10, 100, 0.60, 0.58), pred(10, 100, 0.70, 0.70)])));
+        assert_eq!((runner.display.p, runner.display.display_p), (Some(0.70), Some(0.70)));
+        assert!(runner.apply_update(update(vec![pred(11, 200, 0.62, 0.66)])));
+        assert_eq!((runner.display.p, runner.display.display_p), (Some(0.62), Some(0.66)));
+        // a late prediction for an older second fills its place on the curve, the readout stays on the newest second
+        assert!(runner.apply_update(update(vec![pred(9, 300, 0.40, 0.41)])));
+        assert_eq!(runner.display.display_p, Some(0.66));
+        assert_eq!(runner.display.curve, vec![(9, 300, 0.40, 0.41), (10, 100, 0.70, 0.70), (11, 200, 0.62, 0.66)]);
+        // an earlier arrival never overwrites; no predictions keeps the shown state
+        assert!(!runner.apply_update(update(vec![pred(11, 150, 0.10, 0.10)])));
+        assert!(!runner.apply_update(update(vec![])));
+        assert_eq!(runner.display.display_p, Some(0.66));
     }
 
     #[test]
@@ -1684,6 +2414,37 @@ mod tests {
     }
 
     #[test]
+    fn audit_j1222_1_a_header_built_in_the_countdown_has_the_battle_length() {
+        let (roster, _, _) = make_24_roster_and_live(0, false);
+        let cat = Catalog::load_for(None, false);
+        let arena = |duration: &str| {
+            radar_core::arena::parse_arena_bytes(
+                format!(r#"{{"vehicles":[{{"id":1,"name":"me","relation":0,"shipId":1}}],"matchGroup":"pvp","duration":{duration},"battleDuration":1200}}"#).as_bytes(),
+            )
+            .unwrap()
+        };
+        let meta = json!({"match_group":"pvp","source_kind":"live","service":"wg"});
+        let limits = |cfg: &JointConfig, rules: &Value| {
+            let (header, _) = JointRunner::build_header(&cfg.battle_meta_base, &roster, rules, &cat).unwrap();
+            let h: Value = serde_json::from_str(&header).unwrap();
+            ["duration_limit", "win_score", "lose_score"].map(|k| h["research"]["battle_meta"][k].clone())
+        };
+        // what the decoder has during the countdown: the scores, no length
+        let countdown = json!({"duration_limit": null, "win_score": 1000, "lose_score": 0, "zones": []});
+        let running = json!({"duration_limit": 900, "win_score": 1000, "lose_score": 0, "zones": []});
+        let cfg = JointConfig::new(Region::Asia, Some(1_798_000_000), &meta, &arena("1200"));
+        assert!(JointRunner::rules_ready(&cfg.battle_meta_base, &countdown));
+        assert_eq!(limits(&cfg, &countdown), [json!(1200), json!(1000), json!(0)]);
+        // the stream's own is the one that counts once it is there
+        assert_eq!(limits(&cfg, &running)[0], 900);
+
+        // an arena without a usable length: wait for the battle to run
+        let bare = JointConfig::new(Region::Asia, Some(1_798_000_000), &meta, &arena(r#""x""#));
+        assert!(!JointRunner::rules_ready(&bare.battle_meta_base, &countdown));
+        assert!(JointRunner::rules_ready(&bare.battle_meta_base, &running));
+    }
+
+    #[test]
     fn waiting_for_header_replays_pre_roster_frames_without_viewpoint_changed() {
         if !radar_joint::warm_up() {
             return;
@@ -1705,7 +2466,7 @@ mod tests {
                         },
                         {
                             "name":"BattleLogic",
-                            "client":[["duration",1]],
+                            "client":[["duration",1],["battleStage",1]],
                             "internal":[],
                             "base":[],
                             "methods":[]
@@ -1766,10 +2527,10 @@ mod tests {
             d.packet(0x8, &pkt).unwrap();
         };
         let push_battle_logic = |d: &mut Decoder, duration: i32| {
-            let mut state = Vec::with_capacity(6);
-            state.push(1u8);
-            state.push(0u8);
+            let mut state = vec![2u8, 0];
             state.extend_from_slice(&duration.to_le_bytes());
+            state.push(1);
+            state.extend_from_slice(&0i32.to_le_bytes());
             let mut pkt = Vec::with_capacity(42 + state.len());
             pkt.extend_from_slice(&500i32.to_le_bytes());
             pkt.extend_from_slice(&2i16.to_le_bytes());
@@ -1873,6 +2634,10 @@ mod tests {
         assert!(runner_rev.on_frame(&json!({"clock":2.0,"live":live_loading}), &d_rev, &cat, &cap, &view));
         assert!(!runner_rev.is_disabled(), "stop={:?}", runner_rev.display().d19_stop);
         assert!(runner_rev.display().active);
+        let mut seats = runner_rev.display().seats.clone();
+        assert_eq!(seats.len(), 24, "whose seat is whose, for 胜率解读");
+        seats.dedup();
+        assert_eq!(seats.len(), 24);
 
         // Contradictory pre-header `me` buffered before open still disables with viewpoint_changed
         let mut d2 = make_decoder();
@@ -1914,7 +2679,7 @@ mod tests {
                         },
                         {
                             "name":"BattleLogic",
-                            "client":[["duration",1]],
+                            "client":[["duration",1],["battleStage",1]],
                             "internal":[],
                             "base":[],
                             "methods":[]
@@ -1974,10 +2739,10 @@ mod tests {
             d.packet(0x8, &pkt).unwrap();
         };
         let push_battle_logic = |d: &mut Decoder, duration: i32| {
-            let mut state = Vec::with_capacity(6);
-            state.push(1u8);
-            state.push(0u8);
+            let mut state = vec![2u8, 0];
             state.extend_from_slice(&duration.to_le_bytes());
+            state.push(1);
+            state.extend_from_slice(&0i32.to_le_bytes());
             let mut pkt = Vec::with_capacity(42 + state.len());
             pkt.extend_from_slice(&500i32.to_le_bytes());
             pkt.extend_from_slice(&2i16.to_le_bytes());
@@ -2114,7 +2879,7 @@ mod tests {
         );
         assert!(runner.display().active);
         assert_eq!(runner.display().d19_stop, None);
-        assert!(runner.display().opening.is_some());
+        assert!(!runner.display().on_show() && runner.display().opening.is_none(), "before the battle the number is 方案 A's");
 
         // Frame 3: post-open stage 0 continues normally.
         runner.on_frame(&json!({"clock":40.0,"live":live0}), &d, &cat, &cap, &view);
@@ -2209,11 +2974,11 @@ mod tests {
         }
         let cat = Catalog::load_for(None, false);
         let (roster, rules, live0) = make_24_roster_and_live(0, false);
-        let meta = json!({"match_group":"ranked","source_kind":"live","service":"wg"});
+        let meta = json!({"match_group":"pvp","source_kind":"live","service":"wg"});
         let (header, roster_accounts) = JointRunner::build_header(&meta, &roster, &rules, &cat).unwrap();
         let start = Start {
             start_utc: 1_798_000_000,
-            region: "ASIA".into(),
+            region: "RU".into(), // the damage model has no Lesta battles
             modern: true,
             header,
         };
@@ -2227,13 +2992,13 @@ mod tests {
                 arena_vehicles: vec![],
             },
             state: State::Active {
-                session,
+                session: Some(session),
+                lead: None,
+                sink: None,
                 seq: 1,
                 roster_accounts,
                 initial_identity: (None, vec![]),
                 ended: false,
-                previewed_once: false,
-                saw_inputs: false,
                 d19_eligible: false,
                 d19_had_step: false,
                 saw_opening: false,
@@ -2244,9 +3009,12 @@ mod tests {
             frame_idx: 0,
             obs_cursor: JointCursor::default(),
             input_cursor: 0,
-            last_divisions: Value::Null,
             curve_map: BTreeMap::new(),
             damage_cache: BTreeMap::new(),
+            d19: None,
+            last_packet: Instant::now(),
+            last_issue: Instant::now(),
+            away_sec: -1,
             display: JointDisplay {
                 active: true,
                 d19_stop: Some("ineligible".into()),
@@ -2275,9 +3043,9 @@ mod tests {
                 watermark: None,
                 inputs: vec![],
                 identity: (None, vec![]),
-                has_divisions_change: false,
                 header_roster: None,
                 header_rules: None,
+                away: vec![],
             },
             &d,
             true,
@@ -2363,13 +3131,13 @@ mod tests {
                 arena_vehicles: vec![],
             },
             state: State::Active {
-                session: Session::open(&start).unwrap(),
+                session: Session::open(&start),
+                lead: None,
+                sink: None,
                 seq: 1,
                 roster_accounts,
                 initial_identity: (None, vec![]),
                 ended: false,
-                previewed_once: false,
-                saw_inputs: false,
                 d19_eligible: true,
                 d19_had_step: false,
                 saw_opening: false,
@@ -2380,9 +3148,12 @@ mod tests {
             frame_idx: 0,
             obs_cursor: JointCursor::default(),
             input_cursor: 0,
-            last_divisions: Value::Null,
             curve_map: BTreeMap::new(),
             damage_cache: BTreeMap::new(),
+            d19: None,
+            last_packet: Instant::now(),
+            last_issue: Instant::now(),
+            away_sec: -1,
             display: JointDisplay {
                 active: true,
                 lib_id: radar_joint::LIB_ID.to_string(),
@@ -2407,9 +3178,9 @@ mod tests {
                 watermark: None,
                 inputs: vec![],
                 identity: (None, vec![]),
-                has_divisions_change: false,
                 header_roster: None,
                 header_rules: None,
+                away: vec![],
             };
             runner.push_frozen(frozen, &d, true);
             if let Some(snap) = d_dir {
@@ -2424,6 +3195,7 @@ mod tests {
             }
             if let Some(last_p) = u_dir.predictions.last() {
                 assert_eq!(runner.display().p, Some(last_p.p));
+                assert_eq!(runner.display().display_p, Some(last_p.display_p));
             }
         }
         let end_dir = direct.finish().unwrap();
@@ -2492,33 +3264,54 @@ mod tests {
         0.0
     }
 
+    /// The live damage estimate goes on without a session: before one, after one stopped, in an operation.
     #[test]
-    #[ignore = "runs real replays from D:/World_of_Warships/replays and E:/code/reps"]
+    fn damage_does_not_hang_on_the_session() {
+        use crate::damage::live::Source;
+        let cfg = JointConfig { region: Region::Asia, start_utc: None, battle_meta_base: Value::Null, arena_vehicles: vec![] };
+        let arena = radar_core::arena::Arena { date_time: Some("13.12.2026 21:58:11".into()), ..radar_core::arena::parse_arena_bytes(br#"{"vehicles":[{"id":1,"name":"a","relation":0,"shipId":1}]}"#).unwrap() };
+        let mut runner = JointRunner::new(cfg).of(&arena);
+        assert_eq!(runner.display().battle.as_deref(), Some("20261213_215811"));
+        let row = Row { account: 7, value: Some(12_000.0), source: Source::Split, second: 60, reason: Some("no_d19") };
+        let end = Candidates { account: 7, final3: None, decided_guarded: None, pvp_final: None };
+        let answer = |second| Answer { second, rows: vec![Row { second, ..row.clone() }], candidates: vec![end], ..Default::default() };
+        let rev = runner.display().rev;
+        assert!(runner.show_damage(answer(60), false) && !runner.show_damage(answer(60), false));
+        assert!(runner.display().rev > rev && runner.display().damage_final.is_empty());
+        runner.clear_win("boundary");
+        assert_eq!((runner.display().damage_live.len(), runner.display().battle.is_some()), (1, true));
+        assert!(runner.show_damage(answer(65), true) && runner.display().damage_final == [end]);
+        assert_eq!(serde_json::to_value(&runner.display().damage_live[0]).unwrap(), json!({"account": 7, "value": 12000.0, "source": "split", "second": 65, "reason": "no_d19"}));
+        assert!(runner.drop_damage() && !runner.drop_damage());
+        assert!(runner.display().damage_live.is_empty() && runner.display().damage_final.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the private backend and local replay samples"]
     fn replay_acceptance_20261220() {
         use radar_core::{arena, battle, expected, fetch, live};
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         assert!(rt.block_on(async { crate::preload::start().await.unwrap() }));
         let st = crate::preload::stats().unwrap();
-        assert_eq!(st.lib_id, "f4d0db7783d763bc");
+        assert_eq!(st.lib_id, radar_joint::PORTABLE_LIB_ID);
         assert!(st.ready);
         eprintln!("ACCEPT_PRELOAD lib_id={} ready={} warm_up_ms={:.2}", st.lib_id, st.ready, st.elapsed_ms);
 
         let data = radar_core::data::dir();
-        let defs_dir = [
-            data.join("model").join("defs"),
-            PathBuf::from(r"C:\Users\simoh\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\potato-radar\model\defs"),
-            PathBuf::from(r"C:\Users\simoh\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\potato-radar\model.pre-rep-ana-20261219\export\defs"),
-        ]
-        .into_iter()
-        .find(|p| p.exists())
-        .expect("defs directory not found");
+        // RADAR_DEFS: the entity definitions, when they are not in this data folder
+        let defs_dir = std::env::var_os("RADAR_DEFS")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain([data.join("model").join("export").join("defs"), data.join("model").join("defs")])
+            .find(|p| p.exists())
+            .expect("defs directory not found: set RADAR_DEFS");
         let models_root = defs_dir.parent().unwrap();
         let expected_file = data.join("expected.json");
         let expected = expected::cached(&expected_file).unwrap_or_default();
 
-        let mut all_wow: Vec<PathBuf> = std::fs::read_dir(r"D:\World_of_Warships\replays")
+        let mut all_wow: Vec<PathBuf> = std::fs::read_dir("replays")
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wowsreplay"))
@@ -2530,9 +3323,11 @@ mod tests {
             .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("20261220_")))
             .cloned()
             .collect();
+        // RADAR_JOINT_EXTRA: how many more of the newest 12-v-12 random battles to replay (default 6)
+        let extra_wanted: usize = std::env::var("RADAR_JOINT_EXTRA").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
         let mut extra_12v12 = 0usize;
         for p in all_wow.iter().rev() {
-            if extra_12v12 >= 6 { break; }
+            if extra_12v12 >= extra_wanted { break; }
             if replay_files.contains(p) { continue; }
             if let Ok((raw_arena, _)) = live::replay::read(p) {
                 if let Ok(a) = arena::parse_arena_bytes(&serde_json::to_vec(&raw_arena).unwrap()) {
@@ -2543,11 +3338,16 @@ mod tests {
                 }
             }
         }
-        if let Ok(rd) = std::fs::read_dir(r"E:\code\reps\CW") {
+        if let Ok(rd) = std::fs::read_dir("replays/cw") {
             replay_files.extend(rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wowsreplay")).take(2));
         }
-        if let Ok(rd) = std::fs::read_dir(r"E:\code\reps\来") {
+        if let Ok(rd) = std::fs::read_dir("replays/lesta") {
             replay_files.extend(rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wowsreplay")).take(2));
+        }
+
+        // RADAR_JOINT_ONLY: just the replays with this in their names
+        if let Ok(only) = std::env::var("RADAR_JOINT_ONLY") {
+            replay_files.retain(|p| p.to_string_lossy().contains(&only));
         }
 
         let (mut authentic_open, mut authentic_reject, mut skipped_no_defs) = (0usize, 0usize, 0usize);
@@ -2561,19 +3361,13 @@ mod tests {
             let raws: Vec<_> = arena.vehicles.iter().map(|v| fetch::RawPlayer::new(&v.name)).collect();
             let view = battle::build(&arena, region, raws.clone(), &cat, &expected);
             let auth_utc = arena.date_time.as_deref().and_then(|dt| parse_local_battle_time_utc(dt, None));
-            let arena_vehicles = arena.vehicles.clone();
 
             // Pass 1: authentic timestamp cutoff check
             if let Ok(mut feed) = crate::feed::LiveFeed::open(&arena, &view, models_root, None, &expected_file, None) {
                 let mut cap = Capture::new(&arena, region, "live", None, false, &cat, &expected);
                 let seats_str = serde_json::to_string(&radar_core::plan_a::seat::plan_view(&view, &Default::default())).unwrap();
                 cap.snapshot(&seats_str, crate::capture::history(&raws, &arena, &cat), view.win.margin, None, 0, "full");
-                feed.enable_joint(JointConfig {
-                    region,
-                    start_utc: auth_utc,
-                    battle_meta_base: cap.data["battle_meta"].clone(),
-                    arena_vehicles: arena_vehicles.clone(),
-                });
+                feed.enable_joint(JointConfig::new(region, auth_utc, &cap.data["battle_meta"], &arena), &arena);
                 let mut pos = 0;
                 let mut from = 0;
                 let mut due = 1.0f32;
@@ -2593,16 +3387,32 @@ mod tests {
         }
         // Reset global telemetry so Pass 2 reflects only controlled live-mode simulation
         *global_telemetry().lock().unwrap() = JointTelemetry::default();
+        // stats as the app would have them without a network: the local player cache, however old
+        let cached = radar_core::cache::PlayerCache::load(Some(data.join("players.json")));
+        let (mut stats_ready, mut stats_hidden, mut stats_total) = (0usize, 0usize, 0usize);
+        // J05-B on the final curves (the last prediction of each second, as the readout draws them)
+        let (mut rev_raw, mut rev_shown, mut seconds, mut adjusted_secs, mut max_dev, mut dir_flips) = (0usize, 0usize, 0usize, 0usize, 0f64, 0usize);
+        let (mut critical_secs, mut critical_through) = (0usize, 0usize);
+        // [raw p, display_p]
+        let (mut travel, mut jitter, mut jumps) = ([0f64; 2], [0usize; 2], [0usize; 2]);
+        let mut widest = (0f64, String::new());
+        // what the readout does over a battle: when the joint model takes over from the original and by how much the number
+        // moves then, the longest wait between two seconds of its curve, where the two stand on opposite sides of 50 by 10
+        // points each, whether the last numbers point to the side that won
+        let (mut handover, mut gap, mut opposite, mut compared) = (Vec::<(i32, f64)>::new(), 0i32, 0usize, 0usize);
+        let (mut ends, mut ends_right, mut ends_right_orig, mut brier) = (0usize, 0usize, 0usize, [0f64; 2]);
+        // 沉没预警: first warnings, those whose ship sank within two minutes, sinkings from 1:30 on, those warned of before
+        let (mut warned, mut warned_sank, mut sinkings, mut sinkings_warned, mut listed) = (0usize, 0usize, 0usize, 0usize, 0usize);
 
         for file in &replay_files {
             let Ok((raw_arena, stream)) = live::replay::read(file) else { continue };
             let Ok(arena) = arena::parse_arena_bytes(&serde_json::to_vec(&raw_arena).unwrap()) else { continue };
             let region = if arena.lesta() { Region::Ru } else { Region::Asia };
             let cat = Catalog::load_for(None, arena.lesta());
-            let raws: Vec<_> = arena.vehicles.iter().map(|v| fetch::RawPlayer::new(&v.name)).collect();
+            let names: Vec<String> = arena.vehicles.iter().map(|v| v.name.clone()).collect();
+            let raws = cached.plan(region, &names, fetch::Options::default(), u64::MAX).players;
             let view = battle::build(&arena, region, raws.clone(), &cat, &expected);
             let auth_utc = arena.date_time.as_deref().and_then(|dt| parse_local_battle_time_utc(dt, None));
-            let arena_vehicles = arena.vehicles.clone();
 
             // Pass 2: controlled live-mode simulation with post-cutoff timestamp (only if defs exist)
             let Some(ver) = arena.client_version_from_xml.as_deref() else { continue };
@@ -2614,16 +3424,15 @@ mod tests {
                 Ok(f) => f,
                 Err(_) => continue,
             };
+            feed.capture(std::env::var_os("RADAR_COMPARE_SIGNALS").is_some());
+            stats_total += raws.len();
+            stats_ready += raws.iter().filter(|r| matches!(r.status, fetch::Status::Ready)).count();
+            stats_hidden += raws.iter().filter(|r| matches!(r.status, fetch::Status::Hidden)).count();
             let mut cap = Capture::new(&arena, region, "live", None, false, &cat, &expected);
             let seats_str = serde_json::to_string(&radar_core::plan_a::seat::plan_view(&view, &Default::default())).unwrap();
             cap.snapshot(&seats_str, crate::capture::history(&raws, &arena, &cat), view.win.margin, None, 0, "full");
             let sim_utc = auth_utc.map_or(1_798_000_000, |t| t.max(1_797_724_800));
-            feed.enable_joint(JointConfig {
-                region,
-                start_utc: Some(sim_utc),
-                battle_meta_base: cap.data["battle_meta"].clone(),
-                arena_vehicles,
-            });
+            feed.enable_joint(JointConfig::new(region, Some(sim_utc), &cap.data["battle_meta"], &arena), &arena);
 
             let mut pos = 0;
             let mut from = 0;
@@ -2639,39 +3448,200 @@ mod tests {
             if from < stream.len() { pieces.push(&stream[from..]); }
 
             let mut saw_297 = false;
+            // seconds whose frame changed the score, a sinking or a zone owner: J05-B passes those through
+            let mut critical = BTreeSet::new();
+            let mut before: Option<(Value, usize, Vec<Value>)> = None;
+            let mut original: BTreeMap<i32, f64> = BTreeMap::new();
+            let mut sunk_at: BTreeMap<i64, i32> = BTreeMap::new();
+            let mut first_warned: BTreeMap<i64, i32> = BTreeMap::new();
+            let mut frames: Vec<Value> = Vec::new();
+            let mut sinks: Vec<Value> = Vec::new();
             for piece in pieces {
                 if let Ok(crate::feed::Poll::Line(line)) = feed.push(piece) {
-                    if let Some(sec) = line["live"]["sec"].as_i64() {
+                    let q = &line["live"];
+                    if let Some(sec) = q["sec"].as_i64() {
                         if (297..300).contains(&sec) { saw_297 = true; }
+                        if let Some(p) = q["p"].as_f64() {
+                            original.insert(sec as i32, p);
+                        }
+                        for p in q["players"].as_array().into_iter().flatten().filter(|p| !p["sunk"].is_null()) {
+                            sunk_at.entry(p["account"].as_i64().unwrap()).or_insert(sec as i32);
+                        }
+                        if q["stage"] == 0 {
+                            frames.push(q.clone());
+                            let sunk = q["players"].as_array().map_or(0, |v| v.iter().filter(|p| !p["sunk"].is_null()).count());
+                            let owners: Vec<Value> = q["zones"].as_array().map_or(vec![], |z| z.iter().map(|z| z[0].clone()).collect());
+                            let now = (q["score"].clone(), sunk, owners);
+                            if before.as_ref().is_some_and(|b| *b != now) {
+                                critical.insert(sec as i32);
+                            }
+                            before = Some(now);
+                        }
                     }
                     feed.advance_joint(&line, &cat, &cap, &view);
+                    sinks.push(json!(feed.joint_display().map(|d| &d.sink_rows)));
+                    for r in feed.joint_display().iter().flat_map(|d| &d.sink_rows) {
+                        assert!(r.probability > 0.5 && !sunk_at.contains_key(&r.account), "{r:?}");
+                        first_warned.entry(r.account).or_insert(r.sec as i32);
+                        listed += 1;
+                    }
                 }
             }
             feed.finish_joint();
+            assert!(feed.joint_display().is_none_or(|d| d.sink_rows.is_empty()), "nothing stays on the list after the battle");
+            warned += first_warned.len();
+            warned_sank += first_warned.iter().filter(|(a, at)| sunk_at.get(a).is_some_and(|s| (0..=120).contains(&(s - **at)))).count();
+            if !first_warned.is_empty() {
+                let late: Vec<_> = sunk_at.iter().filter(|(_, s)| **s >= 90).collect();
+                sinkings += late.len();
+                sinkings_warned += late.iter().filter(|(a, s)| first_warned.get(a).is_some_and(|at| at <= s)).count();
+            }
             if let Some(d) = feed.joint_display() {
+                let shown: BTreeMap<i32, f64> = d.curve.iter().map(|c| (c.0, c.3)).collect();
+                if let Some((&at, &first)) = shown.first_key_value() {
+                    let was = original.range(..=at).next_back().or_else(|| original.first_key_value()).map_or(first, |o| *o.1);
+                    handover.push((at, (first - was) * 100.0));
+                    gap = shown.keys().zip(shown.keys().skip(1)).map(|(a, b)| b - a).max().unwrap_or(0).max(gap);
+                    for (at, j) in &shown {
+                        let Some(o) = original.get(at) else { continue };
+                        compared += 1;
+                        opposite += usize::from((j - 0.5) * (o - 0.5) < 0.0 && (j - 0.5).abs() >= 0.1 && (o - 0.5).abs() >= 0.1);
+                    }
+                    if let Some(won) = live::replay::results(&stream).and_then(|r| live::replay::outcome(&r)).filter(|r| r.0 != "draw").map(|r| r.0 == "win") {
+                        let (j, o) = (*shown.last_key_value().unwrap().1, *original.last_key_value().unwrap().1);
+                        ends += 1;
+                        ends_right += usize::from((j > 0.5) == won);
+                        ends_right_orig += usize::from((o > 0.5) == won);
+                        let y = f64::from(u8::from(won));
+                        for (k, curve) in [&shown, &original].into_iter().enumerate() {
+                            let v: Vec<f64> = shown.keys().filter_map(|s| curve.get(s)).map(|p| (p - y).powi(2)).collect();
+                            brier[k] += v.iter().sum::<f64>() / v.len().max(1) as f64;
+                        }
+                    }
+                }
                 if d.active { live_open += 1; }
                 if d.opening.is_some() { live_opening += 1; }
                 if saw_297 { live_297 += 1; }
                 if d.five.is_some() { live_five += 1; }
                 if d.has_credit { live_credit += 1; }
                 if !d.damage_est.is_empty() { live_d19_steps += 1; }
+                // the library's own two numbers: whoever was away is taken out again
+                let at: BTreeMap<i32, (f64, f64)> = d.curve.iter().map(|&(s, _, p, shown)| (s, (p, away::moved(shown, -away::shift(&d.away, s.into()))))).collect();
+                let me = view.allies.players.iter().find(|p| p.is_self).and_then(|p| p.account_id.as_ref()?.parse::<i64>().ok());
+                for a in &d.away {
+                    assert_ne!(Some(a.account), me, "whoever records the battle is there");
+                    let near = |s: i64| d.curve.iter().rev().find(|c| i64::from(c.0) <= s).map_or(0., |c| c.3 * 100.);
+                    eprintln!(
+                        "ACCEPT_AWAY {} {} {}..{:?} back={} sunk={:?} shown {:.0}->{:.0}, at the end {:.0}->{:.0}",
+                        file.file_name().unwrap().to_string_lossy(), if a.ally { "ours" } else { "theirs" }, a.from, a.to, a.back, sunk_at.get(&a.account),
+                        near(a.from - 1), near(a.from), a.to.map_or(0., |t| near(t - 1)), a.to.map_or(0., near)
+                    );
+                }
+                // RADAR_JOINT_CURVES: a folder for the curves, to compare two builds, and the frames beside them (`swings_along`)
+                if let Some(dir) = std::env::var_os("RADAR_JOINT_CURVES").map(PathBuf::from) {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let name = Path::new(file.file_name().unwrap()).with_extension("json");
+                    std::fs::write(dir.join(name), json!({"curve": d.curve, "damage": d.damage_est, "frames": frames, "sink": sinks}).to_string()).unwrap();
+                }
+                let turns = |pick: fn(&(f64, f64)) -> f64| {
+                    at.keys()
+                        .filter(|&&s| {
+                            let (Some(a), Some(b), Some(c)) = (at.get(&s), at.get(&(s + 1)), at.get(&(s + 2))) else { return false };
+                            let (d1, d2) = (pick(b) - pick(a), pick(c) - pick(b));
+                            d1 * d2 < 0.0 && d1.abs() >= 0.05 && d2.abs() >= 0.05
+                        })
+                        .count()
+                };
+                let (r, s) = (turns(|v| v.0), turns(|v| v.1));
+                rev_raw += r;
+                rev_shown += s;
+                // per consecutive second: total movement, 2-point back-and-forth (jitter) and 5-point single-second jumps
+                let moves = |pick: fn(&(f64, f64)) -> f64| {
+                    let d: Vec<f64> = at.iter().zip(at.iter().skip(1)).filter(|((a, _), (b, _))| **b == **a + 1).map(|((_, x), (_, y))| pick(y) - pick(x)).collect();
+                    let jitter = d.windows(2).filter(|w| w[0] * w[1] < 0.0 && w[0].abs() >= 0.02 && w[1].abs() >= 0.02).count();
+                    (d.iter().map(|x| x.abs()).sum::<f64>(), jitter, d.iter().filter(|x| x.abs() >= 0.05).count())
+                };
+                for (k, m) in [moves(|v| v.0), moves(|v| v.1)].into_iter().enumerate() {
+                    travel[k] += m.0;
+                    jitter[k] += m.1;
+                    jumps[k] += m.2;
+                }
+                if let Some((&s, &(p, shown))) = at.iter().max_by(|a, b| (a.1 .1 - a.1 .0).abs().total_cmp(&(b.1 .1 - b.1 .0).abs())) {
+                    if (shown - p).abs() > widest.0 {
+                        let window: Vec<String> = at.range(s - 4..=s + 4).map(|(t, (p, d))| format!("{t}:{:.1}/{:.1}", p * 100.0, d * 100.0)).collect();
+                        widest = ((shown - p).abs(), format!("{} {}", file.file_name().unwrap().to_string_lossy(), window.join(" ")));
+                    }
+                }
+                seconds += at.len();
+                for &(p, shown) in at.values() {
+                    if p.to_bits() != shown.to_bits() { adjusted_secs += 1; }
+                    max_dev = max_dev.max((shown - p).abs());
+                    if (p >= 0.5) != (shown >= 0.5) { dir_flips += 1; }
+                }
+                let hits: Vec<_> = critical.iter().filter_map(|s| at.get(s)).collect();
+                critical_secs += hits.len();
+                critical_through += hits.iter().filter(|v| v.0.to_bits() == v.1.to_bits()).count();
+                eprintln!(
+                    "ACCEPT_BATTLE {} cached={}/{} secs={} reversals_raw={r} reversals_shown={s} critical={} through={}",
+                    file.file_name().unwrap().to_string_lossy(),
+                    raws.iter().filter(|r| matches!(r.status, fetch::Status::Ready | fetch::Status::Hidden)).count(),
+                    raws.len(),
+                    at.len(),
+                    hits.len(),
+                    hits.iter().filter(|v| v.0.to_bits() == v.1.to_bits()).count()
+                );
             }
         }
-        let g = global_telemetry().lock().unwrap();
         eprintln!(
-            "ACCEPT_SUMMARY files={} skipped_no_defs={} auth_open={} auth_reject={} live_open={} opening={} w297={} five={} credit={} d19_nonempty={} d19_eligible={} d19_stage0={} d19_24p={} d19_obs={} d19_miss_team={} d19_snaps={} d19_pos_seats={} d19_zero_step={} stop_reasons={:?} fallbacks={:?} open_reject={:?} lat_open={:?} lat_preview={:?} lat_push={:?} lat_finish={:?} peak_rss_mb={:.1}",
+            "ACCEPT_J05B seconds={seconds} adjusted_secs={adjusted_secs} max_dev_pp={:.3} direction_flips={dir_flips} reversals_raw={rev_raw} reversals_shown={rev_shown} critical_secs={critical_secs} critical_through={critical_through} stats_ready={stats_ready} stats_hidden={stats_hidden} stats_total={stats_total}",
+            max_dev * 100.0
+        );
+        eprintln!(
+            "ACCEPT_J05B_MOVES travel_pp raw={:.1} shown={:.1} jitter2pp raw={} shown={} jumps5pp raw={} shown={}",
+            travel[0] * 100.0, travel[1] * 100.0, jitter[0], jitter[1], jumps[0], jumps[1]
+        );
+        eprintln!("ACCEPT_J05B_WIDEST (second:raw/shown) {}", widest.1);
+        let mut moved: Vec<f64> = handover.iter().map(|h| h.1.abs()).collect();
+        moved.sort_by(f64::total_cmp);
+        eprintln!(
+            "ACCEPT_HANDOVER battles={} latest_sec={} median_pp={:.1} p95_pp={:.1} max_pp={:.1} longest_gap_s={gap} opposite_secs={opposite}/{compared}",
+            handover.len(),
+            handover.iter().map(|h| h.0).max().unwrap_or(0),
+            moved.get(moved.len() / 2).unwrap_or(&0.0),
+            moved.get(moved.len() * 95 / 100).unwrap_or(&0.0),
+            moved.last().unwrap_or(&0.0)
+        );
+        eprintln!("ACCEPT_ENDS battles={ends} right={ends_right} right_original={ends_right_orig} brier={:.4} brier_original={:.4}", brier[0] / ends.max(1) as f64, brier[1] / ends.max(1) as f64);
+        eprintln!("ACCEPT_SINK warned={warned} sank_within_120s={warned_sank} sinkings_from_90s={sinkings} warned_before={sinkings_warned} rows_seen={listed}");
+        assert!(ends_right * 10 >= ends * 8, "the last number points to the winner: {ends_right} of {ends}");
+        {
+            let g = global_telemetry().lock().unwrap();
+            eprintln!(
+                "ACCEPT_PREDICTIONS total={} same_second={} adjusted={} direction_mismatch={}",
+                g.predictions, g.predictions_same_second, g.display_adjusted, g.display_direction_mismatch
+            );
+            assert_eq!(g.display_direction_mismatch, 0, "display_p must keep the raw win/lose direction");
+        }
+        assert_eq!(dir_flips, 0);
+        assert!(max_dev <= 0.05 + 1e-12, "display_p strays at most 5 points from p, got {max_dev}");
+        let g = global_telemetry().lock().unwrap();
+        eprintln!("ACCEPT_RULES {:?}", g.open_rules);
+        assert!(g.open_rules.keys().all(|k| k == "[1200,1000,0]"), "every replay here is a 20-minute random battle");
+        eprintln!(
+            "ACCEPT_SUMMARY files={} skipped_no_defs={} auth_open={} auth_reject={} live_open={} opening={} w297={} five={} credit={} d19_nonempty={} d19_eligible={} d19_stage0={} d19_24p={} d19_obs={} d19_miss_team={} d19_snaps={} d19_pos_seats={} d19_zero_step={} stop_reasons={:?} fallbacks={:?} open_reject={:?} lat_open={:?} lat_push={:?} lat_finish={:?} peak_rss_mb={:.1}",
             replay_files.len(), skipped_no_defs, authentic_open, authentic_reject, live_open, live_opening, live_297, live_five, live_credit, live_d19_steps,
             g.d19_eligible_battles, g.d19_stage0_frames, g.d19_complete_24_panels, g.d19_observer_extra_panels, g.d19_missing_team_panels,
             g.d19_snapshots, g.d19_positive_seats, g.d19_eligible_zero_step_battles,
             g.d19_stop_reasons, g.fallbacks_by_reason, g.open_rejected_by_reason,
-            g.lat_open.summary(), g.lat_preview.summary(), g.lat_push.summary(), g.lat_finish.summary(),
+            g.lat_open.summary(), g.lat_push.summary(), g.lat_finish.summary(),
             peak_rss_mb()
         );
+        eprintln!("ACCEPT_SINK_LAT packets={} issues={} quiet={:?} issue={:?} stops={:?}", g.sink_packets, g.sink_issues, g.lat_sink.summary(), g.lat_sink_issue.summary(), g.sink_stops);
         assert!(live_open >= 10, "expected >= 10 live_open, got {live_open}");
         assert!(live_opening >= 10, "expected >= 10 live_opening, got {live_opening}");
         assert!(live_five >= 10, "expected >= 10 live_five, got {live_five}");
         assert!(live_d19_steps >= 5, "expected >= 5 d19 battles, got {live_d19_steps}");
         assert_eq!(g.d19_eligible_zero_step_battles, 0);
-        assert!(!g.fallbacks_by_reason.contains_key("preview_failed"));
+        assert!(g.sink_stops.keys().all(|k| k == "finished"), "{:?}", g.sink_stops);
     }
 }

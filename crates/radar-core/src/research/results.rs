@@ -39,6 +39,74 @@ pub(super) fn known_version(arena: &Value) -> bool {
     version(&arena["clientVersionFromExe"]).is_some_and(|v| version(&arena["clientVersionFromXml"]) == Some(v) && layout(v).is_some())
 }
 
+/// For a WG 15.2+ results packet, returns `account -> (distinct_enemy_attackers, potential_damage, hp_max)`
+/// so settlement can re-judge big bottom-tier players who sank early under focus fire.
+pub(crate) fn blame_evidence(arena: &Value, results: &Value) -> Option<HashMap<i64, (u32, f64, f64)>> {
+    if crate::live::lesta::is(arena) {
+        return None;
+    }
+    let client = version(&arena["clientVersionFromExe"]);
+    if client.is_some_and(|(maj, _)| maj < 15) {
+        return None;
+    }
+    let c = crate::recent::digest::columns_of(arena, results)?;
+    if c.damage.checked_sub(c.raw_exp) != Some(crate::review::KNOWN) {
+        return None;
+    }
+    let rows = results["playersPublicInfo"].as_object()?;
+    let mut teams = HashMap::with_capacity(rows.len());
+    for (key, row) in rows {
+        let acc = account(key)?;
+        let r = row.as_array()?;
+        let team = r.get(crate::recent::digest::TEAM)?.as_i64()?;
+        teams.insert(acc, team);
+    }
+    let mut attackers: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for (key, row) in rows {
+        let src = account(key)?;
+        let src_team = teams[&src];
+        let r = row.as_array()?;
+        let detail = r.get(c.raw_exp + 2)?.as_object()?;
+        for (dst_key, val) in detail {
+            let dst = account(dst_key)?;
+            if teams.get(&dst) == Some(&src_team) {
+                continue;
+            }
+            let e = val.as_array()?;
+            if !matches!(e.len(), 224 | 225 | 234 | 238) {
+                return None;
+            }
+            let (dmg, _) = relation(e)?;
+            // CLIENT_VEH_INTERACTION_DETAILS includes weapon subtypes omitted by the research totals.
+            // Skip fire and flooding ticks (21, 23). Positive ship damage remains independent evidence.
+            let hit_end: usize = match (client, e.len()) {
+                (Some((15, 2..=9)), 234) => 38,
+                (Some((15, 10..=11)), 238) => 39,
+                _ => 3,
+            };
+            if dmg > 0
+                || (3..hit_end).any(|i| i != 21 && i != 23 && count(&e[i]).is_some_and(|n| n > 0))
+            {
+                attackers.entry(dst).or_default().insert(src);
+            }
+        }
+    }
+    let mut out = HashMap::with_capacity(rows.len());
+    for (key, row) in rows {
+        let acc = account(key)?;
+        let r = row.as_array()?;
+        let agro_start = c.damage - 10;
+        if !r.get(agro_start).is_some_and(Value::is_number) {
+            return None;
+        }
+        let hp_max = r.get(15).and_then(Value::as_f64).unwrap_or(0.0);
+        let potential: f64 = (7..=10).map(|back| r.get(c.damage - back).and_then(Value::as_f64).unwrap_or(0.0)).sum();
+        let by = attackers.get(&acc).map_or(0, |s| s.len() as u32);
+        out.insert(acc, (by, potential, hp_max));
+    }
+    Some(out)
+}
+
 fn count(v: &Value) -> Option<u64> {
     v.as_u64().filter(|&n| n <= u32::MAX as u64)
 }
@@ -147,6 +215,7 @@ pub(super) fn extract(arena: &Value, results: &Value, seats: &HashMap<i64, i64>)
                 {
                     p[*name] = json!(measure(&r[l.xp + 11 + i]));
                 }
+                p["distance"] = json!(measure(&r[23]));
                 p["first_ships_spotted"] = json!(counts(&r[26..28]));
                 p["shots_atba"] = json!(counts(&r[38..44]));
                 p["shots_tpd"] = json!(count(&r[44]));
@@ -445,6 +514,7 @@ mod tests {
         a[1] = json!("private");
         a[7] = json!(333);
         a[21] = json!(true);
+        a[23] = json!(42.7);
         a[hit] = json!(1);
         a[xp + 2] = json!({});
         let mut b = a.clone();
@@ -477,6 +547,33 @@ mod tests {
     }
 
     #[test]
+    fn blame_evidence_counts_distinct_enemy_hits_even_without_damage() {
+        for (minor, detail, width, damage) in [(9, 405usize, 234, 48usize), (11, 417, 238, 49)] {
+            let (arena, mut results, _) = battle(minor);
+            let rows = &mut results["playersPublicInfo"];
+            let enemy = rows["222"].clone();
+            for (id, team, cols) in [
+                (222, 1, vec![damage]),
+                (223, 1, vec![3, 5]),
+                (224, 1, vec![33]),
+                (225, 0, vec![3]),
+                (226, 1, vec![0, 1, 21, 23, width - 23, width - 1]),
+            ] {
+                let mut row = enemy.clone();
+                row[0] = json!(id);
+                row[6] = json!(team);
+                for col in cols {
+                    row[detail]["111"][col] = json!(1);
+                }
+                rows[id.to_string()] = row;
+            }
+            assert_eq!(blame_evidence(&arena, &results).unwrap()[&111].0, 3);
+            let unknown = json!({"clientVersionFromExe":"15,12,0,1"});
+            assert_eq!(blame_evidence(&unknown, &results).unwrap()[&111].0, 1);
+        }
+    }
+
+    #[test]
     fn operation_zero_experience_can_be_a_float() {
         let (a, mut r, seats) = battle(11);
         r["playersPublicInfo"]["222"][415] = json!(0.0);
@@ -498,6 +595,7 @@ mod tests {
             assert_eq!(data["interactions"][0]["aviation"], 5);
             assert_eq!(data["interactions"][1]["spotting"], 9);
             assert_eq!(data["interactions"][1]["damage_total"], 0);
+            assert_eq!(data["results"]["players"][0]["distance"], 42.7);
             assert!(!data.to_string().contains("private"));
         }
     }

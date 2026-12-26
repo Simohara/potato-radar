@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Pages allowed to change something here: the app's window only. Any web page can send a POST to 127.0.0.1, but
 /// the browser always names the page it came from.
@@ -15,16 +15,34 @@ const ORIGINS: [&str; 1] = ["http://tauri.localhost"];
 /// In the data folder: this run's key (`key`), which every POST carries in `KEY_HEADER`. Any process on the machine,
 /// another Windows user's too, can name the app's window as its origin; only this user's can read the file.
 pub const KEY_FILE: &str = "local-api.key";
+/// Scoped key for the browser-based `/layout` editor (valid only for `POST /layout.json`).
+pub const LAYOUT_KEY_FILE: &str = "local-layout.key";
 pub const KEY_HEADER: &str = "X-Radar-Key";
+
+fn random_key() -> String {
+    let mut b = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("the system's randomness");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
 
 /// A new random key every run of the server.
 pub(crate) fn key() -> &'static str {
     static KEY: OnceLock<String> = OnceLock::new();
-    KEY.get_or_init(|| {
-        let mut b = [0u8; 16];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("the system's randomness");
-        b.iter().map(|x| format!("{x:02x}")).collect()
-    })
+    KEY.get_or_init(random_key)
+}
+
+/// A separate per-run key scoped strictly to `POST /layout.json` from the browser layout page.
+pub(crate) fn layout_key() -> &'static str {
+    static LAYOUT_KEY: OnceLock<String> = OnceLock::new();
+    LAYOUT_KEY.get_or_init(random_key)
+}
+
+fn eq_key(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// A request for this machine by name: after DNS rebinding a web page asks as its own origin, under its own host name.
@@ -35,6 +53,8 @@ fn local_host(head: &str) -> bool {
 
 const MAX_HEAD: usize = 1 << 16;
 const MAX_BODY: usize = 1 << 16;
+const HEAD_DEADLINE: Duration = Duration::from_secs(2);
+const BODY_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_KEEPALIVE_CONNS: usize = 16;
 const MAX_KEEPALIVE_REQS: usize = 600;
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(5);
@@ -63,14 +83,24 @@ enum Head {
     Ok(String, Vec<u8>),
     Empty,
     TooLarge,
+    Timeout,
+    Bad,
+}
+
+enum Body {
+    Ok(String),
+    TooLarge,
+    Timeout,
     Bad,
 }
 
 /// The head of a request, starting from any pipelined bytes in `pending`, read until its blank line (a browser's
 /// passes 8 KiB with the cookies other 127.0.0.1 services set), and the bytes of the body/next request read with it.
-/// Incomplete or oversized heads are rejected.
+/// Incomplete, timed-out, or oversized heads are rejected.
 fn read_head(conn: &mut TcpStream, pending: &mut Vec<u8>) -> Head {
     let (mut got, mut buf) = (std::mem::take(pending), [0u8; 8192]);
+    let mut deadline: Option<Instant> = None;
+    let idle = conn.read_timeout().ok().flatten();
     let split = loop {
         if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
             let end = i + 4;
@@ -82,14 +112,30 @@ fn read_head(conn: &mut TcpStream, pending: &mut Vec<u8>) -> Head {
         if got.len() >= MAX_HEAD {
             return Head::TooLarge;
         }
+        if !got.is_empty() {
+            let limit = *deadline.get_or_insert_with(|| Instant::now() + HEAD_DEADLINE);
+            let Some(rem) = limit.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                return Head::Timeout;
+            };
+            let next_timeout = conn.read_timeout().ok().flatten().map_or(rem, |cur| cur.min(rem));
+            let _ = conn.set_read_timeout(Some(next_timeout));
+        }
         let n = match conn.read(&mut buf) {
             Ok(n @ 1..) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                return if got.is_empty() { Head::Empty } else { Head::Timeout };
+            }
             _ if got.is_empty() => return Head::Empty,
             _ => return Head::Bad,
         };
+        if deadline.is_some_and(|d| Instant::now() > d) {
+            return Head::Timeout;
+        }
         got.extend_from_slice(&buf[..n]);
     };
+    // what is left of the head's time is not the body's
+    let _ = conn.set_read_timeout(idle);
     let rest = got.split_off(split);
     // the head alone is text for sure: a body may stop in the middle of a character
     match String::from_utf8(got) {
@@ -128,17 +174,50 @@ fn wants_keep_alive(head: &str) -> bool {
 /// where it reads and saves the layout.
 const LAYOUT_PAGE: &str = include_str!("layout.html");
 pub(crate) const LAYOUT: &str = "/layout.json";
+pub(crate) const LAYOUT_NONE_ETAG: &str = "\"none\"";
+const LAYOUT_IF_MATCH_PREFIX: &str = "/layout.json?if-match=";
+pub(crate) const FEEDBACK_REPLIES: &str = "/feedback/replies";
+pub(crate) const FEEDBACK_REPLIES_READ: &str = "/feedback/replies/read";
 const GUIDE: [(&str, &[u8]); 2] = [("/layout/old.png", include_bytes!("guide/old.png")), ("/layout/now.png", include_bytes!("guide/now.png"))];
+
+/// Quoted 16-hex SHA-256 prefix of `layout.json`'s raw bytes, for ETag / If-Match optimistic concurrency.
+pub(crate) fn layout_etag(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut tag = String::with_capacity(18);
+    tag.push('"');
+    for b in &digest.as_ref()[..8] {
+        let _ = write!(&mut tag, "{b:02x}");
+    }
+    tag.push('"');
+    tag
+}
+
+/// Parses `POST /layout.json`'s dispatched path into `Some(expected_etag)` when it targets the layout endpoint.
+pub(crate) fn layout_post_if_match(path: &str) -> Option<Option<&str>> {
+    if path == LAYOUT {
+        Some(None)
+    } else {
+        path.strip_prefix(LAYOUT_IF_MATCH_PREFIX).map(Some)
+    }
+}
 
 /// The values of header `name` in a request's head.
 fn headers<'a>(head: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
     head.lines().skip(1).take_while(|l| !l.is_empty()).filter_map(|l| l.split_once(':')).filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
 }
 
+/// The single value of header `name`; returns None when absent or duplicated.
+fn single_header<'a>(head: &'a str, name: &'a str) -> Option<&'a str> {
+    let mut it = headers(head, name);
+    let first = it.next()?;
+    it.next().is_none().then_some(first)
+}
+
 /// (method, path, whether the Origin header is one of `ORIGINS`) of a request's head.
 fn parse_request(head: &str) -> (&str, &str, bool) {
     let mut first = head.lines().next().unwrap_or_default().split_whitespace();
-    (first.next().unwrap_or_default(), first.next().unwrap_or_default(), headers(head, "origin").next().is_some_and(|o| ORIGINS.contains(&o)))
+    (first.next().unwrap_or_default(), first.next().unwrap_or_default(), single_header(head, "origin").is_some_and(|o| ORIGINS.contains(&o)))
 }
 
 /// Cursor for `GET /poll`, carried back in `X-Radar-Cursor`.
@@ -216,23 +295,39 @@ fn encode_poll(
     )
 }
 
-fn swings_json(state: &Mutex<Served>, key: (u64, u64, usize), frames: Vec<live::swings::Frame>) -> Option<Arc<str>> {
-    let encoded: Arc<str> = serde_json::to_string(&live::swings::swings(&frames)).ok()?.into();
+/// Battle, frames changed in place, their number, and the joint curve's revision (0 without one).
+pub(crate) type SwingsKey = (u64, u64, usize, u64);
+/// The joint curve, and who was away in it.
+type Drawn = (Vec<(i64, f64)>, Vec<live::away::Away>);
+/// What the swings are worked out from: the curve is the joint one while that is on screen.
+type SwingsOf = (SwingsKey, Vec<live::swings::Frame>, Option<Drawn>);
+
+fn swings_key(s: &Served) -> SwingsKey {
+    (s.generation, s.frames_gen, s.frames.len(), if s.joint.on_show() { s.joint.rev - s.joint.beside } else { 0 })
+}
+
+fn swings_json(state: &Mutex<Served>, (key, frames, curve): SwingsOf) -> Option<Arc<str>> {
+    let swings = match &curve {
+        Some((curve, away)) => live::swings::swings_along(&frames, curve, away),
+        None => live::swings::swings(&frames),
+    };
+    let encoded: Arc<str> = serde_json::to_string(&swings).ok()?.into();
     let mut s = state.lock().unwrap();
-    if (s.generation, s.frames_gen, s.frames.len()) == key {
+    if swings_key(&s) == key {
         s.swings_cache = Some((key, encoded.clone()));
     }
     Some(encoded)
 }
 
-fn cached_swings(s: &Served) -> Result<Arc<str>, ((u64, u64, usize), Vec<live::swings::Frame>)> {
-    let key = (s.generation, s.frames_gen, s.frames.len());
+fn cached_swings(s: &Served) -> Result<Arc<str>, SwingsOf> {
+    let key = swings_key(s);
     if let Some((k, cached)) = &s.swings_cache {
         if *k == key {
             return Ok(cached.clone());
         }
     }
-    Err((key, s.frames.clone()))
+    let curve = s.joint.on_show().then(|| (s.joint.curve.iter().map(|c| (i64::from(c.0), c.3)).collect(), s.joint.away.clone()));
+    Err((key, s.frames.clone(), curve))
 }
 
 /// Work a POST asks for that takes seconds (a backup): it runs on a thread of its own, which answers with the JSON it returns.
@@ -250,7 +345,7 @@ fn reply_json(conn: &mut TcpStream, body: Option<String>, etag: &str, keep_alive
     let head = if keep_alive { KEEPALIVE_HEAD } else { CLOSE_HEAD };
     let reply = match body {
         Some(b) => format!("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{etag}{head}\r\n{b}", b.len()),
-        None => format!("HTTP/1.1 204 No Content\r\n{head}\r\n"),
+        None => format!("HTTP/1.1 204 No Content\r\n{etag}{head}\r\n"),
     };
     conn.write_all(reply.as_bytes()).is_ok()
 }
@@ -260,16 +355,49 @@ fn reply_busy(conn: &mut TcpStream) {
 }
 
 /// What follows the head of a request whose first bytes are `first`: read on until Content-Length is there.
-fn body(conn: &mut TcpStream, head: &str, first: &[u8]) -> String {
-    let length = headers(head, "content-length").next().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(MAX_BODY);
+/// Rejects oversized bodies (413), unsupported/malformed framing (400), and incomplete/timed-out bodies (400/408).
+fn body(conn: &mut TcpStream, head: &str, first: &[u8]) -> Body {
+    if headers(head, "transfer-encoding").next().is_some() {
+        return Body::Bad;
+    }
+    let mut cl = headers(head, "content-length");
+    let length = match cl.next() {
+        None => 0usize,
+        Some(v) => {
+            if cl.next().is_some() {
+                return Body::Bad;
+            }
+            let Ok(n) = v.parse::<usize>() else { return Body::Bad };
+            if n > MAX_BODY {
+                return Body::TooLarge;
+            }
+            n
+        }
+    };
     let mut body = first.to_vec();
     let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + BODY_DEADLINE;
     while body.len() < length {
-        let Ok(n @ 1..) = conn.read(&mut buf) else { break };
-        body.extend_from_slice(&buf[..n]);
+        let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            return Body::Timeout;
+        };
+        let next_timeout = conn.read_timeout().ok().flatten().map_or(rem, |cur| cur.min(rem));
+        let _ = conn.set_read_timeout(Some(next_timeout));
+        match conn.read(&mut buf) {
+            Ok(n @ 1..) => {
+                if Instant::now() > deadline {
+                    return Body::Timeout;
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            Ok(0) => return Body::Bad,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Body::Timeout,
+            Err(_) => return Body::Bad,
+        }
     }
     body.truncate(length);
-    String::from_utf8_lossy(&body).into_owned()
+    Body::Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 struct ServerCtx<'a, H, I, L> {
@@ -303,6 +431,10 @@ where
             let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return Next::Done;
         }
+        Head::Timeout => {
+            let _ = stream.write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Next::Done;
+        }
         Head::Bad => {
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return Next::Done;
@@ -313,14 +445,49 @@ where
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Next::Done;
     }
-    let (method, path, trusted) = parse_request(request);
-    let trusted = trusted || path == LAYOUT && headers(request, "origin").next().is_some_and(|o| ctx.own.iter().any(|x| x == o));
-    // and the key of this run, which only this Windows user can read
-    let trusted = trusted && headers(request, KEY_HEADER).next() == Some(key());
+    let (method, path, app_origin) = parse_request(request);
+    let layout_origin = path == LAYOUT && single_header(request, "origin").is_some_and(|o| ctx.own.iter().any(|x| x == o));
+    // the app uses the run's main key; the browser layout page uses a separate key scoped only to POST /layout.json
+    let got_key = single_header(request, KEY_HEADER);
+    let trusted = (app_origin && got_key.is_some_and(|k| eq_key(k, key())))
+        || (layout_origin && got_key.is_some_and(|k| eq_key(k, layout_key())));
     if method == "POST" {
+        let is_layout = path == LAYOUT;
         let job = if trusted {
-            let data = body(stream, request, &first);
-            (ctx.long.lock().unwrap())(path, &data)
+            if !is_layout && layout_post_if_match(path).is_some() {
+                None
+            } else {
+                let if_match = if is_layout {
+                    let mut it = headers(request, "if-match");
+                    match (it.next(), it.next()) {
+                        (None, _) => None,
+                        (Some(tag), None) => Some(tag),
+                        (Some(_), Some(_)) => {
+                            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            return Next::Done;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let data = match body(stream, request, &first) {
+                    Body::Ok(data) => data,
+                    Body::TooLarge => {
+                        let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return Next::Done;
+                    }
+                    Body::Timeout => {
+                        let _ = stream.write_all(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return Next::Done;
+                    }
+                    Body::Bad => {
+                        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return Next::Done;
+                    }
+                };
+                let dispatch = if_match.map(|tag| format!("{LAYOUT_IF_MATCH_PREFIX}{tag}"));
+                (ctx.long.lock().unwrap())(dispatch.as_deref().unwrap_or(path), &data)
+            }
         } else {
             None
         };
@@ -328,7 +495,8 @@ where
             let mut owned = conn.take().unwrap();
             std::thread::spawn(move || {
                 let answer = job();
-                let _ = owned.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
+                let status = if is_layout && answer.contains("\"conflict\":true") { "409 Conflict" } else { "200 OK" };
+                let _ = owned.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
             });
             return Next::Done;
         }
@@ -341,7 +509,7 @@ where
                 (ctx.import.lock().unwrap())();
                 "202 Accepted"
             }
-            ("/refresh" | "/import" | "/backup/export" | "/backup/import" | "/replay-view" | "/recent7" | "/feedback" | LAYOUT, false) => "403 Forbidden",
+            ("/refresh" | "/import" | "/backup/export" | "/backup/import" | "/replay-view" | "/recent7" | "/feedback" | FEEDBACK_REPLIES_READ | "/explain" | LAYOUT, false) => "403 Forbidden",
             _ => "404 Not Found",
         };
         let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
@@ -359,7 +527,7 @@ where
             && stream.write_all(png).is_ok();
         return if keep_alive && ok { Next::KeepAlive(first) } else { Next::Done };
     }
-    if path == "/history" || path.starts_with("/history?") || path.starts_with("/history/") {
+    if path == "/replay-view" || path == "/history" || path.starts_with("/history?") || path.starts_with("/history/") {
         let owned = conn.take().unwrap();
         match ctx.history_tx.try_send(SlowGet { conn: owned, path: path.to_owned() }) {
             Ok(()) => {}
@@ -412,11 +580,8 @@ where
                     } else {
                         let c = client_cursor.unwrap();
                         let battle = (c.version < cur.version).then(|| b.clone());
-                        let (live_frame, swings_src) = if c.live < cur.live {
-                            (s.live.last().cloned(), Some(cached_swings(&s)))
-                        } else {
-                            (None, None)
-                        };
+                        let live_frame = (c.live < cur.live).then(|| s.live.last().cloned()).flatten();
+                        let swings_src = (c.live < cur.live || c.joint_rev < cur.joint_rev).then(|| cached_swings(&s));
                         let joint = (c.joint_rev < cur.joint_rev).then(|| s.joint.clone());
                         (cur, false, battle, None, live_frame, swings_src, joint)
                     }
@@ -426,11 +591,19 @@ where
         let frames = raw_frames.map(|v| format!("[{}]", v.join(",")));
         let swings = swings_src.and_then(|src| match src {
             Ok(cached) => Some(cached),
-            Err((key, frames)) => swings_json(ctx.state, key, frames),
+            Err(of) => swings_json(ctx.state, of),
         });
         let latest = radar_core::relay::latest();
         Some(encode_poll(cur, reset, battle.as_deref(), frames.as_deref(), live_frame.as_deref(), swings.as_deref(), latest.as_deref(), joint.as_ref()))
     } else if path == LAYOUT {
+        let out = (ctx.history)(path);
+        let tag = match &out {
+            Some(b) => layout_etag(b.as_bytes()),
+            None => LAYOUT_NONE_ETAG.to_string(),
+        };
+        etag = format!("ETag: {tag}\r\n");
+        out
+    } else if path == FEEDBACK_REPLIES {
         (ctx.history)(path)
     } else {
         let s = ctx.state.lock().unwrap();
@@ -456,9 +629,7 @@ where
                 let st = crate::preload::stats();
                 Some(serde_json::json!({
                     "lib_id": st.map_or(radar_joint::LIB_ID, |s| s.lib_id),
-                    "joint_ready": st.is_some_and(|s| s.ready && !s.disabled),
-                    "linked_external": radar_joint::LINKED_EXTERNAL,
-                    "edition": crate::preload::edition(st),
+                    "joint_ready": st.is_some_and(|s| s.ready),
                     "warm_up_ms": st.map(|s| s.elapsed_ms),
                 }).to_string())
             }
@@ -474,7 +645,7 @@ where
                 drop(s);
                 match src {
                     Ok(cached) => Some(cached.to_string()),
-                    Err((key, frames)) => swings_json(ctx.state, key, frames).map(|j| j.to_string()),
+                    Err(of) => swings_json(ctx.state, of).map(|j| j.to_string()),
                 }
             }
             _ => None,
@@ -549,10 +720,12 @@ pub(crate) fn http(
                     let ctx_ref = &ctx;
                     let _ = std::thread::Builder::new().name("http-keepalive".into()).spawn_scoped(scope, move || {
                         let _guard = guard;
-                        let _ = stream.set_read_timeout(Some(KEEPALIVE_IDLE));
                         let mut slot = Some(stream);
                         let mut pending = rest;
                         for i in 1..MAX_KEEPALIVE_REQS {
+                            if let Some(s) = slot.as_ref() {
+                                let _ = s.set_read_timeout(Some(KEEPALIVE_IDLE));
+                            }
                             let allow = i + 1 < MAX_KEEPALIVE_REQS;
                             match handle_one(ctx_ref, &mut slot, &mut pending, allow) {
                                 Next::KeepAlive(next_rest) => pending = next_rest,
@@ -632,6 +805,15 @@ mod tests {
         assert!(get("/layout/none.png").starts_with(b"HTTP/1.1 204"));
     }
 
+    /// A second `.name{…}` rule restyles whatever had the name first: the guide's `.pair` stacked the roster preview's halves.
+    #[test]
+    fn the_layout_page_styles_each_class_once() {
+        let css = LAYOUT_PAGE.split_once("<style>").unwrap().1.split_once("</style>").unwrap().0;
+        let mut seen = std::collections::HashSet::new();
+        let twice: Vec<&str> = css.lines().filter(|l| l.starts_with('.')).filter_map(|l| l.split_once('{')).map(|(name, _)| name).filter(|name| !seen.insert(*name)).collect();
+        assert!(seen.len() > 50 && twice.is_empty(), "{} rules, styled twice: {twice:?}", seen.len());
+    }
+
     /// The layout page in four languages: every Chinese text it shows, of the page or of its script, has its line in
     /// `WORDS`, and the script writes Chinese only in '…' strings (which T and F look up), never in a template.
     #[test]
@@ -643,6 +825,21 @@ mod tests {
         let (words, code) = rest.split_once("\n};\n").unwrap();
         let keys: std::collections::HashSet<&str> =
             words.lines().filter_map(|l| l.strip_prefix("  '")).filter_map(|l| l.split_once("': [")).map(|(k, _)| k).collect();
+        // an apostrophe left bare ends its string there, and then none of the script runs (it did, 2026-12-24)
+        for line in words.lines() {
+            let mut quote = None;
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                match (quote, c) {
+                    (None, '/') => break, // a comment
+                    (None, '\'' | '"' | '`') => quote = Some(c),
+                    (None, c) => assert!(" []{}:,".contains(c), "a bare quote before {c:?}: {line}"),
+                    (Some(_), '\\') => _ = chars.next(),
+                    (Some(q), c) if c == q => quote = None,
+                    _ => {}
+                }
+            }
+        }
         let mut missing = Vec::new();
         // the page: text between tags and the titles, alt texts and labels
         let page = page.split("<!--").map(|p| p.split_once("-->").map_or(p, |(_, after)| after)).collect::<String>();
@@ -740,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn the_layout_page_is_served_and_only_it_may_save_a_layout() {
+    fn audit_pr9_2_the_layout_page_has_a_key_that_only_saves_a_layout() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         let long = |path: &str, body: &str| -> Option<Job> {
@@ -758,17 +955,21 @@ mod tests {
         let page = ask("GET /layout?key=x HTTP/1.1\r\n\r\n".into());
         assert!(page.starts_with("HTTP/1.1 200") && page.contains("text/html") && page.contains("阵容自定义"));
         assert!(ask("GET /layout.json HTTP/1.1\r\n\r\n".into()).ends_with("\r\n\r\n{\"ape\":true}"));
-        let post = |origin: &str| ask(format!("POST /layout.json HTTP/1.1\r\n{origin}{KEY_HEADER}: {}\r\nContent-Length: 2\r\n\r\n{{}}", key()));
-        // the page itself, under either name of this machine
-        assert!(post(&format!("Origin: http://127.0.0.1:{}\r\n", at.port())).ends_with("{\"saved\": {}}"));
-        assert!(post(&format!("Origin: http://localhost:{}\r\n", at.port())).ends_with("{\"saved\": {}}"));
+        let post = |origin: &str, k: &str| ask(format!("POST /layout.json HTTP/1.1\r\n{origin}{KEY_HEADER}: {k}\r\nContent-Length: 2\r\n\r\n{{}}"));
+        // the page itself, under either name of this machine, using its scoped layout key
+        assert!(post(&format!("Origin: http://127.0.0.1:{}\r\n", at.port()), layout_key()).ends_with("{\"saved\": {}}"));
+        assert!(post(&format!("Origin: http://localhost:{}\r\n", at.port()), layout_key()).ends_with("{\"saved\": {}}"));
+        // the master key is not accepted from the browser layout origin
+        assert!(post(&format!("Origin: http://127.0.0.1:{}\r\n", at.port()), key()).starts_with("HTTP/1.1 403"));
         // any other page, or a page on another port of this machine, may not
         for bad in ["Origin: https://evil.example\r\n".to_string(), "Origin: http://127.0.0.1:1\r\n".into(), String::new()] {
-            assert!(post(&bad).starts_with("HTTP/1.1 403"), "{bad}");
+            assert!(post(&bad, layout_key()).starts_with("HTTP/1.1 403"), "{bad}");
         }
-        // and the page's origin gets no other POST
-        let refresh = ask(format!("POST /refresh HTTP/1.1\r\nOrigin: http://127.0.0.1:{}\r\n\r\n", at.port()));
+        // and the layout key gets no other POST, even when spoofing the app's origin
+        let refresh = ask(format!("POST /refresh HTTP/1.1\r\nOrigin: http://tauri.localhost\r\n{KEY_HEADER}: {}\r\n\r\n", layout_key()));
         assert!(refresh.starts_with("HTTP/1.1 403"));
+        let refresh_browser = ask(format!("POST /refresh HTTP/1.1\r\nOrigin: http://127.0.0.1:{}\r\n{KEY_HEADER}: {}\r\n\r\n", at.port(), layout_key()));
+        assert!(refresh_browser.starts_with("HTTP/1.1 403"));
     }
 
     #[test]
@@ -864,6 +1065,14 @@ mod tests {
             conn.read_to_string(&mut reply).unwrap();
             reply
         };
+        let foreign = {
+            let mut conn = std::net::TcpStream::connect(at).unwrap();
+            conn.write_all(format!("POST /explain HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 1\r\n\r\n0", at.port()).as_bytes()).unwrap();
+            let mut reply = String::new();
+            conn.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        assert!(foreign.starts_with("HTTP/1.1 403"), "nobody else turns 胜率解读 off");
         assert!(post("Origin: https://evil.example\r\n").starts_with("HTTP/1.1 403"));
         assert!(post("Origin: http://tauri.localhost\r\n").starts_with("HTTP/1.1 403"));
         assert!(post(&format!("Origin: http://tauri.localhost\r\n{KEY_HEADER}: {}\r\n", key())).ends_with(r#"{"id":"F20261218-01020304"}"#));
@@ -1676,6 +1885,21 @@ mod tests {
         let cached2 = state.lock().unwrap().swings_cache.as_ref().unwrap().1.clone();
         assert!(Arc::ptr_eq(&cached1, &cached2));
 
+        // 胜率解读 moves on: the window is told, the swings are what they were.
+        {
+            let j = &mut state.lock().unwrap().joint;
+            (j.active, j.curve) = (true, vec![(130, 0, 0.5, 0.5), (135, 0, 0.66, 0.66)]);
+        }
+        http_get(at, "/swings", "Host: 127.0.0.1\r\n");
+        let cached2 = state.lock().unwrap().swings_cache.as_ref().unwrap().1.clone();
+        {
+            let j = &mut state.lock().unwrap().joint;
+            (j.rev, j.beside) = (j.rev + 1, j.beside + 1);
+        }
+        let (_, poll3) = http_get(at, "/poll", &format!("Host: 127.0.0.1\r\n{CURSOR_HEADER}: {cursor}\r\n"));
+        assert!(serde_json::from_str::<serde_json::Value>(&poll3).unwrap()["joint"]["active"] == true);
+        assert!(Arc::ptr_eq(&cached2, &state.lock().unwrap().swings_cache.as_ref().unwrap().1));
+
         // Bumping frames_gen refreshes the cached entry.
         {
             let mut s = state.lock().unwrap();
@@ -1931,7 +2155,7 @@ mod tests {
     }
 
     #[test]
-    fn model_status_reports_lib_id_and_edition() {
+    fn model_status_reports_lib_id() {
         let state = Arc::new(Mutex::new(Served::default()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
@@ -1941,7 +2165,224 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200"));
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["lib_id"], radar_joint::LIB_ID);
-        assert_eq!(v["linked_external"], radar_joint::LINKED_EXTERNAL);
-        assert!(v["edition"].is_string());
+        assert!(v["joint_ready"].is_boolean());
+    }
+
+    /// A head that came in pieces left its shortened timeout on the connection, and the body was cut off by it (408).
+    #[test]
+    fn a_slow_head_takes_no_time_from_its_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(KEEPALIVE_IDLE)).unwrap();
+        client.write_all(b"POST / HTTP/1.1\r\n").unwrap();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            client.write_all(b"Content-Length: 2\r\n\r\nab").unwrap();
+            client
+        });
+        assert!(matches!(read_head(&mut server, &mut Vec::new()), Head::Ok(..)));
+        assert_eq!(server.read_timeout().unwrap(), Some(KEEPALIVE_IDLE));
+        drop(sender.join().unwrap());
+    }
+
+    /// A program sending its head a byte at a time held the accept loop, and with it the app, for as long as it liked.
+    #[test]
+    fn audit_pr9_3_a_dripping_head_is_cut_off() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, || (), |_, _| None));
+        let mut slow = TcpStream::connect(at).unwrap();
+        slow.write_all(b"GET /model-status HTTP/1.1\r\nX: ").unwrap();
+        std::thread::spawn(move || {
+            while slow.write_all(b"a").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let mut conn = TcpStream::connect(at).unwrap();
+        conn.set_read_timeout(Some(HEAD_DEADLINE * 3)).unwrap();
+        conn.write_all(b"GET /model-status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut reply = [0u8; 12];
+        conn.read_exact(&mut reply).expect("the next request is still waiting behind the slow one");
+        assert_eq!(&reply, b"HTTP/1.1 200");
+    }
+
+    #[test]
+    fn audit_pr9_4_oversized_or_truncated_post_bodies_are_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let reached = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = reached.clone();
+        std::thread::spawn(move || {
+            http(
+                listener,
+                &Mutex::new(Served::default()),
+                |_| None,
+                || (),
+                move |path, body| {
+                    seen.lock().unwrap().push(format!("{path}:{body}"));
+                    Some(Box::new(|| r#"{"ok":true}"#.to_string()) as Job)
+                },
+            )
+        });
+        let send = |raw: &[u8]| {
+            let mut conn = TcpStream::connect(at).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            conn.write_all(raw).unwrap();
+            let _ = conn.shutdown(std::net::Shutdown::Write);
+            let mut reply = String::new();
+            let _ = conn.read_to_string(&mut reply);
+            reply
+        };
+        let too_big = format!(
+            "POST {LAYOUT} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://tauri.localhost\r\n{KEY_HEADER}: {}\r\nContent-Length: {}\r\n\r\n",
+            at.port(),
+            key(),
+            MAX_BODY + 1,
+        );
+        assert!(send(too_big.as_bytes()).starts_with("HTTP/1.1 413"));
+        let short = format!(
+            "POST {LAYOUT} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://tauri.localhost\r\n{KEY_HEADER}: {}\r\nContent-Length: 20\r\n\r\nabc",
+            at.port(),
+            key(),
+        );
+        assert!(send(short.as_bytes()).starts_with("HTTP/1.1 400"));
+        assert!(reached.lock().unwrap().is_empty(), "invalid POST body reached handler: {:?}", *reached.lock().unwrap());
+    }
+
+    #[test]
+    fn feedback_replies_get_routes_to_history_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let payload = r#"{"replies":[{"id":"F20261226-0123abcd","rev":1,"text":"已收到","replied_at_utc":"2026-12-26T02:00:00Z","orig_text":"原消息","unread":true}],"unread":1}"#;
+        std::thread::spawn(move || {
+            http(
+                listener,
+                &Mutex::new(Served::default()),
+                move |path| (path == FEEDBACK_REPLIES).then(|| payload.to_string()),
+                || (),
+                |_, _| None,
+            )
+        });
+
+        let (head, body) = http_get(at, FEEDBACK_REPLIES, "Host: 127.0.0.1\r\n");
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(head.contains("Content-Type: application/json"), "{head}");
+        assert_eq!(body, payload);
+
+        let (bad_head, bad_body) = http_get(at, FEEDBACK_REPLIES, "Host: evil.example:5174\r\n");
+        assert!(bad_head.starts_with("HTTP/1.1 403 Forbidden"), "{bad_head}");
+        assert!(bad_body.is_empty());
+    }
+
+    #[test]
+    fn layout_get_emits_etag_and_post_forwards_if_match_and_409() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let stored: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let stored_get = stored.clone();
+        let seen: Arc<Mutex<Vec<(Option<String>, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_post = seen.clone();
+        std::thread::spawn(move || {
+            http(
+                listener,
+                &Mutex::new(Served::default()),
+                move |path| (path == LAYOUT).then(|| stored_get.lock().unwrap().clone()).flatten(),
+                || (),
+                move |path, body| {
+                    let expected = layout_post_if_match(path)?;
+                    seen_post.lock().unwrap().push((expected.map(str::to_owned), body.to_string()));
+                    let conflict = expected.is_some_and(|t| t == "\"stale\"");
+                    Some(Box::new(move || {
+                        if conflict {
+                            r#"{"conflict":true,"error":"stale"}"#.to_string()
+                        } else {
+                            r#"{"ok":true}"#.to_string()
+                        }
+                    }) as Job)
+                },
+            )
+        });
+
+        // Absent layout.json -> 204 with ETag: "none"
+        let (h_empty, b_empty) = http_get(at, LAYOUT, "Host: 127.0.0.1\r\n");
+        assert!(h_empty.starts_with("HTTP/1.1 204 No Content"), "{h_empty}");
+        assert_eq!(h_empty.lines().find_map(|l| l.strip_prefix("ETag: ")), Some(LAYOUT_NONE_ETAG), "{h_empty}");
+        assert!(b_empty.is_empty());
+
+        // Present layout.json -> 200 with content-derived ETag
+        let payload = r#"{"ape":true}"#;
+        *stored.lock().unwrap() = Some(payload.to_string());
+        let (h_get, b_get) = http_get(at, LAYOUT, "Host: 127.0.0.1\r\n");
+        let want_etag = layout_etag(payload.as_bytes());
+        assert!(h_get.starts_with("HTTP/1.1 200 OK"), "{h_get}");
+        assert_eq!(h_get.lines().find_map(|l| l.strip_prefix("ETag: ")), Some(want_etag.as_str()), "{h_get}");
+        assert_eq!(b_get, payload);
+
+        let post = |path: &str, extra: &str, body: &str| {
+            let mut conn = TcpStream::connect(at).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            conn.write_all(
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nOrigin: http://127.0.0.1:{p}\r\n{KEY_HEADER}: {k}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+                    body.len(),
+                    p = at.port(),
+                    k = layout_key(),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut reply = String::new();
+            conn.read_to_string(&mut reply).unwrap();
+            reply
+        };
+
+        // Legacy POST without If-Match
+        let r_plain = post(LAYOUT, "", r#"{"ape":false}"#);
+        assert!(r_plain.starts_with("HTTP/1.1 200 OK"), "{r_plain}");
+
+        // Matching If-Match forwarded intact
+        let r_match = post(LAYOUT, &format!("If-Match: {want_etag}\r\n"), r#"{"ape":true}"#);
+        assert!(r_match.starts_with("HTTP/1.1 200 OK"), "{r_match}");
+
+        // Stale If-Match -> 409 Conflict with JSON conflict body
+        let r_conflict = post(LAYOUT, "If-Match: \"stale\"\r\n", r#"{"ape":false}"#);
+        assert!(r_conflict.starts_with("HTTP/1.1 409 Conflict"), "{r_conflict}");
+        assert!(r_conflict.ends_with(r#"{"conflict":true,"error":"stale"}"#), "{r_conflict}");
+
+        // Duplicate If-Match header -> 400 Bad Request, never reaches handler
+        let r_dup = post(LAYOUT, "If-Match: \"a\"\r\nIf-Match: \"b\"\r\n", r#"{"ape":false}"#);
+        assert!(r_dup.starts_with("HTTP/1.1 400 Bad Request"), "{r_dup}");
+
+        // Query-injected ?if-match= on the request line must not bypass header handling even with app origin + master key
+        let r_inject = {
+            let mut conn = TcpStream::connect(at).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let body = r#"{"ape":false}"#;
+            conn.write_all(
+                format!(
+                    "POST {LAYOUT_IF_MATCH_PREFIX}\"x\" HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nOrigin: http://tauri.localhost\r\n{KEY_HEADER}: {k}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len(),
+                    p = at.port(),
+                    k = key(),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut reply = String::new();
+            conn.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        assert!(r_inject.starts_with("HTTP/1.1 404 Not Found"), "{r_inject}");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (None, r#"{"ape":false}"#.to_string()),
+                (Some(want_etag), r#"{"ape":true}"#.to_string()),
+                (Some("\"stale\"".to_string()), r#"{"ape":false}"#.to_string()),
+            ]
+        );
     }
 }

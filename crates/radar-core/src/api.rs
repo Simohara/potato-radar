@@ -473,14 +473,18 @@ impl Http {
         let _slot = self.slots.acquire().await.expect("semaphore closed");
         self.pace().await;
         self.started.fetch_add(1, Ordering::Relaxed);
-        let Received { response, whole, _flight, _hedge } = self.get(url, &[], 0).await?;
+        let Received { mut response, whole, _flight, _hedge } = self.get(url, &[], 0).await?;
         if !response.status().is_success() {
             return Err(anyhow!("{url} 返回 HTTP {}", response.status().as_u16()));
         }
-        Ok(match whole {
-            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            None => response.text().await?,
-        })
+        let bytes = match whole {
+            Some(bytes) => bytes,
+            None => body(&mut response).await?,
+        };
+        if bytes.len() > MAX_BODY {
+            return Err(anyhow!("{url} 响应过大"));
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// WG/vortex style: body must be `{"status":"ok", ...}`.
@@ -653,6 +657,25 @@ mod tests {
         assert!(!err.retry);
         assert_eq!(http.started(), 1);
         assert_eq!(http.stats().in_flight, 0);
+    }
+
+    /// ShipTool's page and scripts come as text: capped as the stats are.
+    #[tokio::test]
+    async fn audit_pr9_5_oversized_text_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", MAX_BODY + 1).unwrap();
+            stream.write_all(&vec![b' '; MAX_BODY + 1]).unwrap();
+        });
+        let mut http = Http::new(ApiConfig::default()).unwrap();
+        http.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        http.proxy_matcher = no_proxy_matcher();
+        let err = http.text(&url).await.unwrap_err();
+        server.join().unwrap();
+        assert!(err.to_string().contains("响应过大"), "{err}");
     }
 
     /// A host the direct connection cannot reach is asked through the system proxy, then always so. (The first try is

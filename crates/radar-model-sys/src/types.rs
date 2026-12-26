@@ -25,6 +25,7 @@ wire!(Snap { 0, 1, 2, 3, 4, 5 });
 /// (account, team, ship type, max health).
 pub type RosterRow = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
 
+/// One battle as the decoder has it.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
 pub struct Record {
@@ -39,6 +40,7 @@ pub struct Record {
 }
 wire!(Record { file, players, win, hold, kill, lose, n_deaths, snaps });
 
+/// A ship's state in one snapshot.
 #[derive(Clone, Copy, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(Debug))]
 pub struct RichShip {
@@ -53,8 +55,7 @@ pub struct RichShip {
 }
 wire!(RichShip { alive, health, regen_limit, regen_used, burning, speed, max_speed, pos });
 
-/// One player as the models see them. `vals` holds score, pr, wr, ship_wr, ship_dmg, log_battles, ship_log_battles,
-/// ship_frags, avg_tier, band_wr, solo_wr, div_wr, ship_str, ship_std; None = unknown (hidden profile, bot, new ship).
+/// One player as he is handed over. In `vals` None = unknown (hidden profile, bot, new ship).
 #[derive(Clone, Default)]
 #[cfg_attr(feature = "serde", derive(Debug, Deserialize))]
 pub struct Token {
@@ -65,8 +66,8 @@ pub struct Token {
     pub bot: f64,
     pub hidden: f64,
     pub afk: f64,
-    /// In a division in this battle: read by his division win rate instead of the solo one. The arena file does not
-    /// say; `set_divisions` fills it in once the roster of the battle's stream is read.
+    /// In a division in this battle. The arena file does not say; `set_divisions` fills it in once the roster of the
+    /// battle's stream is read.
     #[cfg_attr(feature = "serde", serde(default))]
     pub in_div: f64,
     #[cfg_attr(feature = "serde", serde(flatten))]
@@ -86,7 +87,7 @@ impl Token {
 pub struct DueSeat {
     /// Damage a whole battle is worth of him.
     pub whole: f64,
-    /// His damage ratio on the ship, floored; 1 when his stats are hidden or missing: the server average.
+    /// His damage ratio on the ship; 1 when it is not known.
     pub ratio: f64,
     pub class: String,
     pub tier: i64,
@@ -96,11 +97,13 @@ wire!(DueSeat { whole, ratio, class, tier, ally });
 
 /// `[battle seconds, damage dealt to the enemy by the records, damage taken from him, health (-1 never seen), fires
 /// pinned, enemies sunk, damage credited for sinkings (`Decoder::credit`)]`, each per roster entry and as the client was
+/// told, then `Decoder::named` of team 0 and of team 1.
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
 pub struct Sample(pub i64, pub Vec<i64>, pub Vec<i64>, pub Vec<i64>, pub Vec<i64>, pub Vec<i64>, pub Vec<i64>, pub [Option<f64>; 2]);
 wire!(Sample { 0, 1, 2, 3, 4, 5, 6, 7 });
 
+/// What the alerts know of a player.
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(Debug, Deserialize))]
 pub struct Who {
@@ -194,8 +197,7 @@ pub struct Own {
     pub even: f64,
     /// Damage that brings it to three to one (user, 2026-12-17: "打多少能稳赢75%胜率").
     pub sure: f64,
-    /// The user's spotting and potential damage so far, as the damage worth the same base experience; spotting only
-    /// for a destroyer, submarine or carrier (user, 2026-12-17: "区分（dd/ss/cv的视野分）和bb与ca的正常分数").
+    /// The user's spotting and potential damage so far, as damage.
     pub credit: f64,
 }
 wire!(Own { with, without, target, dealt, division, even, sure, credit });
@@ -212,7 +214,7 @@ pub struct ShipWeight {
     pub seen: bool,
     /// Change in the user's win probability if it sank now: negative for allies, positive for enemies.
     pub dp: f64,
-    /// `dp` per full health bar of damage (share floored at 10%).
+    /// `dp` per full health bar of damage.
     pub per_bar: f64,
 }
 wire!(ShipWeight { account, ally, ship, hp, seen, dp, per_bar });
@@ -295,6 +297,7 @@ pub struct ClanInfo {
 }
 wire!(ClanInfo { clan_id, tag, league, division, public_rating, max_league, max_division, max_public_rating });
 
+/// Ship specs from `resources/ship_specs.json`.
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(Debug, Deserialize))]
 pub struct ShipSpec {
@@ -317,7 +320,7 @@ impl Default for ShipSpec {
     }
 }
 
-/// 90-minute returning-player momentum per account (`s90_n`, `s90_wr`, `s90_dmg`).
+/// What an account did in its latest battles with the user (`seat::Session`).
 #[derive(Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
 pub struct SessionStat {
@@ -328,11 +331,11 @@ pub struct SessionStat {
 wire!(SessionStat { n, wr, dmg });
 
 impl SessionStat {
-    /// No battle with the user in the window.
+    /// No such battle.
     pub const NONE: Self = Self { n: 0, wr: 0.5, dmg: 0.0 };
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
 pub struct Hyper {
     pub gamma: f64,
@@ -343,13 +346,7 @@ pub struct Hyper {
 }
 wire!(Hyper { gamma, lam0, lam_c, lam_m, k_usual });
 
-impl Default for Hyper {
-    fn default() -> Self {
-        Self { gamma: 0.985, lam0: 10.0, lam_c: 12.0, lam_m: 12.0, k_usual: 10.0 }
-    }
-}
-
-/// overall, by class and solo / division, plus what he usually deals by 300 s per class.
+/// they are, never worked with here.
 #[derive(Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
@@ -389,7 +386,9 @@ impl Adapter {
 #[cfg_attr(feature = "serde", derive(Debug, Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct Personal {
+    /// Of the pre-battle model.
     pub pre: Adapter,
+    /// Of the minute-5 model.
     pub m5: Adapter,
 }
 wire!(Personal { pre, m5 });
@@ -447,7 +446,7 @@ pub struct DueOut {
     pub due: f64,
     /// Settled only.
     pub due_xp: Option<f64>,
-    /// Dealt over due (settled: damage and experience averaged), padded while the battle runs.
+    /// How much of it he has done.
     pub ratio: f64,
 }
 wire!(DueOut { due, due_xp, ratio });
@@ -470,7 +469,7 @@ pub struct FramePlayer {
 }
 wire!(FramePlayer { id, account, team, division, ship, max_hp, vehicle, name, sunk, credit });
 
-/// One snapshot of the stream as the rich minute-5 features read it.
+/// One snapshot of the stream up to minute 5.
 #[derive(Clone, Default)]
 pub struct RichSnap {
     pub stage: Option<i64>,
@@ -551,7 +550,8 @@ pub struct FrameOut {
     pub risk: Option<Risk>,
     /// None until the roster is in.
     pub own: Option<Own>,
-    /// (blame mark, (due by now, dealt over due)).
+    /// (blame mark, (due by now, how much of it is dealt)).
+    #[allow(clippy::type_complexity)]
     pub players: Vec<(Option<[f64; 2]>, Option<(f64, f64)>)>,
     pub ship_weights: Vec<ShipWeight>,
     pub zone_weights: Vec<ZoneWeight>,
@@ -562,6 +562,8 @@ pub struct FrameOut {
 }
 wire!(FrameOut { p, risk, own, players, ship_weights, zone_weights, m5_done, events, pulls });
 
+/// What one player, or a whole division, is worth to his own side before the battle (user, 2026-12-16:
+/// "车队里的核心位置（胜率影响最大的那个）").
 #[derive(Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Debug))]
 pub struct Pull {
@@ -591,6 +593,7 @@ pub struct SeatPlayer {
     pub overall: Option<(u64, Option<f64>, Option<f64>)>,
     pub score: Option<f64>,
     /// (battles, win rate, damage ratio, frags ratio), the last three adjusted.
+    #[allow(clippy::type_complexity)]
     pub ship_stats: Option<(u64, Option<f64>, Option<f64>, Option<f64>)>,
     /// The padded account win rate, and the skill level (`rating::level`), when the account's wins are known.
     pub wr: Option<f64>,
@@ -654,6 +657,7 @@ pub struct LearnIn {
 }
 wire!(LearnIn { view, roster, my_team, account, m5 });
 
+/// What `op::LEARN` made of the battle, for `StepIn`.
 #[derive(Clone, Default)]
 pub struct LearnOut {
     pub cls: String,

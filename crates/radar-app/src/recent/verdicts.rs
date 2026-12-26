@@ -24,27 +24,34 @@ impl Tone {
 }
 
 /// A battle's verdict key: its label and tone.
-pub(super) const BATTLE: [(&str, &str, Tone); 24] = [
+pub(super) const BATTLE: [(&str, &str, Tone); 31] = [
     ("miracle", "绝境翻盘", Tone::StrongWin),
     ("turned", "力挽狂澜", Tone::StrongWin),
     ("hard_carry", "海王附体", Tone::StrongWin),
+    ("underdog_carry", "以下克上", Tone::StrongWin),
     ("carry", "带飞局", Tone::StrongWin),
-    ("sudden_win", "躺赢局", Tone::Win),
+    ("sudden_win", "暴毙躺赢", Tone::Win),
     ("steamroll", "平推局", Tone::Win),
+    ("underdog_feast", "越级吃肉", Tone::Win),
+    ("top_bully", "班长炸鱼", Tone::Win),
     ("feast", "吃肉局", Tone::Win),
-    ("carried", "被带赢", Tone::Win),
+    ("carried", "抱大腿", Tone::Win),
     ("easy", "顺风局", Tone::Win),
-    ("win", "稳稳拿下", Tone::Win),
+    ("win", "拿下了", Tone::Win),
     ("thrown", "优势翻车", Tone::Loss),
+    ("underdog_tried", "壮丁尽力", Tone::Loss),
     ("tried", "带不动", Tone::Loss),
-    ("instant", "暴毙局", Tone::StrongLoss),
+    ("top_fail", "白当班长", Tone::StrongLoss),
+    ("instant", "开局暴毙", Tone::StrongLoss),
     ("sudden", "猝死局", Tone::StrongLoss),
     ("blame", "背锅局", Tone::StrongLoss),
     ("steamrolled", "被速通", Tone::Loss),
-    ("collapse", "速崩局", Tone::Loss),
+    ("collapse", "梦幻开局", Tone::Loss),
+    ("underdog_jail", "壮丁坐牢", Tone::Loss),
+    ("fed_rigged", "毫无体验", Tone::Loss),
     ("fed", "逛街局", Tone::StrongLoss),
     ("rigged", "制裁局", Tone::Loss),
-    ("dmg_loss", "高伤白打", Tone::Loss),
+    ("dmg_loss", "打白工", Tone::Loss),
     ("helpless", "纯坐牢", Tone::Loss),
     ("close", "惜败局", Tone::Loss),
     ("loss", "没打过", Tone::StrongLoss),
@@ -90,6 +97,16 @@ pub fn day_tip(key: &str) -> String {
     format!("这段时间{}", DAY.iter().find(|d| d.0 == key).map_or("", |d| d.2))
 }
 
+fn room_context(room: Option<TierRoom>) -> Option<String> {
+    let r = room?;
+    match r.role() {
+        TierRole::Pulled | TierRole::BigBottom => Some(format!("{} 级进 {} 级房", tier(r.my), tier(r.top))),
+        TierRole::SmallBottom if r.is_supership_room() => Some(format!("{} 级进 ★ 房", tier(r.my))),
+        TierRole::BigTop => Some("大班长局".into()),
+        _ => None,
+    }
+}
+
 /// Why a battle got its verdict: the condition that fired, with its own numbers.
 pub fn reason(b: &Brief) -> String {
     let x = |v: Option<f64>| format!("{:.1}", v.unwrap_or(0.0));
@@ -99,35 +116,71 @@ pub fn reason(b: &Brief) -> String {
     let bottom_n = b.team_n.map_or(4, |n| radar_core::recent::verdict::bottom_count(&b.mode, n as usize));
     let pair = |p: Option<[u32; 2]>, i: usize| p.map_or("–".into(), |p| p[i].to_string());
     let (rank, life) = (b.rank, mmss(b.life));
-    match b.v.as_str() {
+    let ctx = room_context(b.room);
+    let room_or = |fallback: &str| ctx.clone().unwrap_or_else(|| fallback.to_string());
+    let mut text = match b.v.as_str() {
         "miracle" => format!("赢了，4 分钟后胜率最低到 {}，绝境翻盘。", pc(b.pmin)),
         "turned" => format!("赢了，胜率曾跌到 {}，裸经验第 {rank} 硬扛回来。", pc(b.pmin)),
         // user, 2026-12-16: "才区区-46%"
         "hard_carry" => format!("赢了，分房优劣才区区 {}，你经验全队第一硬C下来。", lean(b.wo)),
+        "underdog_carry" => format!("赢了，{}，伤害打到同船平均 {} 倍、裸经验全队第一，硬生生以下克上。", room_or("壮丁房"), x(b.dr)),
         "carry" => "赢了，全队经验拿第一。".into(),
         "sudden_win" => format!("赢了，你 {life} 就沉，躺的。"),
         "steamroll" => format!("赢了，{} 速推，剩 {} 比 {}。", at(b.duration), pair(b.left, 0), pair(b.left, 1)),
+        "underdog_feast" if rank <= 3 && b.dr.is_some_and(|d| d >= 1.0) => format!("赢了，{}，伤害同船平均 {} 倍，队内经验打到第 {rank}。", room_or("壮丁房"), x(b.dr)),
+        "underdog_feast" if b.dr.is_some_and(|d| d >= 1.25) => format!("赢了，{}，伤害打到同船平均 {} 倍。", room_or("壮丁房"), x(b.dr)),
+        "underdog_feast" => format!("赢了，{}，带走 {} 条船。", room_or("壮丁房"), b.kills),
+        "top_bully" if b.dr.is_some_and(|d| d >= 1.5) => format!("赢了，{}，伤害打到同船平均 {} 倍，带走 {} 条船。", room_or("大班长局"), x(b.dr), b.kills),
+        "top_bully" => format!("赢了，{}，带走 {} 条船。", room_or("大班长局"), b.kills),
         "feast" if rank <= 3 => format!("赢了，队内经验打到第 {rank}。"),
         "feast" if b.dr.is_some_and(|d| d >= 1.5) => format!("赢了，伤害打到同船平均 {} 倍。", x(b.dr)),
         "feast" => format!("赢了，带走 {} 条船。", b.kills),
         "carried" if last => match bottom_n {
-            2 => format!("赢了，裸经验排第 {rank}（倒数两名），躺赢。"),
-            4 => format!("赢了，裸经验排第 {rank}（倒数四名），躺赢。"),
-            n => format!("赢了，裸经验排第 {rank}（倒数 {n} 名），躺赢。"),
+            2 => format!("赢了，裸经验排第 {rank}（倒数两名），全靠队友带。"),
+            4 => format!("赢了，裸经验排第 {rank}（倒数四名），全靠队友带。"),
+            n => format!("赢了，裸经验排第 {rank}（倒数 {n} 名），全靠队友带。"),
         },
         "carried" if b.dr.is_some() => format!("赢了，但伤害才同船平均 {} 倍。", x(b.dr)),
-        "carried" => "赢了，躺赢。".into(),
+        "carried" => "赢了，全靠队友带。".into(),
         "easy" if b.wo.is_some_and(|w| w >= 0.7) => format!("赢了，分房优劣 {}，开局就顺风。", lean(b.wo)),
         "easy" => format!("赢了，4 分钟后胜率一直没低于 {}。", pc(b.pmin)),
         "win" => "赢了，正常发挥。".into(),
         "thrown" => format!("输了，胜率到过 {}，翻车了。", pc(b.pmax)),
+        "underdog_tried" => format!("输了，{}，伤害打到同船平均 {} 倍，经验排第 {rank} 尽力了。", room_or("壮丁房"), x(b.dr)),
         "tried" => format!("输了，经验排第 {rank} 尽力了。"),
+        "top_fail" if b.life <= 240.0 && !b.alive => format!("输了，{}，才 {life} 就白给了，拿着班长船先回港。", room_or("大班长局")),
+        "top_fail" if b.dr.is_some_and(|d| d < 0.65) => format!("输了，{}，伤害才同船平均 {} 倍，白当班长了。", room_or("大班长局"), x(b.dr)),
+        "top_fail" => format!("输了，{}，这局白当班长还背了锅。", room_or("大班长局")),
         "instant" => format!("输了，才 {life} 就白给了。"),
         "sudden" if b.dr.is_some() => format!("输了，{life} 就白给了，伤害仅同船场均 {} 倍。", x(b.dr)),
         "sudden" => format!("输了，{life} 就白给了。"),
         "blame" => "输了，这局背了战犯，比同水平沉得早很多、没打出作用。".into(),
         "steamrolled" => format!("输了，{} 速崩，剩 {} 比 {}。", at(b.duration), pair(b.left, 0), pair(b.left, 1)),
         "collapse" => format!("输了，前 7 分钟我方沉了 {} 条，敌方只沉 {} 条。", pair(b.lost7, 0), pair(b.lost7, 1)),
+        "underdog_jail" => {
+            let room_txt = room_or("壮丁房");
+            if let Some(sp) = b.spared {
+                if sp.by > 0 && sp.potential > 0.0 {
+                    format!("输了，{room_txt}，{life} 遭 {} 船集火，潜在 {} 后早沉，不算背锅。", sp.by, crate::battle::wan(Some(sp.potential)))
+                } else if sp.by > 0 {
+                    format!("输了，{room_txt}，{life} 遭 {} 船集火早沉，不算背锅。", sp.by)
+                } else {
+                    format!("输了，{room_txt}，{life} 抗压潜在 {} 后早沉，不算背锅。", crate::battle::wan(Some(sp.potential)))
+                }
+            } else if b.wo.is_some_and(|w| w <= 0.30) {
+                format!("输了，{room_txt}，分房优劣 {}，双重坐牢。", lean(b.wo))
+            } else if !b.alive && b.life <= 360.0 {
+                format!("输了，{room_txt}，{life} 被高级船送走，小船难扛。")
+            } else if last {
+                format!("输了，{room_txt}，队内经验排第 {rank}（倒数 {bottom_n} 名）。")
+            } else if b.dr.is_some() {
+                format!("输了，{room_txt}，伤害才打到同船平均 {} 倍。", x(b.dr))
+            } else {
+                format!("输了，{room_txt}，小船纯坐牢。")
+            }
+        }
+        "fed_rigged" if last => format!("输了，分房优劣 {}，队内经验第 {rank}（倒数 {bottom_n} 名）。", lean(b.wo)),
+        "fed_rigged" => format!("输了，分房优劣 {}，伤害 {}，不到同船平均一半。", lean(b.wo), sp(Some(b.damage))),
         "fed" if last => match bottom_n {
             2 => format!("输了，队内经验排第 {rank}，掉到倒数两名了。"),
             4 => format!("输了，队内经验排第 {rank}，掉到倒数四名了。"),
@@ -142,7 +195,16 @@ pub fn reason(b: &Brief) -> String {
         "loss" => "输了，正常一局。".into(),
         "draw" => "平局。".into(),
         _ => String::new(),
+    };
+    if !matches!(b.v.as_str(), "underdog_carry" | "underdog_feast" | "top_bully" | "underdog_tried" | "top_fail" | "underdog_jail" | "draw" | "")
+        && let Some(prefix) = ctx
+    {
+        text = format!("{prefix}，{text}");
     }
+    if b.room.is_some_and(|r| r.is_big_top()) && b.dr.is_some_and(|d| d >= 1.3) && b.rank > 2 && b.v != "top_fail" {
+        text.push_str("（班长打低级船吃经验惩罚，裸经验会偏低）");
+    }
+    text
 }
 
 /// Text with some of it bold: (text, bold).
@@ -168,6 +230,29 @@ pub fn say(c: &Card) -> Runs {
             r.push(t(&format!("{line}。")));
         }
         r.extend(due_line(l));
+    }
+    let with_room: Vec<&Brief> = c.rows.iter().filter(|row| !row.is_draw() && row.room.is_some()).collect();
+    let n = with_room.len();
+    let big_bottom = with_room.iter().filter(|row| row.room.is_some_and(|rm| rm.is_underdog())).count();
+    let big_top = with_room.iter().filter(|row| row.room.is_some_and(|rm| rm.is_big_top())).count();
+    if big_bottom > 0 && big_top > 0 {
+        r.extend([t("跨级分房：大壮丁 "), b(big_bottom), t("/"), b(n), t(" 局、大班长 "), b(big_top), t(" 局。")]);
+    } else if big_bottom > 0 {
+        r.extend([t("跨级分房：大壮丁 "), b(big_bottom), t("/"), b(n), t(" 局。")]);
+    } else if big_top > 0 {
+        r.extend([t("跨级分房：大班长 "), b(big_top), t("/"), b(n), t(" 局。")]);
+    }
+    if n >= 3 && (big_bottom > 0 || big_top > 0) {
+        let against = c.lean.and_then(|l| l.cell).is_some_and(|cell| cell[0] >= 2 && cell[1] <= 2);
+        if big_bottom * 2 >= n && against {
+            r.push(t("又被抓壮丁又分菜队友，今天双重坐牢。"));
+        } else if big_bottom * 2 >= n && !lost_more(c) {
+            r.push(t("天天进壮丁房还能正胜率，硬骨头。"));
+        } else if big_top * 5 >= n * 2 && c.total.win < 45.0 {
+            r.push(t("把把当班长都能输，今天真怪不了 WG 了。"));
+        } else if big_top * 5 >= n * 2 && c.total.win >= 65.0 {
+            r.push(t("班长位拿到手软，今天纯属降维打击。"));
+        }
     }
     r
 }

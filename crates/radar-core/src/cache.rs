@@ -1131,12 +1131,12 @@ mod tests {
     fn non_cw_wg_cross_server_cache_keys_by_real_realm() {
         let mut cache = PlayerCache::load(None);
         let arena = crate::arena::parse_arena_bytes(
-            br#"{"matchGroup":"cooperative","vehicles":[{"name":"_Saki","shipId":1,"relation":0,"id":10},{"name":"EuMate","shipId":2,"relation":1,"id":11}]}"#,
+            br#"{"matchGroup":"cooperative","vehicles":[{"name":"Sample_901","shipId":1,"relation":0,"id":10},{"name":"EuMate","shipId":2,"relation":1,"id":11}]}"#,
         )
         .unwrap();
         let ids = HashMap::from([
-            ("_Saki".to_string(), crate::live::replay::RosterAccount { human: Some(2_007_854_337), has_bot: false }),
-            ("EuMate".to_string(), crate::live::replay::RosterAccount { human: Some(749_059_438), has_bot: false }),
+            ("Sample_901".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_901), has_bot: false }),
+            ("EuMate".to_string(), crate::live::replay::RosterAccount { human: Some(500_000_902), has_bot: false }),
         ]);
         let opts = Options::default();
         let plan = cache.roster_plan(Region::Asia, &arena, opts, &ids);
@@ -1159,7 +1159,7 @@ mod tests {
         assert_eq!(hit.players[1].overall.battles, 200);
 
         let same_name_asia = HashMap::from([
-            ("_Saki".to_string(), crate::live::replay::RosterAccount { human: Some(2_007_854_337), has_bot: false }),
+            ("Sample_901".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_901), has_bot: false }),
             ("EuMate".to_string(), crate::live::replay::RosterAccount { human: Some(2_000_000_099), has_bot: false }),
         ]);
         let miss = cache.roster_plan(Region::Asia, &arena, opts, &same_name_asia);

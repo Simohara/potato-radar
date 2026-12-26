@@ -902,5 +902,531 @@ pub fn same(jsonl: &[u8], unpacked: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Selective extraction mode for `extract_mode` (avoids expanding high-density channels unless requested).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtractMode {
+    /// Identical to `unpack`: full head (including reconstructed `obs_cols`) and every frame.
+    Full,
+    /// Head stripped of high-density `research.observations` / `research.inputs`, plus every frame.
+    Legacy,
+    /// Only the stripped head line (battle, seats, lightweight metadata), skipping `obs_cols` and frames.
+    HeadOnly,
+    /// High-density research payload only (full `research` with `obs_cols` reconstructed + final `research_labels`),
+    /// skipping all repetitive per-second `live` frames.
+    ObsOnly,
+}
+
+/// Compact per-battle summary extracted directly from columnar `PRLOG1`/`PRLOG2` streams without reconstructing JSONL.
+#[derive(Clone, Debug, Serialize)]
+pub struct FastSummary {
+    pub format: &'static str,
+    pub has_obs_cols: bool,
+    pub obs_cols_bytes: usize,
+    pub head_stripped_bytes: usize,
+    pub frames: usize,
+    pub has_legacy_places: bool,
+    pub duration_sec: Option<i64>,
+    pub my_team: Option<i64>,
+    pub has_settled: bool,
+    pub pre: Option<f64>,
+    pub with: Option<f64>,
+    pub without: Option<f64>,
+    pub margin: Option<f64>,
+    pub p5: Option<f64>,
+    pub p8: Option<f64>,
+    pub p10: Option<f64>,
+    pub p12: Option<f64>,
+    pub last_p: Option<f64>,
+    pub last_score: Option<[i64; 2]>,
+    pub first_1000_sec: Option<i64>,
+    pub first_1000_team: Option<u8>,
+    pub first_0_sec: Option<i64>,
+    pub first_0_team: Option<u8>,
+    pub native_result: Option<String>,
+    pub native_result_source: Option<String>,
+    pub arena_id: Option<String>,
+    pub game_version: Option<String>,
+    pub start_utc: Option<i64>,
+    pub scenario: Option<String>,
+    pub winner_team: Option<i64>,
+}
+
+/// Output of `inspect_fast`: compact frame summary plus the raw head bytes (`head_stripped` for PRLOG2, `head` for PRLOG1).
+pub struct FastInspect {
+    pub summary: FastSummary,
+    pub head_stripped: Vec<u8>,
+}
+
+fn split_raw_chunks(raw: &[u8]) -> Result<(Format, &[u8], &[u8], &[u8])> {
+    let (format, mut rest) = if let Some(after) = raw.strip_prefix(MAGIC) {
+        (Format::V1, after)
+    } else if let Some(after) = raw.strip_prefix(MAGIC_V2) {
+        (Format::V2, after)
+    } else {
+        bail!("不是压缩的日志");
+    };
+    let mut take_chunk = || -> Result<&[u8]> {
+        let (len, after) = rest.split_first_chunk::<4>().context("压缩的日志不完整")?;
+        let len = u32::from_le_bytes(*len) as usize;
+        ensure!(after.len() >= len, "压缩的日志不完整");
+        let (chunk, after) = after.split_at(len);
+        rest = after;
+        Ok(chunk)
+    };
+    let head_part = take_chunk()?;
+    ensure!(head_part.len() <= MAX_HEAD, "压缩的日志太大");
+    let obs_cols = if format == Format::V2 { take_chunk()? } else { &[][..] };
+    Ok((format, head_part, obs_cols, rest))
+}
+
+fn decode_columns(frames_rest: &[u8]) -> Result<(Meta, Vec<u8>, Vec<i64>)> {
+    let mut rest = frames_rest;
+    let mut chunk = || {
+        let (len, after) = rest.split_first_chunk::<4>().context("压缩的日志不完整")?;
+        let len = u32::from_le_bytes(*len) as usize;
+        ensure!(after.len() >= len, "压缩的日志不完整");
+        let (chunk, after) = after.split_at(len);
+        rest = after;
+        Ok(chunk)
+    };
+    let (meta_bytes, mut runs) = (chunk()?, chunk()?);
+    let meta: Meta = serde_json::from_slice(meta_bytes)?;
+    let (columns, frames) = (meta.paths.len(), meta.frames);
+    let cells = columns.checked_mul(frames).filter(|n| *n <= MAX_CELLS).context("压缩的日志坏了")?;
+    ensure!(meta.scales.len() == columns, "压缩的日志坏了");
+    let (mut kinds, mut values) = (Vec::with_capacity(cells), Vec::with_capacity(cells));
+    while let Some((kind, after)) = runs.split_first() {
+        runs = after;
+        let extra = read_varint(&mut runs)?;
+        ensure!(*kind <= DERIVED && extra < (cells - kinds.len()) as u64, "压缩的日志坏了");
+        kinds.resize(kinds.len() + extra as usize + 1, *kind);
+    }
+    while !rest.is_empty() {
+        let zigzag = read_varint(&mut rest)?;
+        let extra = if zigzag == 0 { read_varint(&mut rest)? } else { 0 };
+        ensure!(extra < (cells - values.len()) as u64, "压缩的日志坏了");
+        values.resize(values.len() + extra as usize + 1, (zigzag >> 1) as i64 ^ -((zigzag & 1) as i64));
+    }
+    ensure!(kinds.len() == cells && values.len() == cells, "压缩的日志坏了");
+    Ok((meta, kinds, values))
+}
+
+fn prefix_sum_col(values: &mut [i64], col: usize, frames: usize) {
+    let start = col * frames;
+    let mut last = 0i64;
+    for v in &mut values[start..start + frames] {
+        last = last.wrapping_add(*v);
+        *v = last;
+    }
+}
+
+fn cell_f64(kinds: &[u8], values: &[i64], scales: &[i64], col: usize, frames: usize, t: usize) -> Option<f64> {
+    let i = col * frames + t;
+    match kinds[i] {
+        SCALED => Some(back(values[i], scales[col])),
+        FLOAT => Some(f64::from_bits(values[i] as u64)),
+        INT => Some(values[i] as f64),
+        COARSE => Some(values[i].wrapping_mul(-scales[col]) as f64),
+        _ => None,
+    }
+}
+
+fn cell_i64(kinds: &[u8], values: &[i64], scales: &[i64], col: usize, frames: usize, t: usize) -> Option<i64> {
+    let i = col * frames + t;
+    match kinds[i] {
+        INT => Some(values[i]),
+        COARSE => Some(values[i].wrapping_mul(-scales[col])),
+        SCALED => Some(back(values[i], scales[col]).round() as i64),
+        FLOAT => Some(f64::from_bits(values[i] as u64).round() as i64),
+        _ => None,
+    }
+}
+
+fn cell_word<'a>(kinds: &[u8], values: &[i64], words: &'a [Value], col: usize, frames: usize, t: usize) -> Option<&'a Value> {
+    let i = col * frames + t;
+    if kinds[i] == WORD {
+        usize::try_from(values[i]).ok().and_then(|idx| words.get(idx))
+    } else {
+        None
+    }
+}
+
+fn path_eq(path: &[Value], want: &[&str]) -> bool {
+    path.len() == want.len() && path.iter().zip(want).all(|(v, w)| v.as_str() == Some(*w))
+}
+
+/// Fast columnar inspection: skips `obs_cols` reconstruction and only scans scalar summary columns.
+pub fn inspect_fast(packed: &[u8]) -> Result<FastInspect> {
+    let raw = inflate(packed)?;
+    let (format, head_part, obs_cols, frames_rest) = split_raw_chunks(&raw)?;
+    let (meta, kinds, mut values) = decode_columns(frames_rest)?;
+    let frames = meta.frames;
+
+    let mut col_sec = None;
+    let mut col_p = None;
+    let mut col_my_team = None;
+    let mut col_with = None;
+    let mut col_without = None;
+    let mut col_margin = None;
+    let mut col_s0 = None;
+    let mut col_s1 = None;
+    let mut col_settled = None;
+    let mut col_result = None;
+    let mut col_rl = None;
+    let mut has_legacy_places = false;
+
+    for (c, path) in meta.paths.iter().enumerate() {
+        if path.len() >= 2 && path[0].as_str() == Some("live") && path[1].as_str() == Some("places") {
+            has_legacy_places = true;
+            continue;
+        }
+        if path_eq(path, &["live", "sec"]) {
+            col_sec = Some(c);
+        } else if path_eq(path, &["live", "p"]) {
+            col_p = Some(c);
+        } else if path_eq(path, &["live", "my_team"]) {
+            col_my_team = Some(c);
+        } else if path_eq(path, &["live", "own", "with"]) {
+            col_with = Some(c);
+        } else if path_eq(path, &["live", "own", "without"]) {
+            col_without = Some(c);
+        } else if path_eq(path, &["live", "own", "margin"]) {
+            col_margin = Some(c);
+        } else if path_eq(path, &["live", "settled"]) {
+            col_settled = Some(c);
+        } else if path_eq(path, &["live", "result"]) {
+            col_result = Some(c);
+        } else if path_eq(path, &["research_labels"]) {
+            col_rl = Some(c);
+        } else if path.len() == 3 && path[0].as_str() == Some("live") && path[1].as_str() == Some("score") {
+            if path[2].as_u64() == Some(0) {
+                col_s0 = Some(c);
+            } else if path[2].as_u64() == Some(1) {
+                col_s1 = Some(c);
+            }
+        }
+    }
+
+    for col in [col_sec, col_p, col_my_team, col_with, col_without, col_margin, col_s0, col_s1, col_settled, col_result, col_rl].into_iter().flatten() {
+        prefix_sum_col(&mut values, col, frames);
+    }
+
+    let mut duration_sec: Option<i64> = None;
+    let mut my_team: Option<i64> = None;
+    let mut has_settled = false;
+    let mut pre: Option<f64> = None;
+    let mut with: Option<f64> = None;
+    let mut without: Option<f64> = None;
+    let mut margin: Option<f64> = None;
+    let mut p5: Option<f64> = None;
+    let mut p8: Option<f64> = None;
+    let mut p10: Option<f64> = None;
+    let mut p12: Option<f64> = None;
+    let mut last_p: Option<f64> = None;
+    let mut last_score: Option<[i64; 2]> = None;
+    let mut first_1000_sec: Option<i64> = None;
+    let mut first_1000_team: Option<u8> = None;
+    let mut first_0_sec: Option<i64> = None;
+    let mut first_0_team: Option<u8> = None;
+    let mut live_result: Option<String> = None;
+
+    for t in 0..frames {
+        let settled_here = col_settled.and_then(|c| cell_word(&kinds, &values, &meta.words, c, frames, t)).and_then(Value::as_bool).unwrap_or(false);
+        if settled_here {
+            has_settled = true;
+        }
+        if let Some(res) = col_result.and_then(|c| cell_word(&kinds, &values, &meta.words, c, frames, t)).and_then(Value::as_str) {
+            live_result = Some(res.to_string());
+        }
+        if let Some(mt) = col_my_team.and_then(|c| cell_i64(&kinds, &values, &meta.scales, c, frames, t)) {
+            my_team = Some(mt);
+        }
+        if let Some(w) = col_with.and_then(|c| cell_f64(&kinds, &values, &meta.scales, c, frames, t)) {
+            with = Some(w);
+        }
+        if let Some(wo) = col_without.and_then(|c| cell_f64(&kinds, &values, &meta.scales, c, frames, t)) {
+            without = Some(wo);
+        }
+        if let Some(m) = col_margin.and_then(|c| cell_f64(&kinds, &values, &meta.scales, c, frames, t)) {
+            margin = Some(m);
+        }
+        let sec = col_sec.and_then(|c| cell_i64(&kinds, &values, &meta.scales, c, frames, t));
+        if let Some(s) = sec {
+            if duration_sec.is_none_or(|d| s > d) {
+                duration_sec = Some(s);
+            }
+        }
+        if let Some(p) = col_p.and_then(|c| cell_f64(&kinds, &values, &meta.scales, c, frames, t)) {
+            if !settled_here {
+                last_p = Some(p);
+                if let Some(s) = sec {
+                    if s < 120 {
+                        pre = Some(p);
+                    }
+                    if p5.is_none() && s >= 300 {
+                        p5 = Some(p);
+                    }
+                    if p8.is_none() && s >= 480 {
+                        p8 = Some(p);
+                    }
+                    if p10.is_none() && s >= 600 {
+                        p10 = Some(p);
+                    }
+                    if p12.is_none() && s >= 720 {
+                        p12 = Some(p);
+                    }
+                }
+            }
+        }
+        if let (Some(s0), Some(s1)) = (
+            col_s0.and_then(|c| cell_i64(&kinds, &values, &meta.scales, c, frames, t)),
+            col_s1.and_then(|c| cell_i64(&kinds, &values, &meta.scales, c, frames, t)),
+        ) {
+            last_score = Some([s0, s1]);
+            if let Some(s) = sec {
+                if first_1000_sec.is_none() && (s0 >= 1000 || s1 >= 1000) && s0 != s1 {
+                    first_1000_sec = Some(s);
+                    first_1000_team = Some(if s0 >= 1000 { 0 } else { 1 });
+                }
+                if first_0_sec.is_none() && s > 30 && (s0 <= 0 || s1 <= 0) && s0 != s1 {
+                    first_0_sec = Some(s);
+                    first_0_team = Some(if s0 <= 0 { 1 } else { 0 });
+                }
+            }
+        }
+    }
+
+    let mut native_result = live_result;
+    let mut native_result_source = native_result.as_ref().map(|_| "native".to_string());
+    let mut arena_id = None;
+    let mut game_version = None;
+    let mut start_utc = None;
+    let mut scenario = None;
+    let mut winner_team = None;
+
+    if let Some(c) = col_rl {
+        for t in (0..frames).rev() {
+            if let Some(rl) = cell_word(&kinds, &values, &meta.words, c, frames, t) {
+                let parsed;
+                let obj = match rl {
+                    Value::Object(m) => Some(m),
+                    Value::String(s) => {
+                        parsed = serde_json::from_str::<Value>(s).ok();
+                        parsed.as_ref().and_then(Value::as_object)
+                    }
+                    _ => None,
+                };
+                if let Some(obj) = obj {
+                    if let Some(bm) = obj.get("battle_meta").and_then(Value::as_object) {
+                        arena_id = bm.get("arena_unique_id").and_then(Value::as_str).map(str::to_string);
+                        game_version = bm.get("game_version_exe").and_then(Value::as_str).map(str::to_string);
+                        start_utc = bm.get("start_utc").and_then(Value::as_i64);
+                        scenario = bm.get("scenario").and_then(Value::as_str).map(str::to_string);
+                    }
+                    if let Some(res_obj) = obj.get("results").and_then(Value::as_object) {
+                        winner_team = res_obj.get("winner_team").and_then(Value::as_i64);
+                        if native_result.is_none() {
+                            if let Some(r) = res_obj.get("result").and_then(Value::as_str) {
+                                native_result = Some(r.to_string());
+                                native_result_source = Some(
+                                    res_obj.get("result_source").and_then(Value::as_str).unwrap_or("research_labels").to_string(),
+                                );
+                            }
+                        }
+                    } else if native_result.is_none() {
+                        if let Some(r) = obj.get("result").and_then(Value::as_str) {
+                            native_result = Some(r.to_string());
+                            native_result_source = Some("research_labels".to_string());
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(FastInspect {
+        summary: FastSummary {
+            format: if format == Format::V2 { "PRLOG2" } else { "PRLOG1" },
+            has_obs_cols: !obs_cols.is_empty(),
+            obs_cols_bytes: obs_cols.len(),
+            head_stripped_bytes: head_part.len(),
+            frames,
+            has_legacy_places,
+            duration_sec,
+            my_team,
+            has_settled,
+            pre,
+            with,
+            without,
+            margin,
+            p5,
+            p8,
+            p10,
+            p12,
+            last_p,
+            last_score,
+            first_1000_sec,
+            first_1000_team,
+            first_0_sec,
+            first_0_team,
+            native_result,
+            native_result_source,
+            arena_id,
+            game_version,
+            start_utc,
+            scenario,
+            winner_team,
+        },
+        head_stripped: head_part.to_vec(),
+    })
+}
+
+/// Remove high-density `research.observations` and `research.inputs` from a head JSON line, returning
+/// `(stripped_value, has_research, had_high_density_in_head)`.
+pub fn strip_high_density_head(head_bytes: &[u8]) -> Result<(Value, bool, bool)> {
+    let mut head: Value = serde_json::from_slice(head_bytes).context("解析日志首行失败")?;
+    let mut has_research = false;
+    let mut had_dense = false;
+    if let Some(research) = head.get_mut("research").and_then(Value::as_object_mut) {
+        has_research = true;
+        if research.remove("observations").is_some_and(|v| !v.is_null()) {
+            had_dense = true;
+        }
+        if research.remove("inputs").is_some_and(|v| !v.is_null()) {
+            had_dense = true;
+        }
+    }
+    Ok((head, has_research, had_dense))
+}
+
+/// Selective extraction from a `.pack` without always expanding every high-density channel.
+pub fn extract_mode(packed: &[u8], mode: ExtractMode) -> Result<Vec<u8>> {
+    match mode {
+        ExtractMode::Full => unpack(packed),
+        ExtractMode::HeadOnly => {
+            let raw = inflate(packed)?;
+            let (_, head_part, _, _) = split_raw_chunks(&raw)?;
+            let (stripped, _, _) = strip_high_density_head(head_part)?;
+            let mut out = serde_json::to_vec(&stripped)?;
+            out.push(b'\n');
+            Ok(out)
+        }
+        ExtractMode::Legacy => {
+            let raw = inflate(packed)?;
+            let (_, head_part, _, frames_rest) = split_raw_chunks(&raw)?;
+            let (stripped, _, _) = strip_high_density_head(head_part)?;
+            let head_bytes = serde_json::to_vec(&stripped)?;
+            unpack_frames_with_head(&head_bytes, frames_rest)
+        }
+        ExtractMode::ObsOnly => {
+            let raw = inflate(packed)?;
+            let (format, head_part, obs_cols, frames_rest) = split_raw_chunks(&raw)?;
+            let full_head = if format == Format::V2 {
+                obs_cols::reconstruct(head_part, obs_cols)?
+            } else {
+                head_part.to_vec()
+            };
+            let mut head_val: Value = serde_json::from_slice(&full_head)?;
+            let research = head_val.as_object_mut().and_then(|m| m.remove("research")).unwrap_or(Value::Null);
+            let battle_meta = head_val
+                .get("battle")
+                .and_then(Value::as_object)
+                .map(|b| {
+                    json!({
+                        "map": b.get("map"),
+                        "mode": b.get("mode"),
+                        "region": b.get("region"),
+                        "date_time": b.get("date_time"),
+                    })
+                })
+                .unwrap_or(Value::Null);
+            // Pull only the last `research_labels` word without unpacking live frames
+            let (meta, kinds, mut values) = decode_columns(frames_rest)?;
+            let mut rl = Value::Null;
+            if let Some(c) = meta.paths.iter().position(|p| path_eq(p, &["research_labels"])) {
+                prefix_sum_col(&mut values, c, meta.frames);
+                for t in (0..meta.frames).rev() {
+                    if let Some(w) = cell_word(&kinds, &values, &meta.words, c, meta.frames, t) {
+                        rl = match w {
+                            Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| w.clone()),
+                            _ => w.clone(),
+                        };
+                        break;
+                    }
+                }
+            }
+            let mut out = serde_json::to_vec(&json!({
+                "battle": battle_meta,
+                "research": research,
+                "research_labels": rl,
+            }))?;
+            out.push(b'\n');
+            Ok(out)
+        }
+    }
+}
+
+fn unpack_frames_with_head(head: &[u8], frames_rest: &[u8]) -> Result<Vec<u8>> {
+    let (meta, kinds, mut values) = decode_columns(frames_rest)?;
+    let frames = meta.frames;
+    for column in values.chunks_mut(frames.max(1)) {
+        let mut last = 0i64;
+        for v in column {
+            last = last.wrapping_add(*v);
+            *v = last;
+        }
+    }
+    let words = 0..meta.words.len() as i64;
+    ensure!(kinds.iter().zip(&values).all(|(kind, v)| *kind != WORD || words.contains(v)), "压缩的日志坏了");
+
+    let mut nodes = vec![Node::default()];
+    for (c, path) in meta.paths.iter().enumerate() {
+        ensure!(path.len() <= MAX_DEPTH, "压缩的日志坏了");
+        let mut n = 0;
+        for step in path {
+            let step = match step {
+                Value::String(key) => Step::Key(key.clone()),
+                Value::Number(i) => Step::At(i.as_u64().context("压缩的日志坏了")? as usize),
+                Value::Array(a) => Step::Account(a.first().and_then(Value::as_i64).context("压缩的日志坏了")?),
+                _ => Step::Order,
+            };
+            n = match nodes[n].kids.iter().find(|(s, _)| *s == step) {
+                Some((_, kid)) => *kid,
+                None => {
+                    let label = if let Step::Key(key) = &step { format!("{}:", json!(key)).into_bytes() } else { Vec::new() };
+                    nodes.push(Node { label, ..Node::default() });
+                    let kid = nodes.len() - 1;
+                    nodes[n].kids.push((step, kid));
+                    kid
+                }
+            };
+        }
+        nodes[n].leaf = Some(c);
+    }
+    for n in 0..nodes.len() {
+        if let Some(i) = nodes[n].kids.iter().position(|(step, _)| *step == Step::Order) {
+            let (_, kid) = nodes[n].kids.remove(i);
+            nodes[n].order = nodes[kid].leaf;
+        }
+        nodes[n].kids.sort();
+        let kid = |key: &str| nodes[n].kids.iter().find(|(step, _)| *step == Step::Key(key.into())).map(|(_, kid)| *kid);
+        if let (Some(made), Some(dp), Some(hp)) = (kid("per_bar"), kid("dp").and_then(|k| nodes[k].leaf), kid("hp").and_then(|k| nodes[k].leaf)) {
+            nodes[made].from = Some((dp, hp));
+        }
+    }
+    let words = meta.words.iter().map(|w| (w.to_string(), w.as_array().into_iter().flatten().filter_map(Value::as_i64).collect())).collect();
+    let unpacker = Unpacker { frames, scales: meta.scales, words, kinds, values, nodes };
+    let mut out = head.to_vec();
+    out.push(b'\n');
+    ensure!(out.len() <= MAX_OUT, "压缩的日志太大");
+    for t in 0..frames {
+        ensure!(unpacker.write(0, t, &mut out)?, "压缩的日志坏了");
+        out.push(b'\n');
+        ensure!(out.len() <= MAX_OUT, "压缩的日志太大");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests;

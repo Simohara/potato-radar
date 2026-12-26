@@ -1,4 +1,4 @@
-//! as the radar has them, the ShipTool table and ship_specs.json, and the battles of the last 90 minutes.
+//! as the radar has them, the ShipTool table and ship_specs.json, and the battles played shortly before.
 
 use crate::battle::{BattleView, PlayerView};
 use crate::expected::ExpectedMap;
@@ -35,30 +35,30 @@ impl Session {
     }
 
     pub fn from_battles(battles: &[PastBattle], expected: &ExpectedMap) -> Self {
-        let mut acc: HashMap<i64, (i64, f64, f64)> = HashMap::new();
+        let mut acc: HashMap<i64, Vec<f64>> = HashMap::new();
         for b in battles {
             for p in &b.players {
-                if p.account <= 0 {
-                    continue;
+                if p.account > 0 {
+                    acc.entry(p.account).or_default().extend([
+                        u8::from(p.won) as f64,
+                        p.damage.map_or(f64::NAN, |d| d as f64),
+                        expected.get(&p.ship).map_or(f64::NAN, |e| e.damage),
+                    ]);
                 }
-                let dmg_r = match (p.damage, expected.get(&p.ship)) {
-                    (Some(d), Some(e)) if e.damage > 0.0 => (d as f64 / e.damage - 1.0).clamp(-1.5, 2.5),
-                    _ => 0.0,
-                };
-                let entry = acc.entry(p.account).or_default();
-                entry.0 += 1;
-                entry.1 += if p.won { 1.0 } else { 0.0 };
-                entry.2 += dmg_r;
             }
         }
-        Self(acc.into_iter().map(|(id, (n, wins, dmg))| (id, SessionStat { n, wr: wins / n as f64, dmg: dmg / n as f64 })).collect())
+        Self(
+            acc.into_iter()
+                .map(|(id, a)| {
+                    let r = radar_model_sys::prepared::run(12, &[], &a);
+                    (id, SessionStat { n: r[0] as i64, wr: r[1], dmg: r[2] })
+                })
+                .collect(),
+        )
     }
-
-    /// Reads the user's `live-log/*.jsonl` and `history-results.json` for battles that started within 5,400 s
-    /// before `battle_date_time` and ended before it.
     pub fn from_history(log_dir: &Path, results_cache: &Path, expected: &ExpectedMap, battle_date_time: &str) -> Self {
         let Some(before_secs) = history::parse_battle_time(battle_date_time) else { return Self::default() };
-        Self::from_battles(&history::recent_battles(log_dir, results_cache, before_secs, 5_400), expected)
+        Self::from_battles(&history::recent_battles(log_dir, results_cache, before_secs, radar_model_sys::prepared::number(11, &[]) as i64), expected)
     }
 }
 
@@ -137,7 +137,9 @@ fn kept(data: &Path, id: &str) -> Option<std::path::PathBuf> {
 /// Keeps the seats of a battle whose log has none (played without this program, or logged before 2026-12-17), as
 /// they were looked up afterwards for the personal correction. Written beside and swapped in.
 pub fn keep(data: &Path, id: &str, view: &PlanView) -> anyhow::Result<()> {
-    let Some(file) = kept(data, id) else { anyhow::bail!("无效的对局编号: {id}"); };
+    let Some(file) = kept(data, id) else {
+        anyhow::bail!("无效的对局编号: {id}");
+    };
     let dir = file.parent().unwrap_or(data);
     if !crate::own::under(data, dir) {
         anyhow::bail!("{} 不是本程序的目录", dir.display());
@@ -186,20 +188,13 @@ pub fn logged(data: &Path, id: &str) -> Option<PlanView> {
         }
         return Some(view);
     }
-    let extra: Option<HashMap<String, crate::ships::CatalogShip>> = std::fs::read_to_string(data.join("ships-extra.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
-    let in_catalog = |ship_id: &str| {
-        bundled_catalog().tier(ship_id).is_some_and(|t| t > 0)
-            || extra.as_ref().and_then(|m| m.get(ship_id)).is_some_and(|s| s.tier > 0)
-    };
+    let extra: Option<HashMap<String, crate::ships::CatalogShip>> =
+        std::fs::read_to_string(data.join("ships-extra.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let in_catalog =
+        |ship_id: &str| bundled_catalog().tier(ship_id).is_some_and(|t| t > 0) || extra.as_ref().and_then(|m| m.get(ship_id)).is_some_and(|s| s.tier > 0);
     let known = |ship_id: &str| table.ships.contains_key(ship_id) || specs.get(ship_id).is_some();
-    let fallback: Vec<(bool, u8, String, String)> = view
-        .players
-        .iter()
-        .filter(|p| known(&p.ship_id))
-        .map(|p| (p.ally, p.tier, p.kind.clone(), p.ship_id.clone()))
-        .collect();
+    let fallback: Vec<(bool, u8, String, String)> =
+        view.players.iter().filter(|p| known(&p.ship_id)).map(|p| (p.ally, p.tier, p.kind.clone(), p.ship_id.clone())).collect();
     for p in &mut view.players {
         let by = stand_ins
             .get(&(p.ally, p.name.clone(), p.ship_id.clone()))
@@ -222,7 +217,10 @@ pub fn logged(data: &Path, id: &str) -> Option<PlanView> {
 pub fn plan_view(view: &BattleView, session: &Session) -> PlanView {
     let shiptool = shiptool();
     let specs = ShipSpecs::bundled();
-    let players: Vec<SeatPlayer> = [(&view.allies.players, true), (&view.enemies.players, false)].into_iter().flat_map(|(ps, ally)| ps.iter().map(move |p| seat_player(p, ally, shiptool, specs))).collect();
+    let players: Vec<SeatPlayer> = [(&view.allies.players, true), (&view.enemies.players, false)]
+        .into_iter()
+        .flat_map(|(ps, ally)| ps.iter().map(move |p| seat_player(p, ally, shiptool, specs)))
+        .collect();
     let mut session: Vec<_> = session.0.iter().map(|(a, s)| (*a, *s)).collect();
     session.sort_by_key(|(account, _)| *account); // the log keeps this: the same battle, the same line
     PlanView { session, players }
@@ -233,9 +231,11 @@ mod tests {
     use super::*;
     use crate::expected::Expected;
 
+    /// Which battles count is the library's window; one still running at the start of this one never does.
     #[test]
-    fn session_90m_from_history() {
-        let dir = std::env::temp_dir().join(format!("potato-radar-s90-{}", std::process::id()));
+    fn a_session_is_the_finished_battles_just_before() {
+        if radar_model_sys::is_stub() { return; }
+        let dir = std::env::temp_dir().join(format!("potato-radar-session-{}", std::process::id()));
         let logs = dir.join("live-log");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&logs).unwrap();
@@ -255,43 +255,24 @@ mod tests {
             });
             std::fs::write(logs.join(format!("{id}.jsonl")), format!("{b}\n{f}\n")).unwrap();
         };
-
-        // Current battle starts at 2026-12-12 12:00:00
-        // 1) 11:10:00 + 600s = 11:20:00 (within 5400s, ended before 12:00) -> included
-        write_log("20261212_111000", 100_000, 10_000); // ally 101 won (ratio 2.0 -> +1.0), enemy 202 lost (ratio 0.2 -> -0.8)
-        // 2) 11:50:00 + 900s = 12:05:00 (still running at 12:00) -> excluded
+        // the battle asked about starts at 2026-12-12 12:00:00: one just finished, one still running, one of the day before
+        write_log("20261212_114500", 100_000, 10_000);
         write_log("20261212_115000", 50_000, 50_000);
-        // 3) 10:00:00 + 600s (more than 5400s before 12:00) -> excluded
-        write_log("20261212_100000", 50_000, 50_000);
-        // 4) 10:40:00 + 500s = 10:48:20 (80 min before 12:00, within 5400s) -> included, huge dmg clipped to 2.5
-        write_log("20261212_104000", 500_000, 0);
-
+        write_log("20261211_114500", 50_000, 50_000);
         let results = dir.join("history-results.json");
-        std::fs::write(
-            &results,
-            serde_json::json!({
-                "20261212_111000": {"result": "win", "duration": 600},
-                "20261212_115000": {"result": "win", "duration": 900},
-                "20261212_100000": {"result": "loss", "duration": 600},
-                "20261212_104000": {"result": "loss", "duration": 500}
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let outcomes = serde_json::json!({
+            "20261212_114500": {"result": "win", "duration": 600},
+            "20261212_115000": {"result": "win", "duration": 900},
+            "20261211_114500": {"result": "loss", "duration": 600}
+        });
+        std::fs::write(&results, outcomes.to_string()).unwrap();
 
         let sess = Session::from_history(&logs, &results, &expected, "12.12.2026 12:00:00");
         std::fs::remove_dir_all(&dir).unwrap();
-
-        let s101 = sess.get(101);
-        assert_eq!(s101.n, 2);
-        assert!((s101.wr - 0.5).abs() < 1e-9);
-        assert!((s101.dmg - (1.0 + 2.5) / 2.0).abs() < 1e-9);
-
-        let s202 = sess.get(202);
-        assert_eq!(s202.n, 2);
-        assert!((s202.wr - 0.5).abs() < 1e-9);
-        assert!((s202.dmg - (-0.8 + -1.0) / 2.0).abs() < 1e-9);
-
+        let (won, lost) = (sess.get(101), sess.get(202));
+        assert_eq!((won.n, lost.n), (1, 1));
+        assert!(won.wr > lost.wr && won.dmg > lost.dmg, "{won:?} {lost:?}");
+        assert!([won.wr, won.dmg, lost.wr, lost.dmg].iter().all(|x| x.is_finite()));
         assert_eq!(sess.get(999), SessionStat::NONE);
     }
 
@@ -377,7 +358,8 @@ mod tests {
             serde_json::json!({ (extra_ship): { "name_en-us": "ExtraBB", "nation": "usa", "tier": 9, "type": "Battleship" } }).to_string(),
         )
         .unwrap();
-        let extra_seat = SeatPlayer { ally: true, name: "AllyExtra".into(), ship_id: extra_ship.into(), tier: 9, kind: "Battleship".into(), ..Default::default() };
+        let extra_seat =
+            SeatPlayer { ally: true, name: "AllyExtra".into(), ship_id: extra_ship.into(), tier: 9, kind: "Battleship".into(), ..Default::default() };
         let extra_view = PlanView { players: vec![extra_seat, enemy_seat], session: Vec::new() };
         keep(&dir, "20261218_130200", &extra_view).unwrap();
         let reloaded_extra = logged(&dir, "20261218_130200").unwrap();
@@ -393,19 +375,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("seats")).unwrap();
 
-        let view = PlanView {
-            players: vec![SeatPlayer { ally: true, name: "Decoy".into(), ..Default::default() }],
-            session: Vec::new(),
-        };
+        let view = PlanView { players: vec![SeatPlayer { ally: true, name: "Decoy".into(), ..Default::default() }], session: Vec::new() };
         let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(dir.join("x.json.gz")).unwrap(), flate2::Compression::default());
         serde_json::to_writer(&mut gz, &view).unwrap();
         gz.finish().unwrap();
         let before = std::fs::read(dir.join("x.json.gz")).unwrap();
 
-        let updated = PlanView {
-            players: vec![SeatPlayer { ally: true, name: "Changed".into(), ..Default::default() }],
-            session: Vec::new(),
-        };
+        let updated = PlanView { players: vec![SeatPlayer { ally: true, name: "Changed".into(), ..Default::default() }], session: Vec::new() };
         for bad in ["../x", r"..\x", r"\\host\share\x", r"C:\x", "CON", ""] {
             assert_eq!(kept(&dir, bad), None, "{bad}");
             assert!(logged(&dir, bad).is_none(), "{bad}");
@@ -421,10 +397,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("potato-radar-seat-tmp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("seats").join("20261218_120000.json.tmp")).unwrap();
-        let view = PlanView {
-            players: vec![SeatPlayer { ally: true, name: "Tester".into(), ..Default::default() }],
-            session: Vec::new(),
-        };
+        let view = PlanView { players: vec![SeatPlayer { ally: true, name: "Tester".into(), ..Default::default() }], session: Vec::new() };
         keep(&dir, "20261218_120000", &view).unwrap();
         assert_eq!(logged(&dir, "20261218_120000").unwrap().players[0].name, "Tester");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -440,10 +413,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         crate::own::junction(&data.join("seats"), &outside).unwrap();
 
-        let view = PlanView {
-            players: vec![SeatPlayer { ally: true, name: "Tester".into(), ..Default::default() }],
-            session: Vec::new(),
-        };
+        let view = PlanView { players: vec![SeatPlayer { ally: true, name: "Tester".into(), ..Default::default() }], session: Vec::new() };
         assert!(keep(&data, "20261218_120000", &view).is_err());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();

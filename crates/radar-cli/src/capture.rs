@@ -236,6 +236,18 @@ impl Capture {
         }
     }
 
+    /// Takes over what the first line of a battle's log kept of it: every revision of the inputs, and the names the log
+    /// has beside its seats alone. None when it kept no inputs.
+    pub fn recall(&mut self, head: &mut Value) -> Option<()> {
+        let inputs = head["research"]["inputs"].take();
+        let revisions = inputs.as_array().filter(|rows| !rows.is_empty())?.len();
+        let names: Vec<String> = head["seats"]["players"].as_array()?.iter().map(|p| p["name"].as_str().unwrap_or("").to_string()).collect();
+        self.data.as_object_mut()?.insert("inputs".into(), inputs);
+        self.data["quality"]["prediction_gap"] = head["research"]["quality"]["prediction_gap"].take();
+        self.seat_names = vec![names; revisions];
+        Some(())
+    }
+
     /// Non-consuming cursor export of `(input_revision_row, seat_names)` with `before_frame <= frame_idx`.
     pub fn inputs_with_names_until(&self, cursor: &mut usize, frame_idx: usize) -> Vec<(Value, Vec<String>)> {
         let Some(rows) = self.data.get("inputs").and_then(Value::as_array) else {

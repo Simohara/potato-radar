@@ -28,14 +28,18 @@ pub fn battle_tip_for(b: &Brief, ship: &str, clan: bool) -> Tip {
             ("5分钟胜率", pc(b.p5)),
         ])
     } else {
-        pairs([
+        let mut p = pairs([
             ("伤害", if bare { "–".into() } else { sp(Some(b.damage)) }),
             ("击杀", if bare { "–".into() } else { b.kills.to_string() }),
             ("队内经验", if bare { "–".into() } else { format!("第 {}", b.rank) }),
             ("分房优劣", lean(b.wo)),
             ("开局预判", pc(b.margin)),
             ("5分钟胜率", pc(b.p5)),
-        ])
+        ]);
+        if let Some(rm) = b.room.map(room_label).filter(|s| !s.is_empty()) {
+            p.insert(3, ("分房等级".into(), rm));
+        }
+        p
     };
     Tip {
         title: format!("{} · {ship} · {}", battle_when(&b.day, &b.t), result(b)),
@@ -99,7 +103,9 @@ pub const SCALE_ENDS: [&str; 2] = ["弱", "强"];
 /// A column of the day chart.
 pub fn bar_tip(b: &Brief, ship: &str) -> String {
     let wo = b.wo.map_or("没记分房".into(), |w| format!("分房优劣 {}", lean(Some(w))));
-    format!("{} {ship} · {} · {wo} · {}。点一下在图下展开", b.t, if b.win == 1 { "赢" } else if b.is_draw() { "平" } else { "输" }, battle_label(&b.v))
+    let rm = b.room.filter(|r| r.role() != TierRole::Same).map(room_label).filter(|s| !s.is_empty());
+    let rm = rm.map_or(String::new(), |s| format!(" · {s}"));
+    format!("{} {ship}{rm} · {} · {wo} · {}。点一下在图下展开", b.t, if b.win == 1 { "赢" } else if b.is_draw() { "平" } else { "输" }, battle_label(&b.v))
 }
 /// The daily chart's dots: the day's win rate, and how its rooms leaned.
 pub fn daily_win_tip(day: &str, c: &Card) -> String {

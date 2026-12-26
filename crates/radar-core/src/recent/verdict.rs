@@ -8,7 +8,7 @@ use crate::expected::Expected;
 const LOW_DR: f64 = 0.5;
 /// Rank 1..=TOP_RANK by base experience: among the best of the team.
 const TOP_RANK: u32 = 2;
-/// Bottom four by default. Ranked uses the bottom third, capped at four.
+/// Bottom third of a team, capped at four.
 const BOTTOM_COUNT: i64 = 4;
 /// Sunk within this many seconds.
 const INSTANT_S: f64 = 240.0;
@@ -44,6 +44,11 @@ const DMG_LOSS_DR: f64 = 1.5;
 const HELPLESS_P: f64 = 0.55;
 /// Lost a battle whose late chance was in this range.
 const CLOSE: (f64, f64) = (0.35, 0.65);
+/// Big bottom-tier damage guards & top-tier fail damage ceiling: prevent XP-tier-bonus inflation / XP-tier-penalty false blame.
+const UNDERDOG_CARRY_DR: f64 = 1.0;
+const UNDERDOG_FEAST_DR: f64 = 1.25;
+const UNDERDOG_TRIED_RANK: u32 = 3;
+const TOP_FAIL_DR: f64 = 0.65;
 
 // Day thresholds.
 /// Fewer battles than this say nothing.
@@ -72,23 +77,27 @@ pub fn damage_ratio(row: &Row, e: Option<&Expected>) -> Option<f64> {
     e.filter(|e| e.damage > 0.0).map(|e| row.damage / e.damage)
 }
 
-/// How many ranks at the bottom of a team count as "bottom" (`ranked` uses the bottom third, capped at `BOTTOM_COUNT`).
-pub fn bottom_count(mode: &str, team_n: usize) -> i64 {
-    if mode == "ranked" { (team_n as i64 / 3).clamp(1, BOTTOM_COUNT) } else { BOTTOM_COUNT }
+/// How many ranks at the bottom of a team count as "bottom" (the bottom third, capped at `BOTTOM_COUNT`, or `0` for `<= 1`).
+pub fn bottom_count(_mode: &str, team_n: usize) -> i64 {
+    if team_n <= 1 { 0 } else { (team_n as i64 / 3).clamp(1, BOTTOM_COUNT) }
 }
 
 /// Whether 1-based `rank` is in the bottom `bottom_count(mode, team_n)` of a `team_n`-player team.
 pub fn is_bottom(mode: &str, rank: usize, team_n: usize) -> bool {
-    team_n > 0 && rank as i64 > team_n as i64 - bottom_count(mode, team_n)
+    let n = bottom_count(mode, team_n);
+    n > 0 && rank > 1 && rank as i64 > team_n as i64 - n
 }
 
-/// The key of one battle: `draw miracle turned hard_carry carry sudden_win steamroll feast carried easy win`
-/// or `thrown tried instant sudden blame steamrolled collapse fed rigged dmg_loss helpless close loss`.
+/// The key of one battle: `draw miracle turned hard_carry underdog_carry carry sudden_win steamroll underdog_feast`
+/// `top_bully feast carried easy win` or `thrown underdog_tried tried top_fail instant sudden blame steamrolled collapse`
+/// `underdog_jail fed_rigged fed rigged dmg_loss helpless close loss`.
 pub fn battle(b: &Row, e: Option<&Expected>) -> &'static str {
     let dr = damage_ratio(b, e);
     let low = dr.is_some_and(|d| d < LOW_DR);
     let top = b.rank <= TOP_RANK;
     let bottom = is_bottom(&b.mode, b.rank as usize, b.team_n as usize);
+    let underdog = b.room.is_some_and(|r| r.is_underdog());
+    let big_top = b.room.is_some_and(|r| r.is_big_top());
     let (pmin, pmax, wo) = (b.log.pmin, b.log.pmax, b.log.without);
     let below = |p: Option<f64>, x: f64| p.is_some_and(|p| p <= x);
     let above = |p: Option<f64>, x: f64| p.is_some_and(|p| p >= x);
@@ -106,11 +115,21 @@ pub fn battle(b: &Row, e: Option<&Expected>) -> &'static str {
         } else if below(pmin, TURNED_P) && top {
             "turned"
         } else if b.rank == 1 {
-            if below(wo, HARD_CARRY_WO) { "hard_carry" } else { "carry" }
+            if below(wo, HARD_CARRY_WO) {
+                "hard_carry"
+            } else if underdog && dr.is_some_and(|d| d >= UNDERDOG_CARRY_DR) {
+                "underdog_carry"
+            } else {
+                "carry"
+            }
         } else if instant || sudden {
             "sudden_win"
         } else if short && ahead >= ROUT_SHIPS {
             "steamroll"
+        } else if underdog && ((b.rank <= FEAST_RANK && dr.is_some_and(|d| d >= UNDERDOG_CARRY_DR)) || dr0 >= UNDERDOG_FEAST_DR || b.kills >= FEAST_KILLS) {
+            "underdog_feast"
+        } else if big_top && (dr0 >= FEAST_DR || b.kills >= FEAST_KILLS) {
+            "top_bully"
         } else if b.rank <= FEAST_RANK || dr0 >= FEAST_DR || b.kills >= FEAST_KILLS {
             "feast"
         } else if bottom || low {
@@ -121,14 +140,19 @@ pub fn battle(b: &Row, e: Option<&Expected>) -> &'static str {
             "win"
         };
     }
+    let rigged = below(wo, RIGGED_WO);
     if above(pmax, THROWN_P) {
         "thrown"
+    } else if underdog && b.rank <= UNDERDOG_TRIED_RANK && dr.is_some_and(|d| d >= UNDERDOG_CARRY_DR) {
+        "underdog_tried"
     } else if top {
         "tried"
+    } else if big_top && (b.log.blame || instant || sudden || low || (bottom && dr.is_some_and(|d| d < TOP_FAIL_DR))) {
+        "top_fail"
     } else if instant {
-        "instant"
+        if underdog && b.log.spared.is_some() { "underdog_jail" } else { "instant" }
     } else if sudden {
-        "sudden"
+        if underdog && !b.log.blame { "underdog_jail" } else { "sudden" }
     } else if b.log.blame {
         "blame"
     } else if short && ahead <= -ROUT_SHIPS {
@@ -136,8 +160,14 @@ pub fn battle(b: &Row, e: Option<&Expected>) -> &'static str {
     } else if b.lost7[0] >= COLLAPSE_LOST && b.lost7[0] as i64 - b.lost7[1] as i64 >= COLLAPSE_GAP {
         "collapse"
     } else if bottom || low {
-        "fed"
-    } else if below(wo, RIGGED_WO) {
+        if underdog {
+            "underdog_jail"
+        } else if rigged {
+            "fed_rigged"
+        } else {
+            "fed"
+        }
+    } else if rigged {
         "rigged"
     } else if dr0 >= DMG_LOSS_DR {
         "dmg_loss"
@@ -231,8 +261,10 @@ mod tests {
             left: [3, 3],
             lost7: [1, 1],
             account: None,
+            owner_inferred: false,
             region: None,
             name: None,
+            room: None,
             log: Log::default(),
         }
     }
@@ -241,7 +273,7 @@ mod tests {
     #[ignore = "release gate p20-7"]
     fn audit_p20_ranked_bottom_scales_with_team_size() {
         let mut b = row(false);
-        for (mode, size, first) in [("ranked", 6, 5), ("ranked", 7, 6), ("ranked", 12, 9), ("pvp", 6, 3), ("clan", 7, 4)] {
+        for (mode, size, first) in [("ranked", 6, 5), ("ranked", 7, 6), ("ranked", 12, 9), ("pvp", 6, 5), ("clan", 7, 6)] {
             b.mode = mode.into();
             b.team_n = size;
             for rank in 3..=size {
@@ -296,8 +328,14 @@ mod tests {
             ("close", false, |b| b.log.late = Some(0.65)),
             ("loss", false, |b| b.log.late = Some(0.66)),
             ("loss", false, |_| {}),
-            // playing badly in a hopeless battle is on the player, not on the matchmaker
-            ("fed", false, |b| (b.rank, b.log.without) = (10, Some(0.1))),
+            // A poor finish in a rigged room gets its own verdict.
+            ("fed_rigged", false, |b| (b.rank, b.log.without) = (9, Some(0.30))),
+            ("fed", false, |b| (b.rank, b.log.without) = (9, Some(0.30_f64.next_up()))),
+            ("fed_rigged", false, |b| (b.damage, b.log.without) = (24_999.0, Some(0.30))),
+            ("rigged", false, |b| (b.damage, b.log.without) = (25_000.0, Some(0.30))),
+            ("collapse", false, |b| (b.rank, b.log.without, b.lost7) = (9, Some(0.30), [4, 1])),
+            ("carried", true, |b| (b.rank, b.log.without) = (9, Some(0.30))),
+            ("draw", false, |b| (b.rank, b.log.without, b.draw) = (9, Some(0.30), true)),
             // sunk in the first minutes and won anyway
             ("sudden_win", true, |b| (b.alive, b.life, b.rank) = (false, 120.0, 4)),
             // a comeback counts by the chance after the fourth minute only: a bad forecast alone is not one
@@ -312,6 +350,40 @@ mod tests {
         let mut b = row(false);
         (b.alive, b.life, b.damage) = (false, 300.0, 500_000.0);
         assert_eq!(battle(&b, None), "sudden");
+    }
+
+    #[test]
+    fn fed_rigged_uses_the_room_not_the_next_two_history_columns() {
+        // T-20261223-01: representative probabilities for the rounded −81% and −46% rooms.
+        for (wo, pre, p5, rank, damage, want) in [
+            (0.095, 0.14, 0.06, 9, 71_348.0, "fed_rigged"), // Colombo
+            (0.270, 0.36, 0.03, 4, 70_773.0, "rigged"),     // Kremlin
+            (0.500, 0.14, 0.06, 9, 71_348.0, "fed"),
+        ] {
+            let mut b = row(false);
+            (b.log.without, b.log.pre, b.log.p5) = (Some(wo), Some(pre), Some(p5));
+            (b.rank, b.damage) = (rank, damage);
+            assert_eq!(battle(&b, Some(&E)), want);
+        }
+    }
+
+    #[test]
+    fn fed_rigged_respects_ranked_team_size_and_skips_clan_summaries() {
+        use crate::recent::summary::summary_of;
+
+        for (mode, size, rank, want) in [
+            ("ranked", 6, 4, "rigged"),
+            ("ranked", 6, 5, "fed_rigged"),
+            ("ranked", 7, 5, "rigged"),
+            ("ranked", 7, 6, "fed_rigged"),
+            ("clan", 7, 6, ""),
+        ] {
+            let mut b = row(false);
+            (b.mode, b.team_n, b.rank, b.log.without) = (mode.into(), size, rank, Some(0.30));
+            let s = summary_of(std::slice::from_ref(&b), &b.start, &Default::default(), mode);
+            assert_eq!(s.verdicts[&b.id], want, "{mode} {rank}/{size}");
+            assert_eq!(s.days["2026-12-11"].rows[0].v, want);
+        }
     }
 
     /// Battles from a string of `W`/`L`, a minute apart on one day, or on two days when `split` (in the middle).
@@ -386,5 +458,81 @@ mod tests {
         assert!(!is_bottom("pvp", 8, 12));
         assert!(is_bottom("pvp", 9, 12));
         assert!(!is_bottom("ranked", 1, 0));
+    }
+
+    #[test]
+    fn bottom_count_scales_for_all_modes_and_small_teams() {
+        let expected = [(0usize, 0i64), (1, 0), (2, 1), (3, 1), (4, 1), (5, 1), (6, 2), (7, 2), (12, 4)];
+        for mode in ["pvp", "ranked"] {
+            for (team_n, want_n) in expected {
+                assert_eq!(bottom_count(mode, team_n), want_n, "{mode} team_n={team_n}");
+                assert!(!is_bottom(mode, 1, team_n), "{mode} rank 1 must not be bottom (team_n={team_n})");
+                for rank in 1..=team_n {
+                    let want_bottom = want_n > 0 && rank as i64 > team_n as i64 - want_n;
+                    assert_eq!(is_bottom(mode, rank, team_n), want_bottom, "{mode} {rank}/{team_n}");
+                }
+            }
+        }
+        // Small random battles: only the last rank counts as bottom.
+        let mut b = row(false);
+        (b.team_n, b.rank) = (3, 3);
+        assert_eq!(battle(&b, Some(&E)), "fed");
+        (b.team_n, b.rank) = (4, 3);
+        assert_eq!(battle(&b, Some(&E)), "loss");
+        b.rank = 4;
+        assert_eq!(battle(&b, Some(&E)), "fed");
+        (b.team_n, b.rank) = (5, 4);
+        assert_eq!(battle(&b, Some(&E)), "loss");
+        b.rank = 5;
+        assert_eq!(battle(&b, Some(&E)), "fed");
+        b.win = true;
+        b.rank = 4;
+        assert_eq!(battle(&b, Some(&E)), "win");
+        b.rank = 5;
+        assert_eq!(battle(&b, Some(&E)), "carried");
+    }
+
+    #[test]
+    fn tier_verdicts_and_xp_guards() {
+        let underdog = Some(crate::recent::TierRoom { my: 8, top: 10, min: 8, higher: 4 });
+        let big_top = Some(crate::recent::TierRoom { my: 10, top: 10, min: 8, higher: 0 });
+
+        // Win: underdog rank 1 needs damage >= 1.0x for underdog_carry, else plain carry.
+        let mut b = row(true);
+        (b.room, b.rank, b.damage) = (underdog, 1, 50_000.0);
+        assert_eq!(battle(&b, Some(&E)), "underdog_carry");
+        b.damage = 45_000.0;
+        assert_eq!(battle(&b, Some(&E)), "carry");
+
+        // Win: underdog feast vs top bully.
+        let mut b = row(true);
+        (b.room, b.rank, b.damage) = (underdog, 3, 50_000.0);
+        assert_eq!(battle(&b, Some(&E)), "underdog_feast");
+        b.damage = 35_000.0; // inflated XP rank without damage falls back to regular feast
+        assert_eq!(battle(&b, Some(&E)), "feast");
+        let mut b = row(true);
+        (b.room, b.rank, b.damage) = (big_top, 4, 75_000.0);
+        assert_eq!(battle(&b, Some(&E)), "top_bully");
+
+        // Loss: underdog tried needs damage >= 1.0x.
+        let mut b = row(false);
+        (b.room, b.rank, b.damage) = (underdog, 3, 50_000.0);
+        assert_eq!(battle(&b, Some(&E)), "underdog_tried");
+        b.damage = 40_000.0;
+        assert_eq!(battle(&b, Some(&E)), "loss");
+
+        // Loss: big top-tier with high damage but bottom XP rank (XP penalty) is NOT top_fail!
+        let mut b = row(false);
+        (b.room, b.rank, b.damage) = (big_top, 10, 75_000.0);
+        assert_eq!(battle(&b, Some(&E)), "fed");
+        b.damage = 30_000.0; // bottom rank + <0.65x damage -> top_fail
+        assert_eq!(battle(&b, Some(&E)), "top_fail");
+
+        // Loss: spared underdog early sinking -> underdog_jail; unspared instant -> instant.
+        let mut b = row(false);
+        (b.room, b.alive, b.life, b.log.spared) = (underdog, false, 200.0, Some(crate::recent::BlameSpared { by: 4, potential: 600_000.0 }));
+        assert_eq!(battle(&b, Some(&E)), "underdog_jail");
+        b.log.spared = None;
+        assert_eq!(battle(&b, Some(&E)), "instant");
     }
 }

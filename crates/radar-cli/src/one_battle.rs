@@ -1,8 +1,9 @@
 //! One battle of `serve`, from the lineup to the end of its live feed.
+mod hidden;
 use crate::capture::{self, Capture};
 use crate::cw;
 use crate::feed::{LiveFeed, Plans, Poll};
-use crate::serve::{replay_stamp, Served, Settle};
+use crate::serve::{parse_replay_stamp, replay_stamp, Served, Settle};
 use crate::{map_id, models_dir};
 use anyhow::Result;
 use radar_core::plan_a::{self, seat};
@@ -35,8 +36,52 @@ fn same_expected(a: &expected::ExpectedMap, b: &expected::ExpectedMap) -> bool {
         })
 }
 
-fn live_lines(state: &Mutex<Served>, tail: &Option<String>) -> Vec<String> {
+/// Activates the relay's `self_prior` only once current-battle fresh/live stats confirm the local seat is still `Hidden`.
+fn maybe_activate_self_prior(
+    pending: &std::sync::OnceLock<(relay::RecordingSeat, u16)>,
+    slot: &std::sync::OnceLock<(relay::RecordingSeat, u16)>,
+    players: &[fetch::RawPlayer],
+    me_idx: Option<usize>,
+    confirmed: bool,
+) {
+    if !confirmed || slot.get().is_some() {
+        return;
+    }
+    let Some(&(seat, prior)) = pending.get() else {
+        return;
+    };
+    let Some(me) = me_idx.and_then(|i| players.get(i)) else {
+        return;
+    };
+    if me.status != fetch::Status::Hidden
+        || me.account_id.as_deref() != Some(seat.id.to_string().as_str())
+    {
+        return;
+    }
+    let _ = slot.set((seat, prior));
+}
+
+/// Adds the feed's `line` to /live as `shown`; where the two differ, `raw` keeps the line itself for the log.
+fn show_line(state: &mut Served, raw: &mut Vec<(usize, String)>, shown: String, line: String) {
+    if shown != line {
+        raw.push((state.live.len(), line));
+    }
+    state.live.push(shown);
+}
+
+/// Applies the overlay to a fresh raw joint snapshot whenever the joint feed changed or a newly sunk ship altered server bias.
+fn apply_live_joint(state: &mut Served, hidden: &hidden::Overlay, joint_next: Option<crate::joint::JointDisplay>) {
+    if let Some(j) = joint_next {
+        state.joint = hidden.joint(j);
+    }
+}
+
+/// The battle's lines as the log has them: the feed's own, not the chances shown corrected for hidden players.
+fn live_lines(state: &Mutex<Served>, raw: &[(usize, String)], tail: &Option<String>) -> Vec<String> {
     let mut live = state.lock().unwrap().live.clone();
+    for (at, line) in raw {
+        live[*at].clone_from(line);
+    }
     live.extend(tail.iter().cloned());
     live
 }
@@ -326,6 +371,20 @@ where
     // deadline before starting own fetches. What it has fresh is not fetched, what it has older is shown like a row from
     let asked_at = tokio::time::Instant::now();
     let hedge_deadline = stats_relay.is_some_and(|r| !r.resting() && !r.hedge_resting()).then(|| asked_at + Duration::from_millis(relay::HEDGE_MS));
+    let recording_account = hidden::recording_account(&arena, &accounts, region, personal, &catalog);
+    let encounters = if arena.match_group.as_deref() == Some("pvp") {
+        parse_replay_stamp(arena.date_time.as_deref().unwrap_or_default()).map(|stamp| seen::before(data, &stamp)).unwrap_or_default()
+    } else { HashMap::new() };
+    let hidden = hidden::Overlay::new(
+        settle.learner.as_ref().filter(|_| personal).and_then(|l| l.history.clone()), encounters, map_id(&arena),
+    )
+    .with_own(replay_stamp(arena.date_time.as_deref().unwrap_or_default()), data, settle.learner.as_ref().is_some_and(|l| l.shared));
+    // the lookup's ticket and the players the cache wants pulled with it (`Answer::pulls`), for once this battle has all its own
+    let pulls = Arc::new(Mutex::new(None::<(String, Vec<u64>)>));
+    let pending_self_prior = Arc::new(std::sync::OnceLock::new());
+    let mut own_seats = arena.vehicles.iter().enumerate().filter(|(_, v)| v.relation == 0);
+    let me_idx = own_seats.next().filter(|_| own_seats.next().is_none()).map(|(i, _)| i);
+    let mut self_stats_confirmed = false;
     let mut relay_slots: Vec<RelaySlot> = stats_relay
         .map(|r| {
             relay_buckets(region, cw, &plan.players)
@@ -336,13 +395,22 @@ where
                     let (heard_tx, heard) = tokio::sync::oneshot::channel();
                     let r = r.clone();
                     let vortex = clients.vortex.clone();
+                    let pov = recording_account.filter(|seat| target == region && ids.contains(&seat.id));
+                    let pulls = pulls.clone();
+                    let slot = pending_self_prior.clone();
                     let job = tokio::spawn(async move {
-                        let mut answer = r.lookup_heard(target, ids, clans, Vec::new(), most_tasks, Some(heard_tx)).await;
+                        let mut answer = r.lookup_heard(target, ids, clans, Vec::new(), most_tasks, Some(heard_tx), pov).await;
+                        if let Some((seat, prior)) = pov.zip(answer.as_mut().and_then(|a| a.self_prior.take())) {
+                            let _ = slot.set((seat, prior));
+                        }
                         // the verification tasks it brought, one at a time beside this battle's own lookups and through their client
                         let tasks = answer.as_mut().map(|a| std::mem::take(&mut a.tasks)).unwrap_or_default();
                         if !tasks.is_empty() {
                             let r = r.clone();
                             tokio::spawn(async move { r.check(&vortex, target, tasks).await });
+                        }
+                        if let Some((ticket, ids)) = answer.as_mut().and_then(|a| a.ticket.clone().zip(Some(std::mem::take(&mut a.pulls)))).filter(|(_, ids)| target == region && !ids.is_empty()) {
+                            *pulls.lock().unwrap() = Some((ticket, ids));
                         }
                         answer
                     });
@@ -359,8 +427,6 @@ where
         })
         .unwrap_or_default();
 
-    // what the local table has seen of each account before this battle; shown for hidden profiles
-    let seen = seen::before(data, &replay_stamp(arena.date_time.as_deref().unwrap_or_default()));
     // ranked battles: the solo and ranked numbers, by account id, once they have come (`fetch::ranked`)
     let ranked = std::cell::RefCell::new(HashMap::<String, fetch::ranked::Ranked>::new());
     let build = |players: &[fetch::RawPlayer], catalog: &ships::Catalog, expected: &expected::ExpectedMap| {
@@ -368,17 +434,6 @@ where
         for p in view.allies.players.iter_mut().chain(&mut view.enemies.players) {
             let found = p.account_id.as_ref().and_then(|id| ranked.borrow().get(id).cloned());
             fetch::ranked::attach(p, found);
-        }
-        let ship = |id: u64| {
-            let s = catalog.get(&id.to_string());
-            let expected_damage = expected.get(&s.id).map_or(0.0, |e| e.damage);
-            seen::ShipFacts { expected_damage, tier: s.tier as f64, class: seen::class(&s.kind) }
-        };
-        for p in view.allies.players.iter_mut().chain(&mut view.enemies.players) {
-            p.seen = p.account_id.as_ref().and_then(|id| seen.get(&id.parse().ok()?).cloned());
-            if let Some(s) = p.seen.as_mut() {
-                s.pr = seen::models().estimate(&s.facts, seen::class(&p.ship.kind), ship);
-            }
         }
         view
     };
@@ -390,19 +445,20 @@ where
         }
         view
     };
-    let publish = |view: &battle::BattleView| -> Result<String> {
+    let publish = |view: &battle::BattleView, catalog: &ships::Catalog, expected: &expected::ExpectedMap| -> Result<String> {
         let battle = serde_json::to_string(view)?;
-        state.lock().unwrap().battle = Some(battle.clone());
+        let display = hidden.local(view, &battle, catalog, expected)?;
+        state.lock().unwrap().battle = Some(display);
         Ok(battle)
     };
     let initial = plan.clone().marked();
     let lineup = first(&initial.players, &catalog, &expected);
-    let battle = serde_json::to_string(&lineup)?;
+    let battle = hidden.local(&lineup, &serde_json::to_string(&lineup)?, &catalog, &expected)?;
     {
         let mut current = state.lock().unwrap();
         let generation = current.generation.wrapping_add(1);
         // For WG clan battles and cross-server WG battles /recent7 must resolve each account separately.
-        *current = Served { generation, battle: Some(battle), fetching: true, region: (!cw && !cw::has_foreign_wg(&plan.players, region)).then_some(region), pending_vote, ..Default::default() };
+        *current = Served { generation, battle: Some(battle), fetching: true, region: (!cw && !cw::has_foreign_wg(&plan.players, region)).then_some(region), pending_vote, explain: current.explain, ..Default::default() };
     }
     /// `Served::fetching` goes back to false however this battle ends: the replay import waits for it.
     struct Fetching<'a>(&'a Mutex<Served>);
@@ -450,6 +506,9 @@ where
     }
     let mut fetch_plan = plan.clone();
     for (i, row, _) in &shared.fresh {
+        if me_idx == Some(*i) {
+            self_stats_confirmed = true;
+        }
         fetch_plan.need_stats[*i] = false;
         // sync the adopted fresh row so opening extras never judge against stale local-cache fields
         fetch_plan.players[*i].apply(fetch::Update::Stats(row.clone()));
@@ -485,8 +544,9 @@ where
         changed = true;
     }
     let mut players = fetch_plan.players.clone();
+    maybe_activate_self_prior(&pending_self_prior, &hidden.self_prior, &players, me_idx, self_stats_confirmed);
     if changed {
-        publish(&first(&players, &catalog, &expected))?;
+        publish(&first(&players, &catalog, &expected), &catalog, &expected)?;
     }
 
     // The lookups run on their own task and report each player through this channel: rows fill while the
@@ -632,6 +692,9 @@ where
                         if is_stats {
                             dirty_stats[i] = true;
                             aged_at.remove(&i);
+                            if me_idx == Some(i) && matches!(players[i].status, fetch::Status::Hidden | fetch::Status::Ready) {
+                                self_stats_confirmed = true;
+                            }
                         } else {
                             dirty_meta[i] = true;
                         }
@@ -654,6 +717,9 @@ where
                     dirty_stats[i] = true;
                     aged.push((i, age));
                     aged_at.insert(i, now_urgent);
+                    if me_idx == Some(i) && age <= relay::STATS_FRESH {
+                        self_stats_confirmed = true;
+                    }
                 }
                 if let Some(mut fallback_plan) = deferred_ru_fetch.take() {
                     for &(i, _) in &filled {
@@ -681,7 +747,8 @@ where
                 dirty = true;
             }
             _ = tick.tick(), if dirty => {
-                publish(&first(&players, &catalog, &expected))?;
+                maybe_activate_self_prior(&pending_self_prior, &hidden.self_prior, &players, me_idx, self_stats_confirmed);
+                publish(&first(&players, &catalog, &expected), &catalog, &expected)?;
                 dirty = false;
             }
         }
@@ -700,6 +767,8 @@ where
             }
         }
     }
+    hidden.tables_changed();
+    maybe_activate_self_prior(&pending_self_prior, &hidden.self_prior, &players, me_idx, self_stats_confirmed);
     urgent.finish_initial();
     let mut win = win::WinProbability::default();
     let render = |players: &[fetch::RawPlayer], win: &win::WinProbability, catalog: &ships::Catalog, expected: &expected::ExpectedMap| {
@@ -715,11 +784,11 @@ where
     // no roster yet, so everyone counts as solo until the live feed has read it
     let plan_a = plans.map(|p| p.mode);
     let mut session = seat::Session::from_history(log_dir, &data.join("history-results.json"), &expected, &view.date_time);
-    let predict = |view: &battle::BattleView, session: &seat::Session| prediction(plan_a, &for_models(view), map_id(&arena), session, personal.then_some(data));
+    let predict = |view: &battle::BattleView, session: &seat::Session| prediction_detail(plan_a, &for_models(view), map_id(&arena), session, personal.then_some(data), Some(&hidden));
     let (first_win, branch) = predict(&view, &session);
     win = first_win;
     view.win = win.clone();
-    let mut battle = publish(&view)?;
+    let mut battle = publish(&view, &catalog, &expected)?;
     let uploading = relay.is_some() && arena.match_group.as_deref().is_some_and(|g| uploads.iter().any(|u| u == g));
     let log_file = log_path(log_dir, &arena, &view.date_time, uploading);
     // what the models are given of everyone, kept beside the battle: the personal correction learns from this alone
@@ -743,8 +812,15 @@ where
         let head = serde_json::from_str::<serde_json::Value>(&format!("{{\"battle\":{battle}}}")).ok();
         let told = head.and_then(|h| upload::registration(&h, arena.match_group.as_deref()?, region.code()));
         if let Some(told) = told {
-            let r = r.clone();
-            tokio::spawn(async move { r.register(told).await });
+            let secret = (told.mode == "pvp").then(|| players.iter().filter(|p| p.status == fetch::Status::Hidden).filter_map(|p| p.account_id.as_ref()?.parse().ok()).collect());
+            let (r, slot, ours) = (r.clone(), hidden.server.clone(), view.allies.players.len());
+            let ids: Vec<i64> = told.roster.iter().map(|(id, _)| *id as i64).collect();
+            let me = view.allies.players.iter().find(|p| p.is_self).and_then(|p| p.account_id.as_ref()?.parse().ok());
+            tokio::spawn(async move {
+                if let Some(bias) = r.register(told, secret).await {
+                    let _ = slot.set(hidden::biases(ids, bias, ours, me));
+                }
+            });
         }
     }
     let keep = async |cache: &mut cache::PlayerCache,
@@ -860,18 +936,14 @@ where
             .date_time
             .as_deref()
             .and_then(|dt| crate::joint::parse_local_battle_time_utc(dt, None));
-        f.enable_joint(crate::joint::JointConfig {
-            region,
-            start_utc,
-            battle_meta_base: capture.data["battle_meta"].clone(),
-            arena_vehicles: arena.vehicles.clone(),
-        });
+        f.enable_joint(crate::joint::JointConfig::new(region, start_utc, &capture.data["battle_meta"], &arena), &arena);
         if log.is_some() && record_to_disk {
-            f.capture();
+            f.capture(uploading);
         }
     }
     // the closing stake of the feed once it is over (`close`)
     let mut tail: Option<String> = None;
+    let mut raw_lines = Vec::new();
     if let Some((feed, game)) = feed.as_mut().zip(radar_core::streamer::game_of(file)) {
         feed.streamer(radar_core::streamer::read(game));
     }
@@ -948,6 +1020,9 @@ where
                         dirty_stats[i] = true;
                         aged.push((i, age));
                         aged_at.insert(i, now_urgent);
+                        if me_idx == Some(i) && age <= relay::STATS_FRESH {
+                            self_stats_confirmed = true;
+                        }
                         (rescore, round) = (true, true);
                     }
                     dirty = true;
@@ -987,6 +1062,9 @@ where
                 if !players[i].refresh(update) {
                     continue; // failed: the cached numbers stay
                 }
+                if stats && me_idx == Some(i) {
+                    self_stats_confirmed = true;
+                }
                 if cw {
                     if let Some(real) = players[i].wg_region() {
                         cache.refreshed(real, &players[i], opts, stats);
@@ -1003,6 +1081,9 @@ where
                 if stats {
                     dirty_stats[i] = true;
                     aged_at.remove(&i);
+                    if me_idx == Some(i) && matches!(players[i].status, fetch::Status::Hidden | fetch::Status::Ready) {
+                        self_stats_confirmed = true;
+                    }
                 } else {
                     dirty_meta[i] = true;
                 }
@@ -1071,11 +1152,17 @@ where
                 st.region = None;
             }
         }
-        if dirty {
+        if tables_changed { hidden.tables_changed(); }
+        maybe_activate_self_prior(&pending_self_prior, &hidden.self_prior, &players, me_idx, self_stats_confirmed);
+        let late = hidden.late();
+        if dirty || late {
             let mut view = render(&players, &win, &catalog, &expected);
             // the win rates exist: rows being asked for again must not send the whole panel back to waiting
             view.pending.retain(|what| what != "stats");
-            battle = publish(&view)?;
+            battle = publish(&view, &catalog, &expected)?;
+            if let Some(j) = feed.as_ref().and_then(LiveFeed::joint_display) {
+                state.lock().unwrap().joint = hidden.joint(j.clone());
+            }
         }
         // a round's stats, the refresh, the ranked numbers or the full mode's, or everything asked for, have landed: the
         // cache, and the log's first line as the battle now stands (not before the rows the urgent answer filled are in)
@@ -1100,7 +1187,7 @@ where
         }
         if cache_event || tables_changed || full_or_ranked_came {
             if let Some(path) = &log_file {
-                let live = live_lines(state, &tail);
+                let live = live_lines(state, &raw_lines, &tail);
                 match check_log_dir(data, path).and_then(|()| write_log(path, &battle, &seats, &live, &capture.data)) {
                     Ok(file) => log = Some(file),
                     Err(e) => eprintln!("留底没更新: {e:#}"),
@@ -1120,9 +1207,6 @@ where
             let (clients, expected) = (clients.clone(), expected.clone());
             ranked_job.spawn(async move { drop(tx.send(fetch::ranked::fetch_ranked(&clients, region, &asked, &expected).await)) });
         }
-        if !fetching && refreshing == 0 && lookups.is_empty() {
-            state.lock().unwrap().fetching = false; // nothing more goes into the player cache from here
-        }
         if complete {
             fetching = false;
             let vs = clients.vortex.stats();
@@ -1136,6 +1220,18 @@ where
                 vs.peak,
             );
         }
+        if !fetching && refreshing == 0 && lookups.is_empty() {
+            state.lock().unwrap().fetching = false; // nothing more goes into the player cache from here
+            // requests, left to finish if the battle ends first, like the verification tasks.
+            if let Some((relay, (ticket, ids))) = relay.cloned().zip(pulls.lock().unwrap().take()) {
+                let clients = clients.clone();
+                tokio::spawn(async move {
+                    let stats = fetch::pull_for_cache(&clients, region, &ids).await;
+                    eprintln!("共享缓存：替它拉到 {}/{} 人", stats.len(), ids.len());
+                    relay.upload(&ticket, stats, Vec::new(), Vec::new()).await;
+                });
+            }
+        }
         // Flush once, before the settler can append. Keep the original stake and log on a failed rewrite.
         let mut finish = |f: Option<LiveFeed>, log: &mut Option<std::fs::File>, tail: &mut Option<String>, interrupted: bool| {
             let Some(mut f) = f else { return };
@@ -1146,7 +1242,7 @@ where
             };
             if joint_changed {
                 if let Some(j) = f.joint_display() {
-                    state.lock().unwrap().joint = j.clone();
+                    state.lock().unwrap().joint = hidden.joint(j.clone());
                 }
             }
             if !interrupted {
@@ -1168,6 +1264,11 @@ where
                 if !f.attached() { Ok(Poll::Idle) } else { f.poll() }
             })
         };
+        if matches!(poll, Some(Ok(Poll::Idle))) && feed.as_mut().is_some_and(LiveFeed::idle_joint) {
+            if let Some(j) = feed.as_ref().and_then(LiveFeed::joint_display) {
+                state.lock().unwrap().joint = hidden.joint(j.clone());
+            }
+        }
         match poll {
             Some(Ok(Poll::Line(line))) => {
                 let frame = serde_json::from_value(line["live"].clone()).ok();
@@ -1181,18 +1282,17 @@ where
                 let joint_changed = feed
                     .as_mut()
                     .is_some_and(|f| f.advance_joint(&line, &catalog, &capture, &view));
-                let joint_next = joint_changed
+                let (shown_line, sunk_changed) = hidden.live(line, line_str.clone());
+                let joint_next = (joint_changed || sunk_changed)
                     .then(|| feed.as_ref().and_then(LiveFeed::joint_display).cloned())
                     .flatten();
                 let mut state = state.lock().unwrap();
-                state.live.push(line_str);
+                show_line(&mut state, &mut raw_lines, shown_line, line_str);
                 if frame.is_some() {
                     state.frames.extend(frame);
                     state.frames_gen = state.frames_gen.wrapping_add(1);
                 }
-                if let Some(j) = joint_next {
-                    state.joint = j;
-                }
+                apply_live_joint(&mut state, &hidden, joint_next);
             }
             Some(Ok(Poll::Ended)) => {
                 finish(feed.take(), &mut log, &mut tail, false);
@@ -1207,9 +1307,9 @@ where
                 if urgent.release(&mut players) {
                     let mut view = render(&players, &win, &catalog, &expected);
                     view.pending.retain(|what| what != "stats");
-                    battle = publish(&view)?;
+                    battle = publish(&view, &catalog, &expected)?;
                     if let Some(path) = &log_file {
-                        let live = live_lines(state, &tail);
+                        let live = live_lines(state, &raw_lines, &tail);
                         if let Err(e) = check_log_dir(data, path).and_then(|()| write_log(path, &battle, &seats, &live, &capture.data)) {
                             eprintln!("留底没更新: {e:#}");
                         }
@@ -1218,7 +1318,7 @@ where
                 if fetching || refreshing > 0 || !lookups.is_empty() || clans_pending || dirty_stats.iter().any(|&d| d) || dirty_meta.iter().any(|&d| d) {
                     keep(&mut cache, &players, &mut dirty_stats, &mut dirty_meta, &mut aged, &mut aged_at, !fetching).await;
                     if let Some(path) = &log_file {
-                        let live = live_lines(state, &tail);
+                        let live = live_lines(state, &raw_lines, &tail);
                         if let Err(e) = check_log_dir(data, path).and_then(|()| write_log(path, &battle, &seats, &live, &capture.data)) {
                             eprintln!("留底没更新: {e:#}");
                         }
@@ -1240,7 +1340,17 @@ where
             }
             None => settle.poll(),
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // 胜率解读 is worked out beside the line: shown a moment after it, not a round later
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(f) = &mut feed {
+            let level = state.lock().unwrap().explain;
+            if f.explain(level) {
+                if let Some(j) = f.joint_display() {
+                    state.lock().unwrap().joint = hidden.joint(j.clone());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
 }
 
@@ -1298,6 +1408,11 @@ fn forecast(plan_a: Option<plan_a::Mode>, view: &battle::BattleView, map: &str, 
 }
 
 pub(crate) fn prediction(plan_a: Option<plan_a::Mode>, view: &battle::BattleView, map: &str, session: &seat::Session, personal: Option<&Path>) -> (win::WinProbability, &'static str) {
+    prediction_detail(plan_a, view, map, session, personal, None)
+}
+
+fn prediction_detail(plan_a: Option<plan_a::Mode>, view: &battle::BattleView, map: &str, session: &seat::Session, personal: Option<&Path>, overlay: Option<&hidden::Overlay>) -> (win::WinProbability, &'static str) {
+    if let Some(o) = overlay { o.reset_personal(); }
     if win::clan(view) || view.allies.players.is_empty() || view.enemies.players.is_empty() {
         return (win::WinProbability::default(), "not_applicable");
     }
@@ -1305,8 +1420,13 @@ pub(crate) fn prediction(plan_a: Option<plan_a::Mode>, view: &battle::BattleView
     win.margin = win.margin.filter(|p| p.is_finite());
     if let Some(mode) = plan_a {
         let me = view.allies.players.iter().find(|p| p.is_self).and_then(|p| p.account_id.as_deref()?.parse::<i64>().ok()).filter(|a| *a > 0);
-        let adapters = personal.zip(me).map(|(data, me)| plan_a::personal::load(&plan_a::personal::file(data, me), mode.hyper()));
+        let adapters = personal.zip(me).zip(plan_a::personal::source(view))
+            .map(|((data, me), hidden)| plan_a::personal::load(&plan_a::personal::for_source(data, me, hidden), mode.hyper()));
+        let learned = adapters.as_ref().map(|a| a.pre.n_battles);
         if let Some(p) = plan_a::forecast(mode, view, session, adapters) {
+            if let Some((o, n)) = overlay.zip(learned).filter(|_| view.mode == "pvp" && plan_a::personal::source(view) == Some(true)) {
+                o.personal(p, plan_a::forecast(mode, view, session, None), n as f64);
+            }
             win.margin = p.is_finite().then_some(p);
             return (win, mode.arg());
         }
@@ -2126,6 +2246,37 @@ mod tests {
 
     static UNRECORDED_LOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    #[test]
+    fn maybe_activate_self_prior_requires_confirmed_matching_hidden_self() {
+        let seat = relay::RecordingSeat { id: 81, class: relay::ShipClass::Bb };
+        let make_me = |id: Option<&str>, status: fetch::Status| {
+            let mut p = fetch::RawPlayer::new("Me");
+            p.account_id = id.map(str::to_owned);
+            p.status = status;
+            p
+        };
+
+        // 1. Unconfirmed stale Hidden hit must NOT activate self_prior.
+        let pending = std::sync::OnceLock::from((seat, 2250));
+        let slot = std::sync::OnceLock::new();
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("81"), fetch::Status::Hidden)], Some(0), false);
+        assert!(slot.get().is_none());
+
+        // 2. Confirmed Ready (hidden -> public transition) must NOT activate self_prior.
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("81"), fetch::Status::Ready)], Some(0), true);
+        assert!(slot.get().is_none());
+
+        // 3. Confirmed Hidden with mismatched account id or missing/invalid me_idx must NOT activate.
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("82"), fetch::Status::Hidden)], Some(0), true);
+        assert!(slot.get().is_none());
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("81"), fetch::Status::Hidden)], None, true);
+        assert!(slot.get().is_none());
+
+        // 4. Confirmed Hidden with unique matching account activates once.
+        maybe_activate_self_prior(&pending, &slot, &[make_me(Some("81"), fetch::Status::Hidden)], Some(0), true);
+        assert_eq!(slot.get(), Some(&(seat, 2250)));
+    }
+
     #[tokio::test]
     #[ignore = "needs the two CN replay streams and definitions in docs/testing.md"]
     async fn cn_roster_real_old_time_late_and_manual() {
@@ -2259,6 +2410,18 @@ mod tests {
     }
 
     #[test]
+    fn a_rewritten_log_has_the_lines_of_the_feed_not_those_shown() {
+        let (state, mut raw) = (Mutex::new(Served::default()), Vec::new());
+        for (shown, line) in [("a", "a"), ("b shown", "b"), ("c", "c"), ("d shown", "d")] {
+            show_line(&mut state.lock().unwrap(), &mut raw, shown.into(), line.into());
+        }
+        // the settlement comes in from another thread
+        state.lock().unwrap().live.push("settled".into());
+        assert_eq!(live_lines(&state, &raw, &Some("tail".into())), ["a", "b", "c", "d", "settled", "tail"]);
+        assert_eq!(state.lock().unwrap().live, ["a", "b shown", "c", "d shown", "settled"]);
+    }
+
+    #[test]
     fn late_refresh_keeps_the_settlement_after_the_closing_stake() {
         let dir = std::env::temp_dir().join(format!("radar-late-research-{}",std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2313,6 +2476,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_rows_do_not_wait_for_an_unknown_ship_or_new_expected_values() {
+        if radar_model_sys::is_stub() { return; }
         let _guard = UNRECORDED_LOG_LOCK.lock().await;
         let data = std::env::temp_dir().join(format!("potato-radar-first-rows-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
@@ -2389,6 +2553,7 @@ mod tests {
 
     #[test]
     fn ranked_numbers_move_the_pre_battle_odds() {
+        if radar_model_sys::is_stub() { return; }
         // seven a side, all alike in random battles; ours are strong in ranked
         let vehicles: Vec<String> = (1..=14).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i <= 7 { 1 } else { 2 })).collect();
         let arena = arena::parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"ranked","playersPerTeam":7,"mapName":"spaces/00_CO_ocean"}}"#, vehicles.join(",")).as_bytes()).unwrap();
@@ -2411,10 +2576,12 @@ mod tests {
         assert!(if ally { read > shown } else { read < shown }, "{shown} {read}");
     }
 
-    /// (`personal_cap`), and by nothing when it learned from a model that knew nobody (`personal::blind`).
+    /// when it learned from a model that knew nobody (`personal::blind`).
     #[test]
-    fn the_personal_correction_moves_the_forecast_by_half_a_logit_at_most() {
+    fn the_personal_correction_moves_the_forecast_within_bounds() {
+        if radar_model_sys::is_stub() { return; }
         use plan_a::personal::{self, Personal};
+        use radar_model_sys::{call, op, StepIn};
         // twelve a side, all alike; the user is P1
         let vehicles: Vec<String> = (1..=24).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i == 1 { 0 } else if i <= 12 { 1 } else { 2 })).collect();
         let arena = arena::parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"pvp","playersPerTeam":12,"mapName":"spaces/00_CO_ocean"}}"#, vehicles.join(",")).as_bytes()).unwrap();
@@ -2425,28 +2592,26 @@ mod tests {
         let view = battle::build(&arena, game::Region::Asia, raws, &ships::Catalog::load(None), &expected);
         let data = std::env::temp_dir().join(format!("potato-radar-cap-{}", std::process::id()));
         std::fs::create_dir_all(&data).unwrap();
-        let logit = || {
-            let p = forecast(Some(plan_a::Mode::NoApi), &view, "00_CO_ocean", &seat::Session::default(), Some(&data)).margin.unwrap();
-            (p / (1.0 - p)).ln()
-        };
-        let hyper = plan_a::Mode::NoApi.hyper();
-        let moved_with = |s0: f64, h0: f64, n_battles: u64, fresh: f64| {
-            let mut me = Personal::new(hyper);
-            (me.pre.s0, me.pre.h0, me.pre.n_battles) = (s0, h0, n_battles);
+        let chance = || forecast(Some(plan_a::Mode::NoApi), &view, "00_CO_ocean", &seat::Session::default(), Some(&data)).margin.unwrap();
+        // the chance after `n` battles, each called `z` beforehand, every one won or every one lost
+        let after = |n: usize, z: f64, won: bool| {
+            let mut me = Personal::new(plan_a::Mode::NoApi.hyper());
+            for i in 0..n {
+                let one = StepIn { adapter: me.pre, z, won, cls: "Cruiser".into(), in_div: false, worth: None, id: format!("battle-{i}") };
+                me.pre = call::<_, (bool, plan_a::personal::Adapter)>(op::STEP, &one).unwrap().1;
+            }
             personal::save(&me, &personal::file(&data, 1)).unwrap();
-            logit() - fresh
+            chance()
         };
-        let fresh = logit(); // no file yet
-        let (up, down) = (moved_with(40.0, 5.0, 20, fresh), moved_with(-40.0, 5.0, 20, fresh));
-        // a small one goes in whole: 1.5 / (5 + λ0)
-        let small = moved_with(1.5, 5.0, 20, fresh);
-        // 200 battles whose chances were all 50%: p(1 − p) = 0.25 each
-        let weights = (1.0 - hyper.gamma.powi(200)) / (1.0 - hyper.gamma);
-        let blind = moved_with(40.0, 0.25 * weights, 200, fresh);
+        let fresh = chance(); // no file yet
+        let (won, lost) = (after(20, 0.0, true), after(20, 0.0, false));
+        // never expected to win and always winning: still no certainty
+        let (far, further) = (after(200, -2.0, true), after(600, -2.0, true));
+        let blind = after(400, 0.0, true);
         std::fs::remove_dir_all(&data).unwrap();
-        assert!((up - 0.5).abs() < 1e-9 && (down + 0.5).abs() < 1e-9, "{up} {down}");
-        assert!((small - 1.5 / (5.0 + hyper.lam0)).abs() < 1e-9, "{small}");
-        assert!(blind.abs() < 1e-9, "{blind}");
+        assert!(lost < fresh && fresh < won, "{lost} {fresh} {won}");
+        assert!(fresh < far && far < 0.75 && (far - further).abs() < 1e-9 && lost > 0.25, "{far} {further}");
+        assert!((blind - fresh).abs() < 1e-9, "{blind}");
     }
 
     #[test]
@@ -3798,6 +3963,84 @@ mod tests {
         assert_eq!(reports, vec![1, 3]);
     }
 
+    /// `Answer::pulls`: fetched only once the battle's own rows are in, and uploaded with the lookup's ticket.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn players_the_cache_asks_for_are_pulled_after_the_battles_own_and_sent_up() {
+        let data = std::env::temp_dir().join(format!("potato-radar-pulls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("expected.json"), r#"{"data":{"3248404240":{"average_damage_dealt":50000.0,"average_frags":0.8,"win_rate":50.0}}}"#).unwrap();
+        let file = data.join("tempArenaInfo.json");
+        std::fs::write(
+            &file,
+            r#"{"clientVersionFromXml":"15,11,0,1","vehicles":[{"id":1,"name":"Ally1","relation":0,"shipId":3248404240},{"id":2,"name":"Enemy1","relation":2,"shipId":3248404240}],"matchGroup":"pvp","dateTime":"18.12.2026 06:00:00"}"#,
+        )
+        .unwrap();
+        write_test_roster_files(&data, &[(1, 2_000_001_001, "Ally1"), (2, 2_000_002_001, "Enemy1")]);
+        let lookup = serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": "t1", "pulls": [3001, 3002]}).to_string();
+        let (addr, srv) = stand_in_relay(vec![("/v1/lookup", "200 OK", lookup), ("/v1/upload", "204 No Content", String::new())]).await;
+        std::fs::write(data.join(relay::PLACE_FILE), serde_json::json!({"urls": [format!("http://{addr}")], "ca": "", "issued": 1, "public": false}).to_string()).unwrap();
+        std::fs::write(data.join("relay-key.txt"), "1.secret\n").unwrap();
+        let relay = Arc::new(Relay::new_plain_for_test(&data).unwrap());
+        relay.warm().await;
+
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut clients = fetch::Clients::new().unwrap();
+        let log = order.clone();
+        clients.vortex.answer = Some(Arc::new(move |url: &str| {
+            log.lock().unwrap().push(url.to_string());
+            let id = url.trim_end_matches('/').rsplit('/').find(|s| s.parse::<u64>().is_ok()).unwrap().to_string();
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {id: {"hidden_profile": true}}})))
+        }));
+        let state = Arc::new(Mutex::new(Served::default()));
+        let mut settle = Settle { settler: Settler::new(data.clone(), data.join("no-replays"), None), current: String::new(), state: state.clone(), learner: None };
+        let mut ticks = 0usize;
+        let (own, all) = (order.clone(), order.clone());
+        one_battle_with(
+            &file,
+            arena::read_arena(&file).unwrap(),
+            game::Region::Asia, RegionSource::Detected,
+            &data,
+            fetch::Options::default(),
+            false,
+            None,
+            Some(&relay),
+            None,
+            &[],
+            &state,
+            &data,
+            &mut settle,
+            move || {
+                ticks += 1;
+                all.lock().unwrap().len() > 4 || ticks > 100
+            },
+            clients,
+            move |_clients, _region, plan, _opts, tx, refresh| {
+                let own = own.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    for (i, p) in plan.players.iter().enumerate() {
+                        let mut p = p.clone();
+                        p.status = fetch::Status::Ready;
+                        drop(tx.send((i, fetch::Update::Stats(p), refresh)));
+                        drop(tx.send((i, fetch::Update::Extras(None, None), refresh)));
+                    }
+                    own.lock().unwrap().push("own".into());
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(10), srv).await.expect("stand-in relay timed out").unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+        assert_eq!(got[0].1["most_pulls"], 4);
+        assert_eq!((got[1].0.as_str(), &got[1].1["ticket"]), ("/v1/upload", &serde_json::json!("t1")));
+        let ids: Vec<u64> = got[1].1["stats"].as_array().unwrap().iter().map(|r| r[0].as_u64().unwrap()).collect();
+        assert_eq!(ids, [3001, 3002]);
+        let order = order.lock().unwrap();
+        assert!(order[0] == "own" && order.len() == 5 && order[1..].iter().all(|u| u.contains("/300")), "{order:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn fast_own_lookup_before_urgent_and_late_replacement_persist_age_zero_and_log() {
         struct AgedUrgent;
@@ -3939,12 +4182,12 @@ mod tests {
             vehicle(":Bot", 1),
         ];
         let stale = ids([
-            ("stale_a".into(), 676_290_577),
+            ("stale_a".into(), 500_000_901),
             ("stale_b".into(), 500_000_001),
             ("stale_c".into(), 500_000_002),
         ]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &stale), Asia);
-        let bot_only = ids([(":Bot".into(), 676_290_577)]);
+        let bot_only = ids([(":Bot".into(), 500_000_901)]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &bot_only), Asia);
     }
 
@@ -3963,7 +4206,7 @@ mod tests {
         let allies_na = ids([
             ("me".into(), 1_500_000_000),
             ("ally1".into(), 1_500_000_001),
-            ("e1".into(), 676_290_577),
+            ("e1".into(), 500_000_901),
             ("e2".into(), 500_000_001),
             ("e3".into(), 500_000_002),
             ("e4".into(), 500_000_003),
@@ -3972,7 +4215,7 @@ mod tests {
         // Allies tie (1 NA vs 1 EU) -> no majority -> passed Asia even though enemies are EU
         let allies_tie = ids([
             ("me".into(), 1_500_000_000),
-            ("ally1".into(), 676_290_577),
+            ("ally1".into(), 500_000_901),
             ("e1".into(), 500_000_001),
             ("e2".into(), 500_000_002),
             ("e3".into(), 500_000_003),
@@ -3981,7 +4224,7 @@ mod tests {
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &allies_tie), Asia);
         // Enemies only -> passed Asia
         let enemies_only = ids([
-            ("e1".into(), 676_290_577),
+            ("e1".into(), 500_000_901),
             ("e2".into(), 500_000_001),
             ("e3".into(), 500_000_002),
         ]);
@@ -3999,9 +4242,9 @@ mod tests {
             vehicle("a4", 1),
         ];
         let eu_majority = ids([
-            ("me".into(), 676_290_577),
+            ("me".into(), 500_000_901),
             ("a1".into(), 500_000_001),
-            ("a2".into(), 2_031_646_775),
+            ("a2".into(), 2_000_000_910),
         ]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &eu_majority), Eu);
         assert_eq!(region_from_roster(Asia, RegionSource::Forced, &vehicles, &eu_majority), Asia);
@@ -4014,14 +4257,14 @@ mod tests {
         ]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &non_positive), Asia);
         let tie = ids([
-            ("me".into(), 676_290_577),
-            ("a1".into(), 2_031_646_775),
+            ("me".into(), 500_000_901),
+            ("a1".into(), 2_000_000_910),
         ]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &tie), Asia);
         let plurality_not_majority = ids([
-            ("me".into(), 676_290_577),
+            ("me".into(), 500_000_901),
             ("a1".into(), 500_000_001),
-            ("a2".into(), 2_031_646_775),
+            ("a2".into(), 2_000_000_910),
             ("a3".into(), 1_500_000_000),
         ]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &plurality_not_majority), Asia);
@@ -4029,7 +4272,7 @@ mod tests {
             ("me".into(), 0),
             ("a1".into(), -1),
             ("a2".into(), -2),
-            ("a3".into(), 676_290_577),
+            ("a3".into(), 500_000_901),
             ("a4".into(), 500_000_001),
         ]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &non_positive_excluded), Eu);
@@ -4050,7 +4293,7 @@ mod tests {
             vehicle("enemy2", 2),
         ];
         let stale = ids([
-            ("me".into(), 676_290_577),
+            ("me".into(), 500_000_901),
             ("old_eu_1".into(), 500_000_001),
             ("old_cn_1".into(), 7_000_000_001),
         ]);
@@ -4059,7 +4302,7 @@ mod tests {
         assert!(kept.is_empty(), "stale roster with cross-realm ids must yield no kept ids: {kept:?}");
 
         let matched_eu = ids([
-            ("me".into(), 676_290_577),
+            ("me".into(), 500_000_901),
             ("ally1".into(), 500_000_001),
         ]);
         let (region, kept, dropped) = resolve_roster(Asia, RegionSource::Detected, &vehicles, matched_eu);
@@ -4073,14 +4316,14 @@ mod tests {
         use game::Region::*;
         let vehicles = vec![vehicle("me", 0), vehicle("ally1", 1), vehicle("enemy1", 2)];
         let mixed = ids([
-            ("me".into(), 2_031_646_775),
-            ("ally1".into(), 676_290_577),
+            ("me".into(), 2_000_000_910),
+            ("ally1".into(), 500_000_901),
             ("enemy1".into(), 7_000_000_001),
         ]);
         for source in [RegionSource::Detected, RegionSource::Forced] {
             let (region, kept, dropped) = resolve_roster(Asia, source, &vehicles, mixed.clone());
             assert_eq!(region, Asia);
-            assert_eq!(kept, ids([("me".into(), 2_031_646_775)]));
+            assert_eq!(kept, ids([("me".into(), 2_000_000_910)]));
             assert_eq!(dropped, 2);
         }
     }
@@ -4094,34 +4337,34 @@ mod tests {
             vehicle(":Bot", 2),
         ];
         let one_of_three = ids([
-            ("me".into(), 2_031_646_775),
-            ("stale1".into(), 2_031_646_776),
-            ("stale2".into(), 2_031_646_777),
+            ("me".into(), 2_000_000_910),
+            ("stale1".into(), 2_000_000_911),
+            ("stale2".into(), 2_000_000_912),
         ]);
         assert!(filter_battle_roster(&vehicles, one_of_three).is_empty());
 
         let two_of_five = ids([
-            ("me".into(), 2_031_646_775),
-            ("a1".into(), 2_031_646_776),
-            ("stale1".into(), 2_031_646_777),
-            ("stale2".into(), 2_031_646_778),
-            ("stale3".into(), 2_031_646_779),
+            ("me".into(), 2_000_000_910),
+            ("a1".into(), 2_000_000_911),
+            ("stale1".into(), 2_000_000_912),
+            ("stale2".into(), 2_000_000_913),
+            ("stale3".into(), 2_000_000_914),
         ]);
         assert!(filter_battle_roster(&vehicles, two_of_five).is_empty());
 
         let two_of_four = ids([
-            ("me".into(), 2_031_646_775),
-            ("a1".into(), 2_031_646_776),
-            ("stale1".into(), 2_031_646_777),
-            ("stale2".into(), 2_031_646_778),
+            ("me".into(), 2_000_000_910),
+            ("a1".into(), 2_000_000_911),
+            ("stale1".into(), 2_000_000_912),
+            ("stale2".into(), 2_000_000_913),
         ]);
         let kept = filter_battle_roster(&vehicles, two_of_four);
         assert_eq!(kept.len(), 2);
         assert!(kept.contains_key("me") && kept.contains_key("a1"));
 
-        let with_bot = ids([("me".into(), 2_031_646_775), (":Bot".into(), 1)]);
+        let with_bot = ids([("me".into(), 2_000_000_910), (":Bot".into(), 1)]);
         let kept = filter_battle_roster(&vehicles, with_bot);
-        assert_eq!(kept, ids([("me".into(), 2_031_646_775)]));
+        assert_eq!(kept, ids([("me".into(), 2_000_000_910)]));
     }
 
     /// The roster's bot entries do not count toward "fewer than half are this battle's": a co-op battle of one human
@@ -4129,14 +4372,14 @@ mod tests {
     #[test]
     fn bot_entries_do_not_make_a_roster_stale() {
         let mut vehicles = vec![vehicle("me", 0)];
-        let mut roster = vec![("me".to_string(), Roster { human: Some(2_031_646_775), has_bot: false })];
+        let mut roster = vec![("me".to_string(), Roster { human: Some(2_000_000_910), has_bot: false })];
         for i in 0..11 {
             let name = format!(":Bot{i}:");
             vehicles.push(vehicle(&name, if i < 5 { 1 } else { 2 }));
             roster.push((name, Roster { human: None, has_bot: true }));
         }
         let kept = filter_battle_roster(&vehicles, roster.into_iter().collect());
-        assert_eq!(kept.get("me"), Some(&Roster { human: Some(2_031_646_775), has_bot: false }));
+        assert_eq!(kept.get("me"), Some(&Roster { human: Some(2_000_000_910), has_bot: false }));
         assert_eq!(kept.len(), 12, "bot entries of this battle's seats stay: {kept:?}");
     }
 
@@ -4159,7 +4402,7 @@ mod tests {
             vehicle("e1", 2),
             vehicle("e2", 2),
         ];
-        let one_voter = ids([("me".into(), 676_290_577)]);
+        let one_voter = ids([("me".into(), 500_000_901)]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &one_voter), Asia);
         let (region, kept, dropped) = resolve_roster(Asia, RegionSource::Guessed, &vehicles, one_voter);
         assert_eq!(region, Asia);
@@ -4167,14 +4410,14 @@ mod tests {
         assert_eq!(dropped, 1);
 
         let one_own_two_enemies = ids([
-            ("me".into(), 676_290_577),
+            ("me".into(), 500_000_901),
             ("e1".into(), 500_000_001),
             ("e2".into(), 500_000_002),
         ]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &one_own_two_enemies), Asia);
 
         let two_own = ids([
-            ("me".into(), 676_290_577),
+            ("me".into(), 500_000_901),
             ("a1".into(), 500_000_001),
         ]);
         assert_eq!(region_from_roster(Asia, RegionSource::Guessed, &vehicles, &two_own), Eu);
@@ -4206,11 +4449,11 @@ mod tests {
             vehicle("e2", 2),
         ];
         assert!(!roster_wait_done(RosterWait::Vote, &arena_of(&vehicles), &HashMap::new()));
-        assert!(!roster_wait_done(RosterWait::Vote, &arena_of(&vehicles), &ids([("me".into(), 676_290_577), ("e1".into(), 500_000_001), ("e2".into(), 500_000_002)])));
-        assert!(roster_wait_done(RosterWait::Vote, &arena_of(&vehicles), &ids([("me".into(), 676_290_577), ("a1".into(), 500_000_001)])));
+        assert!(!roster_wait_done(RosterWait::Vote, &arena_of(&vehicles), &ids([("me".into(), 500_000_901), ("e1".into(), 500_000_001), ("e2".into(), 500_000_002)])));
+        assert!(roster_wait_done(RosterWait::Vote, &arena_of(&vehicles), &ids([("me".into(), 500_000_901), ("a1".into(), 500_000_001)])));
 
         let solo_arena = vec![vehicle("me", 0), vehicle(":Bot", 2)];
-        assert!(roster_wait_done(RosterWait::Vote, &arena_of(&solo_arena), &ids([("me".into(), 676_290_577)])));
+        assert!(roster_wait_done(RosterWait::Vote, &arena_of(&solo_arena), &ids([("me".into(), 500_000_901)])));
 
         let three_humans = vec![vehicle("me", 0), vehicle("a1", 1), vehicle("e1", 2)];
         assert!(!roster_wait_done(RosterWait::Complete, &arena_of(&three_humans), &ids([("me".into(), 1), ("a1".into(), 2)])));
@@ -4561,7 +4804,7 @@ mod tests {
     #[tokio::test]
     async fn audit_u18_12_no_vote_wait_without_two_own_side_humans() {
         let vehicles = vec![vehicle("me", 0), vehicle("enemy1", 2)];
-        let me_only = ids([("me".into(), 676_290_577)]);
+        let me_only = ids([("me".into(), 500_000_901)]);
         assert!(
             roster_wait_done(RosterWait::Vote, &arena_of(&vehicles), &me_only),
             "1v1 with 1 own-side human can never reach 2 own-side voters"
@@ -5254,6 +5497,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn junction_at_live_log_refuses_logging_while_battle_radar_keeps_working() {
+        if radar_model_sys::is_stub() { return; }
         let root = std::env::temp_dir().join(format!("potato-radar-live-log-junc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let _clean = CleanDir(root.clone());
@@ -5756,6 +6000,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_tables_do_not_hold_prebattle_or_live_feed() {
+        if radar_model_sys::is_stub() { return; }
         let _guard = UNRECORDED_LOG_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("potato-radar-p12a-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5888,6 +6133,7 @@ mod tests {
 
     #[tokio::test]
     async fn ship_and_expected_updates_apply_independently_and_cancel_on_new_battle() {
+        if radar_model_sys::is_stub() { return; }
         let _guard = UNRECORDED_LOG_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("potato-radar-p12a-indep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6043,6 +6289,7 @@ mod tests {
 
     #[test]
     fn ranked_rescore_updates_pr_with_new_expected_table() {
+        if radar_model_sys::is_stub() { return; }
         let mut r = fetch::ranked::Ranked {
             rank_ships: Arc::new(HashMap::from([("1".into(), fetch::Combat { battles: 10, wins: 5, damage: 500_000, frags: 10, survived: 5 })])),
             ..Default::default()
@@ -6674,6 +6921,10 @@ mod tests {
                         let pending_extras = plan.players.iter().map(|p| p.waits("extras")).collect();
                         *cap_c.lock().unwrap() = Some((plan.need_stats.clone(), plan.need_extras.clone(), pending_extras));
                         for (i, need) in plan.need_extras.iter().enumerate() {
+                            // stats too, as `fetch_progressive` promises: a relay answer later than HEDGE_MS leaves them to it
+                            if plan.need_stats[i] {
+                                drop(tx.send((i, fetch::Update::Stats(fetch::RawPlayer { status: fetch::Status::Ready, pending: Vec::new(), ..plan.players[i].clone() }), false)));
+                            }
                             if *need {
                                 drop(tx.send((i, fetch::Update::Extras(Some(9), None), false)));
                             }
@@ -7135,7 +7386,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
+    // Full mode loads the clan cache via block_in_place, just like the live multi-thread runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ru_proactive_assist_full_mode_marks_extras_pending_until_extras_land() {
         let _guard = UNRECORDED_LOG_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!("potato-radar-ru-assist-full-mode-{}", std::process::id()));
@@ -7663,18 +7915,18 @@ mod tests {
     fn non_cw_wg_cross_server_keeps_anchored_ids_and_splits_by_realm() {
         use game::Region::{Asia, Eu};
         for group in ["cooperative", "pvp"] {
-            let mut arena = arena_of(&[vehicle("_Saki", 0), vehicle("Player_001", 1), vehicle("StrayCn", 2)]);
+            let mut arena = arena_of(&[vehicle("Sample_901", 0), vehicle("Player_001", 1), vehicle("StrayCn", 2)]);
             arena.match_group = Some(group.into());
             let raw = ids([
-                ("_Saki".into(), 2_007_854_337),
-                ("Player_001".into(), 749_059_438),
+                ("Sample_901".into(), 2_000_000_901),
+                ("Player_001".into(), 500_000_902),
                 ("StrayCn".into(), 7_000_000_001),
             ]);
             let (region, kept, dropped) = resolve_battle_roster(Asia, RegionSource::Detected, &arena, raw);
             assert_eq!(region, Asia);
             assert_eq!(dropped, 1, "only non-WG CN id should be dropped in {group}");
-            assert_eq!(kept["_Saki"].human, Some(2_007_854_337));
-            assert_eq!(kept["Player_001"].human, Some(749_059_438));
+            assert_eq!(kept["Sample_901"].human, Some(2_000_000_901));
+            assert_eq!(kept["Player_001"].human, Some(500_000_902));
             assert!(!kept.contains_key("StrayCn"));
 
             let cache = cache::PlayerCache::load(None);
@@ -7693,7 +7945,7 @@ mod tests {
     fn non_cw_wg_unanchored_stale_roster_drops_all_ids() {
         use game::Region::Asia;
         let arena = arena_of(&[vehicle("me", 0), vehicle("ally1", 1)]);
-        let stale_eu = ids([("me".into(), 676_290_577), ("ally1".into(), 500_000_001)]);
+        let stale_eu = ids([("me".into(), 500_000_901), ("ally1".into(), 500_000_001)]);
         let (region, kept, dropped) = resolve_battle_roster(Asia, RegionSource::Detected, &arena, stale_eu);
         assert_eq!(region, Asia);
         assert!(kept.is_empty());
@@ -7711,14 +7963,14 @@ mod tests {
         // 0 known ids -> 0 tickets
         assert!(relay_buckets(Asia, false, &[row("Player_001", None)]).is_empty());
         // 1 realm (Asia only) -> 1 ticket
-        let one = relay_buckets(Asia, false, &[row("_Saki", Some("2007854337"))]);
-        assert_eq!(one, vec![(Asia, vec![2_007_854_337])]);
+        let one = relay_buckets(Asia, false, &[row("Sample_901", Some("2000000901"))]);
+        assert_eq!(one, vec![(Asia, vec![2_000_000_901])]);
         // 2 realms (EU first in roster, Asia second) -> home Asia moved first, NA omitted
-        let two = relay_buckets(Asia, false, &[row("Player_001", Some("749059438")), row("_Saki", Some("2007854337"))]);
-        assert_eq!(two, vec![(Asia, vec![2_007_854_337]), (Eu, vec![749_059_438])]);
+        let two = relay_buckets(Asia, false, &[row("Player_001", Some("500000902")), row("Sample_901", Some("2000000901"))]);
+        assert_eq!(two, vec![(Asia, vec![2_000_000_901]), (Eu, vec![500_000_902])]);
         // 3 realms (Asia + EU + NA) -> all 3, home first
-        let three = relay_buckets(Asia, true, &[row("Eu", Some("749059438")), row("Na", Some("1000000003")), row("Asia", Some("2007854337"))]);
-        assert_eq!(three, vec![(Asia, vec![2_007_854_337]), (Eu, vec![749_059_438]), (Na, vec![1_000_000_003])]);
+        let three = relay_buckets(Asia, true, &[row("Eu", Some("500000902")), row("Na", Some("1000000003")), row("Asia", Some("2000000901"))]);
+        assert_eq!(three, vec![(Asia, vec![2_000_000_901]), (Eu, vec![500_000_902]), (Na, vec![1_000_000_003])]);
     }
 
     #[tokio::test]
@@ -7734,19 +7986,19 @@ mod tests {
         let file = dir.join("replays/tempArenaInfo.json");
         std::fs::write(
             &file,
-            r#"{"matchGroup":"cooperative","mapName":"33_new_tierra","dateTime":"21.12.2026 17:32:42","clientVersionFromXml":"15,11,0,13699633","vehicles":[{"name":"_Saki","shipId":"4188976880","relation":0,"id":10},{"name":"Player_001","shipId":"4188977104","relation":1,"id":11}]}"#,
+            r#"{"matchGroup":"cooperative","mapName":"33_new_tierra","dateTime":"21.12.2026 17:32:42","clientVersionFromXml":"15,11,0,13699633","vehicles":[{"name":"Sample_901","shipId":"4188976880","relation":0,"id":10},{"name":"Player_001","shipId":"4188977104","relation":1,"id":11}]}"#,
         )
         .unwrap();
         let replay = dir.join("replays/temp.wowsreplay");
         let rows = [
-            (10i64, "_Saki", 2_007_854_337i64, 0i64, 4_188_976_880i64),
-            (11i64, "Darktwan185", 749_059_438i64, 0i64, 4_188_977_104i64),
+            (10i64, "Sample_901", 2_000_000_901i64, 0i64, 4_188_976_880i64),
+            (11i64, "Sample_902", 500_000_902i64, 0i64, 4_188_977_104i64),
         ];
         std::fs::write(&replay, roster_stream_with_packets(&[&rows], false)).unwrap();
 
         let asia_hit = serde_json::json!({
             "accounts": [{
-                "id": 2007854337u64,
+                "id": 2000000901u64,
                 "age": 10,
                 "trusted": true,
                 "data": {
@@ -7805,12 +8057,12 @@ mod tests {
 
         let mut clients = fetch::Clients::new().unwrap();
         clients.vortex.answer = Some(Arc::new(|url: &str| {
-            assert!(url.contains("vortex.worldofwarships.eu/api/accounts/749059438/"), "unexpected vortex url: {url}");
+            assert!(url.contains("vortex.worldofwarships.eu/api/accounts/500000902/"), "unexpected vortex url: {url}");
             (
                 Duration::ZERO,
                 Some(serde_json::json!({
                     "status": "ok",
-                    "data": { "749059438": { "name": "Darktwan185", "statistics": { "pvp": { "battles": 12, "wins": 6, "damage_dealt": 120000, "frags": 8, "survived_battles": 5 } } } }
+                    "data": { "500000902": { "name": "Sample_902", "statistics": { "pvp": { "battles": 12, "wins": 6, "damage_dealt": 120000, "frags": 8, "survived_battles": 5 } } } }
                 })),
             )
         }));
@@ -7847,11 +8099,11 @@ mod tests {
         let lookups: Vec<_> = calls.iter().filter(|(p, _)| p == "/v1/lookup").map(|(_, b)| b).collect();
         let uploads: Vec<_> = calls.iter().filter(|(p, _)| p == "/v1/upload").map(|(_, b)| b).collect();
         assert_eq!(lookups.len(), 2, "only Asia and EU lookups should be sent (no NA): {calls:?}");
-        assert!(lookups.iter().any(|b| b["region"] == "asia" && b["accounts"] == serde_json::json!([2007854337u64]) && b["most_tasks"].as_u64() > Some(0)));
-        assert!(lookups.iter().any(|b| b["region"] == "eu" && b["accounts"] == serde_json::json!([749059438u64]) && b["most_tasks"] == 0));
+        assert!(lookups.iter().any(|b| b["region"] == "asia" && b["accounts"] == serde_json::json!([2000000901u64]) && b["most_tasks"].as_u64() > Some(0)));
+        assert!(lookups.iter().any(|b| b["region"] == "eu" && b["accounts"] == serde_json::json!([500000902u64]) && b["most_tasks"] == 0));
         assert_eq!(uploads.len(), 1, "only EU miss should upload under EU ticket: {uploads:?}");
         assert_eq!(uploads[0]["ticket"], "t-eu");
-        assert_eq!(uploads[0]["stats"][0][0], 749059438u64);
+        assert_eq!(uploads[0]["stats"][0][0], 500000902u64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

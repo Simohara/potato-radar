@@ -1,4 +1,5 @@
-//! by the win module (radar_model_sys); here is what it is handed: every player as the models see him.
+//! Pre-battle win probability, worked out by the model library (radar_model_sys); here is what it is handed: every
+//! player as the models see him.
 use crate::battle::{BattleView, PlayerView};
 use crate::fetch::Status;
 use crate::rating;
@@ -10,6 +11,7 @@ pub use radar_model_sys::Token;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct WinProbability {
+    /// Ours, as the library answers it.
     pub margin: Option<f64>,
 }
 
@@ -17,21 +19,20 @@ pub struct WinProbability {
 pub fn token(p: &PlayerView, ally: bool) -> Token {
     let ready = p.status == Status::Ready;
     let mut vals = BTreeMap::new();
-    // the three inputs of 2026-12-12; the ship's strength is known for a hidden profile too
+    // the ship's strength is known for a hidden profile too
     let i = &p.inputs;
     for (k, v) in [("band_wr", i.band_wr), ("solo_wr", i.solo_wr), ("div_wr", i.div_wr), ("ship_str", i.ship_str), ("ship_std", i.ship_std)] {
         vals.insert(k.into(), v);
     }
     if let (true, Some(o)) = (ready, &p.overall) {
-        vals.insert("log_battles".into(), Some((o.battles as f64).ln_1p()));
-        // padded like the scores (50 for an account in its first random battle, not the 0 % the row shows)
+        vals.insert("log_battles".into(), Some(radar_model_sys::prepared::number(18, &[o.battles as f64])));
+        // padded like the scores, not the 0 % the row shows for a first battle
         vals.insert("wr".into(), Some(rating::padded_win_rate(o.win_rate / 100.0 * o.battles as f64, o.battles)));
-        // the shown values are not capped, the models never saw anything far beyond the cap
-        vals.insert("pr".into(), o.pr.map(|v| v.min(rating::SCORE_CAP)));
+        vals.insert("pr".into(), o.pr.map(|v| radar_model_sys::prepared::number(16, &[v])));
         vals.insert("avg_tier".into(), o.avg_tier);
-        vals.insert("score".into(), p.score.map(|v| v.min(rating::SCORE_CAP)));
+        vals.insert("score".into(), p.score.map(|v| radar_model_sys::prepared::number(16, &[v])));
         if let Some(s) = &p.ship_stats {
-            vals.insert("ship_log_battles".into(), Some((s.battles as f64).ln_1p()));
+            vals.insert("ship_log_battles".into(), Some(radar_model_sys::prepared::number(18, &[s.battles as f64])));
             vals.insert("ship_wr".into(), s.win_rate_adj);
             vals.insert("ship_dmg".into(), s.damage_ratio_adj);
             vals.insert("ship_frags".into(), s.frags_ratio_adj);
@@ -44,7 +45,7 @@ pub fn token(p: &PlayerView, ally: bool) -> Token {
         cls: p.ship.kind.clone(),
         bot: (p.status == Status::Bot) as u8 as f64,
         hidden: !ready as u8 as f64,
-        afk: p.flags.afk_account as u8 as f64,
+        afk: p.flags.afk_account as u8 as f64, // not afk_bot
         in_div: 0.0,
         vals,
     }
@@ -82,7 +83,7 @@ pub fn alike(view: &BattleView) -> std::borrow::Cow<'_, BattleView> {
         if p.status != Status::Bot {
             p.status = Status::Hidden;
         }
-        (p.overall, p.ship_stats, p.score, p.score_band, p.seen, p.ranked) = (None, None, None, None, None, None);
+        (p.overall, p.ship_stats, p.score, p.score_band, p.ranked) = (None, None, None, None, None);
         (p.flags, p.inputs) = Default::default();
     }
     std::borrow::Cow::Owned(view)
@@ -112,9 +113,21 @@ mod tests {
         let catalog = crate::ships::Catalog::load(None);
         let fought = crate::fetch::Combat { battles: 3000, wins: 1900, damage: 200_000_000, frags: 3000, survived: 1500 };
         let built = |group: &str| {
-            let vehicles: Vec<String> = (1..=4).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i <= 2 { 1 } else { 2 })).collect();
-            let arena = crate::arena::parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"{group}","playersPerTeam":7}}"#, vehicles.join(",")).as_bytes()).unwrap();
-            let raws = arena.vehicles.iter().map(|v| crate::fetch::RawPlayer { status: Status::Ready, overall: fought, ships: HashMap::from([("3248404240".to_string(), fought)]), ..crate::fetch::RawPlayer::new(&v.name) }).collect();
+            let vehicles: Vec<String> =
+                (1..=4).map(|i| format!(r#"{{"id":{i},"name":"P{i}","relation":{},"shipId":3248404240}}"#, if i <= 2 { 1 } else { 2 })).collect();
+            let arena =
+                crate::arena::parse_arena_bytes(format!(r#"{{"vehicles":[{}],"matchGroup":"{group}","playersPerTeam":7}}"#, vehicles.join(",")).as_bytes())
+                    .unwrap();
+            let raws = arena
+                .vehicles
+                .iter()
+                .map(|v| crate::fetch::RawPlayer {
+                    status: Status::Ready,
+                    overall: fought,
+                    ships: HashMap::from([("3248404240".to_string(), fought)]),
+                    ..crate::fetch::RawPlayer::new(&v.name)
+                })
+                .collect();
             crate::battle::build(&arena, crate::game::Region::Asia, raws, &catalog, &Default::default())
         };
         assert!(matches!(alike(&built("ranked")), std::borrow::Cow::Borrowed(_)));

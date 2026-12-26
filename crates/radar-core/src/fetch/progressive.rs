@@ -192,6 +192,20 @@ impl Vortex<'_> {
     }
 }
 
+/// Players of nobody's battle the shared cache asked for (`relay_proto::Answer::pulls`), one after another, account and
+/// every ship. The first one vortex does not answer for ends it: the cache hands out the rest again.
+pub async fn pull_for_cache(clients: &Clients, region: Region, ids: &[u64]) -> Vec<(u64, relay_proto::Stats)> {
+    let sink = Arc::new(std::sync::Mutex::new(crate::relay::Sink::default()));
+    let vortex = Vortex { clients, region, turns: Semaphore::new(1), failures: AtomicU32::new(0), patience: ALONE_PATIENCE, sink: Some(sink.clone()) };
+    for id in ids {
+        if vortex.player("", Some(id.to_string()), None, None).await.1.as_ref().is_err_and(api::transient) {
+            break;
+        }
+    }
+    let mut got = sink.lock().unwrap();
+    std::mem::take(&mut got.stats)
+}
+
 /// Fetches what `plan` needs and calls `on(roster index, update)` as each player's data lands, so a UI can
 /// fill its rows one by one. Several players are looked up at once, each from start to finish: name -> account id
 /// -> stats with karma and every ship, all on vortex. Only who fails there is asked of the public API: account/list
@@ -604,6 +618,31 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// The players the shared cache asks for come one after another, hidden ones too, till vortex stops answering.
+    #[test]
+    fn pulls_for_the_cache_go_one_by_one_and_stop_at_the_first_failure() {
+        use std::sync::{Arc, Mutex};
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        let mut http = quick_http();
+        http.answer = Some(Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            let id = url.trim_end_matches('/').rsplit('/').find(|s| s.parse::<u64>().is_ok()).unwrap().to_string();
+            let v = serde_json::json!({"battles_count": 11, "wins": 5, "damage_dealt": 11_000, "frags": 3, "survived": 2});
+            let data = match (id.as_str(), url.ends_with("/ships/pvp/")) {
+                ("3", _) => return (Duration::ZERO, None),
+                ("2", _) => serde_json::json!({"hidden_profile": true}),
+                (_, true) => serde_json::json!({"statistics": {"99": {"pvp": v}}}),
+                (_, false) => serde_json::json!({"statistics": {"pvp": v, "pvp_solo": v, "basic": {"karma": 3}}}),
+            };
+            (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {id: data}})))
+        }));
+        let got = paused().block_on(pull_for_cache(&clients(http), Region::Cn, &[1, 2, 3, 4]));
+        assert_eq!(got.iter().map(|(id, s)| (*id, s.account.hidden, s.account.pvp.battles, s.ships.len())).collect::<Vec<_>>(), [(1, false, 11, 1), (2, true, 0, 0)]);
+        let log = log.lock().unwrap();
+        assert!(log.iter().all(|u| u.starts_with(vortex_base(Region::Cn))) && !log.iter().any(|u| u.contains("/4/")), "{log:?}");
+    }
+
     /// A player with ships from before is refreshed by his one ship when the account's totals add up (no
     /// `ships/pvp/`, a delta sent up), and by all of them when he has played another ship since.
     #[test]
@@ -892,6 +931,7 @@ mod tests {
             map_display_name: None,
             player_name: None,
             client_version_from_xml: None,
+            duration: None,
         };
         let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, Options::default(), crate::cache::KEEP_SECS);
         plan.know(&arena, &HashMap::from([("p1".to_string(), crate::live::replay::RosterAccount { human: Some(1), has_bot: false }), ("p2".to_string(), crate::live::replay::RosterAccount { human: Some(2), has_bot: false })]));
@@ -936,6 +976,7 @@ mod tests {
                 map_display_name: None,
                 player_name: None,
                 client_version_from_xml: None,
+                duration: None,
             };
             let mut plan = crate::cache::PlayerCache::load(None).plan(region, &names, Options::default(), crate::cache::KEEP_SECS);
             plan.know(&arena, &ids.iter().map(|(n, id)| (n.to_string(), crate::live::replay::RosterAccount { human: Some(*id), has_bot: false })).collect());
@@ -944,12 +985,12 @@ mod tests {
             let sent = log.lock().unwrap().clone();
             (rows, sent)
         };
-        let (rows, sent) = run(Region::Cn, &[("p1", 7_050_000_004)], "");
-        assert_eq!((rows[0].status, rows[0].account_id.as_deref(), rows[0].overall.battles), (Status::Ready, Some("7050000004"), 10));
+        let (rows, sent) = run(Region::Cn, &[("p1", 7_000_000_907)], "");
+        assert_eq!((rows[0].status, rows[0].account_id.as_deref(), rows[0].overall.battles), (Status::Ready, Some("7000000907"), 10));
         // not in the roster: nobody can find him, and he is told why
         assert_eq!(rows[1].status, Status::Unavailable);
         assert!(rows[1].error.as_deref().is_some_and(|e| e.contains("录像")), "{:?}", rows[1].error);
-        assert!(sent.iter().all(|u| u.starts_with("https://vortex.wowsgame.cn/api/accounts/7050000004/")), "{sent:?}");
+        assert!(sent.iter().all(|u| u.starts_with("https://vortex.wowsgame.cn/api/accounts/7000000907/")), "{sent:?}");
         let (rows, sent) = run(Region::Ru, &[], "");
         assert_eq!(rows[0].status, Status::Ready);
         assert!(sent.iter().any(|u| u.contains("search/p1/")) && sent.iter().all(|u| u.starts_with("https://vortex.korabli.su/")), "{sent:?}");
@@ -982,6 +1023,7 @@ mod tests {
                 map_display_name: None,
                 player_name: None,
                 client_version_from_xml: None,
+                duration: None,
             };
             let mut plan = crate::cache::PlayerCache::load(None).plan(region, &names, Options::default(), crate::cache::KEEP_SECS);
             plan.know(&arena, &(1..=24).map(|n| (format!("p{n}"), crate::live::replay::RosterAccount { human: Some(n), has_bot: false })).collect());
@@ -1365,6 +1407,7 @@ mod tests {
                 map_display_name: None,
                 player_name: None,
                 client_version_from_xml: None,
+                duration: None,
             };
             let opts = Options { mode: Mode::Full, ..Options::default() };
             let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &names, opts, crate::cache::KEEP_SECS);

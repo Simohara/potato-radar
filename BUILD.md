@@ -11,19 +11,20 @@
 
 ```powershell
 git clone https://github.com/Simohara/potato-radar
+Set-Location potato-radar
 ```
 
 ```powershell
 cargo build --release -p radar-app --target-dir target/portable
 ```
 
-产物是 `target\portable\release\radar-app.exe`，单个文件，约 14 MB；从头编约 1 分半钟。
+产物为 `target\portable\release\radar-app.exe`。需要完整功能时，请下载 [Releases](https://github.com/Simohara/potato-radar/releases/latest) 中的正式版。
 
-## 胜率计算和实体定义
+## 自行编译的功能范围
 
-胜率计算是预编译好的 `crates/radar-model-sys/lib/x86_64-pc-windows-msvc/radar_model.lib`，编译时直接链接，不用另外准备文件，只支持 Windows x64。
+公开源码用占位实现替代胜率预测、伤害估算和个人实力评分。部分数字可能显示为默认值，不能用于判断对局。`crates/radar-model-sys/lib/x86_64-pc-windows-msvc/radar_model.lib` 是过时的研究参考文件，当前构建不会链接它。
 
-读对局要用游戏的实体定义（公开仓库不包含这些文件）。编译时 `crates/radar-app/build.rs` 从 `RADAR_MODELS`(默认 `%LOCALAPPDATA%\potato-radar\model\export`)下的 `defs\<游戏版本>.json` 把它嵌进 exe；没有时编译照样通过，只会打印警告，但编出来的程序**只能显示开局预估胜率，2 分钟后不会有实时预测，结算后也看不到每个人的表现**（结算回填依赖对局中记录的实况帧）。需要完整功能请直接使用 Releases 里的 exe，或在编译/运行前把对应版本的 `defs\<游戏版本>.json` 放到 `RADAR_MODELS`（默认 `<数据目录>\model\export\defs\`，即 `%LOCALAPPDATA%\potato-radar\model\export\defs\`）。
+读取实况需要游戏版本对应的实体定义，公开仓库没有附带这些文件。编译时 `crates/radar-app/build.rs` 会从 `%RADAR_MODELS%\defs\<游戏版本>.json` 读取定义。未设置 `RADAR_MODELS` 时，默认目录是 `%LOCALAPPDATA%\potato-radar\model\export\defs`。缺少定义仍可编译，但会限制实况解码。补齐实体定义也不会启用上述预测和评分。
 
 ## 测试
 

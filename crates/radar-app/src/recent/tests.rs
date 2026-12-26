@@ -61,7 +61,7 @@ fn recent_answer_parses() {
     assert!(a.summary.periods["today"].is_none());
     let week = a.summary.periods["7d"].as_ref().unwrap();
     assert_eq!(week.ships[1].g.pr, None);
-    assert_eq!(rating_cell(week.ships[0].g.pr, true).0, "神佬平均(超1077)");
+    assert_eq!(rating_cell(week.ships[0].g.pr, true).0, "神佬(超1077)");
     let old = &a.summary.days["2026-12-10"].rows[0];
     assert!(old.team_n.is_none() && old.left.is_none() && old.day.is_empty() && !openable(old));
     assert_eq!(a.summary.days["2026-12-11"].rows[0].left, Some([6, 0]));
@@ -91,6 +91,11 @@ fn a_logged_rows_lesta_ship_keeps_lestas_name() {
     assert_eq!(brief_ship_name(&own("3340711376", "Nesokrushimy"), &wg, true), "不破");
     assert_eq!(brief_ship_name(&own("3257808336", "Veles"), &HashMap::new(), false), "Veles");
     assert_eq!(brief_ship_name(&Brief { ship: "3340711376".into(), ..Default::default() }, &wg, true), "金色故土");
+    // both realms' rows in one answer: Lesta's are told apart by the `L`
+    let mut both = wg.clone();
+    both.insert("3340711376L".into(), ShipInfo { name: "Nesokrushimy".into(), lesta: true, ..Default::default() });
+    assert_eq!([ship_name("3340711376", &both, true), ship_name("3340711376L", &both, true), ship_name("3340711376L", &both, false)], ["金色故土", "不破", "Nesokrushimy"]);
+    assert_eq!(ship_name("1L", &both, true), "1");
 }
 
 #[test]
@@ -117,7 +122,7 @@ fn recent_reasons() {
     assert_eq!(r("feast", &same), "赢了，队内经验打到第 2。");
     assert_eq!(r("feast", &|b| b.rank = 5), "赢了，伤害打到同船平均 1.7 倍。");
     assert_eq!(r("feast", &|b| (b.rank, b.dr) = (5, Some(1.2))), "赢了，带走 3 条船。");
-    assert_eq!(r("carried", &|b| b.rank = 10), "赢了，裸经验排第 10（倒数四名），躺赢。");
+    assert_eq!(r("carried", &|b| b.rank = 10), "赢了，裸经验排第 10（倒数四名），全靠队友带。");
     assert_eq!(r("carried", &|b| b.dr = Some(0.42)), "赢了，但伤害才同船平均 0.4 倍。");
     assert_eq!(r("easy", &|b| b.wo = Some(0.74)), "赢了，分房优劣 +48%，开局就顺风。");
     assert_eq!(r("easy", &|b| b.pmin = Some(0.47)), "赢了，4 分钟后胜率一直没低于 47%。");
@@ -143,8 +148,36 @@ fn recent_reasons() {
         assert!(!reason(&brief(k)).is_empty(), "{k}");
     }
     assert_eq!((battle_label("rigged"), battle_tone("rigged")), ("制裁局", Tone::Loss));
+    assert_eq!((battle_label("fed_rigged"), battle_tone("fed_rigged")), ("毫无体验", Tone::Loss));
     assert_eq!((battle_label("carry"), battle_tone("carry")), ("带飞局", Tone::StrongWin));
     assert_eq!((battle_label("draw"), battle_tone("draw")), ("平局", Tone::Neutral));
+}
+
+#[test]
+fn fed_rigged_explains_the_room_and_the_poor_finish() {
+    use crate::lang::{self, Lang};
+
+    let mut b = Brief { wo: Some(0.095), rank: 9, dr: None, ..brief("fed_rigged") };
+    let rank = reason(&b);
+    assert_eq!(rank, "输了，分房优劣 −81%，队内经验第 9（倒数 4 名）。");
+    (b.mode, b.team_n, b.rank, b.dr) = ("ranked".into(), Some(6), 5, Some(0.49));
+    assert_eq!(reason(&b), "输了，分房优劣 −81%，队内经验第 5（倒数 2 名）。");
+    (b.team_n, b.damage) = (Some(7), 24_500.0);
+    let damage = reason(&b);
+    assert_eq!(damage, "输了，分房优劣 −81%，伤害 24 500，不到同船平均一半。");
+    for (language, label, xp, dmg) in [
+        (Lang::En, "No Chance", "#9", "24 500 damage"),
+        (Lang::Ja, "完封負け", "9位", "与ダメ 24 500"),
+        (Lang::Tw, "毫無體驗", "第 9", "傷害 24 500"),
+    ] {
+        lang::set(language);
+        assert_eq!(lang::t(battle_label(&b.v)), label);
+        for (text, part) in [(&rank, xp), (&damage, dmg)] {
+            let translated = lang::t(text);
+            assert!(translated.contains("−81%") && translated.contains(part), "{translated}");
+        }
+    }
+    lang::set(Lang::Zh);
 }
 
 #[test]
@@ -184,13 +217,13 @@ fn recent_levels() {
     assert_eq!((level(None, &PR), color(None), color(Some(0))), (None, GREY, 0xcd3333));
     assert_eq!(rating_cell(Some(2039.0), true), ("非常好(+61)".into(), 0x2aa7c0));
     assert_eq!(rating_cell(Some(2039.0), false).0, "非常好");
-    assert_eq!(rating_cell(Some(3527.0), true).0, "神佬平均(超1077)");
+    assert_eq!(rating_cell(Some(3527.0), true).0, "神佬(超1077)");
     assert_eq!(rating_cell(None, true), ("水平未知".into(), GREY));
     let b = banner(Some(2031.4), false);
-    assert_eq!((b.name.as_str(), b.lead.as_str(), b.gap, b.pr.as_str()), ("「非常好」", "距「大佬平均」差 ", Some(69), "2 031"));
-    assert_eq!(banner(Some(2031.4), true).lead, "距 大佬平均 ");
+    assert_eq!((b.name.as_str(), b.lead.as_str(), b.gap, b.pr.as_str()), ("「非常好」", "距「大佬」差 ", Some(69), "2 031"));
+    assert_eq!(banner(Some(2031.4), true).lead, "距 大佬 ");
     let top = banner(Some(3527.0), false);
-    assert_eq!((top.name.as_str(), top.lead.as_str(), top.gap, top.color), ("「神佬平均」", "超出神佬线 ", Some(1077), 0x582b80));
+    assert_eq!((top.name.as_str(), top.lead.as_str(), top.gap, top.color), ("「神佬」", "超出神佬线 ", Some(1077), 0x582b80));
 }
 
 #[test]
@@ -290,6 +323,44 @@ fn recent_columns() {
 }
 
 #[test]
+fn recent_mistakes_of_a_clan_battle() {
+    use Col::*;
+    let cols = |w: f64| hist_cols_for(w, BattleMode::Clan);
+    assert_eq!((cols(480.0), cols(481.0), cols(641.0)), (vec![Time, Result, Ship, P5, Damage], vec![Time, Result, Ship, P5, Damage, Mistakes], vec![Time, Result, Ship, P5, Damage, Mistakes]));
+    for w in [388.0, 508.0, 668.0] {
+        assert!([BattleMode::Pvp, BattleMode::Ranked].iter().all(|m| hist_cols_for(w, *m) == hist_cols(w)) && !hist_cols(w).contains(&Mistakes));
+        assert!(!battle_cols_for(w, true, BattleMode::Clan).contains(&Mistakes), "the day's table in 战绩 stays as it is");
+    }
+    let b = |json: &str| serde_json::from_str::<Brief>(json).unwrap();
+    let say = |b: &Brief| (mistakes_cell(b, 641.0), mistakes_cell(b, 640.0), mistakes_tip(b));
+    let three = b(r#"{"mode":"clan","mistakes":{"torpedoes":2,"focused":1,"ap":1}}"#);
+    assert_eq!(say(&three), ("吃雷2 · 集火1 · 吃AP1".into(), "失误 3".into(), "吃雷 2条 · 被集火 1次 · 吃AP 1次".into()));
+    let one = b(r#"{"mode":"clan","mistakes":{"torpedoes":0,"focused":2,"ap":0}}"#);
+    assert_eq!(say(&one), ("集火2".into(), "失误 2".into(), "吃雷 0条 · 被集火 2次 · 吃AP 0次".into()));
+    let none = b(r#"{"mode":"clan","mistakes":{"torpedoes":0,"focused":0,"ap":0}}"#);
+    assert_eq!(say(&none), ("无失误".into(), "无失误".into(), "吃雷 0条 · 被集火 0次 · 吃AP 0次".into()));
+}
+
+/// 失误 N counts marks, as the opened battle lists them: 12 torpedoes are one.
+#[test]
+fn recent_mistakes_count_a_torpedo_mark_once() {
+    let say = |torpedoes, focused, ap| {
+        let json = format!(r#"{{"mode":"clan","mistakes":{{"torpedoes":{torpedoes},"focused":{focused},"ap":{ap}}}}}"#);
+        mistakes_cell(&serde_json::from_str(&json).unwrap(), 640.0)
+    };
+    assert_eq!([say(12, 2, 1), say(12, 0, 0), say(0, 2, 1)], ["失误 4", "失误 1", "失误 3"]);
+    assert_eq!(say(1, u32::MAX, 1), format!("失误 {}", u32::MAX), "a damaged answer does not overflow");
+}
+
+/// No `mistakes`: an older backend, no log, or a log settled before they were told. Not known, never none, and no reason
+/// claimed.
+#[test]
+fn recent_mistakes_not_known_claim_no_reason() {
+    let b = serde_json::from_str::<Brief>(r#"{"mode":"clan"}"#).unwrap();
+    assert_eq!((mistakes_cell(&b, 641.0), mistakes_cell(&b, 640.0), mistakes_tip(&b)), ("–".into(), "–".into(), "这局没有这项数据".into()));
+}
+
+#[test]
 fn recent_folding() {
     use Table::*;
     assert_eq!((folded(Ships, Some(440.0)), folded(Rows, Some(440.0))), (119.0, 126.0));
@@ -354,12 +425,12 @@ fn recent_tips() {
     let g = Group { battles: 4, win: 75.0, pr: Some(3527.4), damage: 200123.0, kills: 2.25, xpw: 2400.0, survive: 50.0, hit: Some(41.089), ..Default::default() };
     let t = group_tip(&ship_title(8, "俾斯麦41"), &g);
     assert_eq!(t.title, "VIII 俾斯麦41");
-    let want = [("场次", "4"), ("PR", "3 527"), ("评级", "神佬平均"), ("超出神佬线", "1 077"), ("胜率", "75.00%"), ("场均伤害", "200 123"), ("场均击杀", "2.25"), ("场均经验", "2 400"), ("存活率", "50.00%"), ("主炮命中", "41.09%")];
+    let want = [("场次", "4"), ("PR", "3 527"), ("评级", "神佬"), ("超出神佬线", "1 077"), ("胜率", "75.00%"), ("场均伤害", "200 123"), ("场均击杀", "2.25"), ("场均经验", "2 400"), ("存活率", "50.00%"), ("主炮命中", "41.09%")];
     assert_eq!(t.pairs, want.map(|(k, v)| (k.to_string(), v.to_string())));
     assert_eq!(group_tip("单野", &Group { pr: Some(2039.0), ..g.clone() }).pairs[3], ("离下一档".into(), "还差 61".into()));
     assert_eq!(group_tip("x", &Group { pr: None, ..g }).pairs[1..4], [("PR".into(), "–".into()), ("评级".into(), "未知".into()), ("离下一档".into(), "–".into())]);
     let s = scale_tip();
-    assert_eq!((s.pairs[0].1.as_str(), s.pairs[1].1.as_str(), s.pairs[7].1.as_str(), s.pairs[7].0.as_str()), ("750 以下", "750 起", "2450 起", "神佬平均"));
+    assert_eq!((s.pairs[0].1.as_str(), s.pairs[1].1.as_str(), s.pairs[7].1.as_str(), s.pairs[7].0.as_str()), ("750 以下", "750 起", "2450 起", "神佬"));
     assert_eq!(s.note, Some("胜率、伤害、击杀也用这八档色，各有分界。"));
     assert_eq!(bar_tip(&b, "俾斯麦41"), "21:05 俾斯麦41 · 输 · 分房优劣 −56% · 带飞局。点一下在图下展开");
 }
@@ -406,13 +477,12 @@ fn recent_charts_and_sentences() {
     assert_eq!(day_row(Some("2026-12-10"), &a.summary.days["2026-12-10"], "2026-12-11", false).tag, "小打两把");
     assert_eq!(day_counts(day), "2 场 · 2 胜 0 负");
     let b = &day.rows[0];
-    let f = facts(b);
-    assert_eq!(f[1], ("队内经验", "第 1".into(), Some("/ 12".into())));
-    assert_eq!(f.each_ref().map(|c| c.0), ["击杀", "队内经验", "裸经验", "主炮命中", "存活", "5分钟胜率", "实况最低/最高", "对局时长", "剩余船数"]);
-    assert_eq!((f[2].1.as_str(), f[3].1.as_str(), f[4].1.as_str(), f[6].1.as_str(), f[7].1.as_str(), f[8].1.as_str()), ("1 600", "41.67%", "到最后", "20% – 90%", "19:00", "6 : 0"));
-    // a battle the app did not log, from an answer without the base experience
-    let old = facts(&a.summary.days["2026-12-10"].rows[0]);
-    assert_eq!((old[2].1.as_str(), old[4].0, old[6].1.as_str()), ("–", "沉没于", "–"));
+    let f = clan_facts(b);
+    assert_eq!(f.iter().map(|c| c.0).collect::<Vec<_>>(), ["伤害", "击杀", "主炮命中", "存活", "5分钟胜率", "实况最低/最高", "对局时长", "剩余船数"]);
+    assert_eq!((f[2].1.as_str(), f[3].1.as_str(), f[5].1.as_str(), f[6].1.as_str(), f[7].1.as_str()), ("41.67%", "到最后", "20% – 90%", "19:00", "6 : 0"));
+    // a battle the app did not log
+    let old = clan_facts(&a.summary.days["2026-12-10"].rows[0]);
+    assert_eq!((old[3].0, old[5].1.as_str()), ("沉没于", "–"));
     assert_eq!(battle_subtitle(b, 8), "VIII · 双排 · 12-11 21:00");
     let l = left_past(b);
     assert_eq!((l.result, l.big.as_str(), l.background), ("胜", "38%", WIN_GREEN));
@@ -464,15 +534,73 @@ fn ranked_verdict_reason_uses_dynamic_bottom_count() {
     assert_eq!(reason(&brief("ranked", "carried", 3, 6, Some(0.3))), "赢了，但伤害才同船平均 0.3 倍。");
     assert_eq!(reason(&brief("ranked", "fed", 4, 7, Some(0.4))), "输了，伤害才打到同船平均 0.4 倍。");
     // 6v6 / 7v7 ranked: rank 5/6 (6v6) or 6/7 (7v7) -> bottom 2 ("倒数两名")
-    assert_eq!(reason(&brief("ranked", "carried", 5, 6, Some(0.3))), "赢了，裸经验排第 5（倒数两名），躺赢。");
+    assert_eq!(reason(&brief("ranked", "carried", 5, 6, Some(0.3))), "赢了，裸经验排第 5（倒数两名），全靠队友带。");
     assert_eq!(reason(&brief("ranked", "fed", 7, 7, Some(0.4))), "输了，队内经验排第 7，掉到倒数两名了。");
     // 12v12 random: rank 9..=12 -> bottom 4 ("倒数四名")
-    assert_eq!(reason(&brief("pvp", "carried", 9, 12, Some(0.3))), "赢了，裸经验排第 9（倒数四名），躺赢。");
+    assert_eq!(reason(&brief("pvp", "carried", 9, 12, Some(0.3))), "赢了，裸经验排第 9（倒数四名），全靠队友带。");
     assert_eq!(reason(&brief("pvp", "fed", 12, 12, Some(0.4))), "输了，队内经验排第 12，掉到倒数四名了。");
     // English translation check for bottom 2
     crate::lang::set(crate::lang::Lang::En);
     assert_eq!(crate::lang::t(&reason(&brief("ranked", "carried", 5, 6, Some(0.3)))), "Won, though #5 Base XP (bottom 2) — carried.");
     assert_eq!(crate::lang::t(&reason(&brief("ranked", "fed", 7, 7, Some(0.4)))), "Lost, finishing #7 on team XP (bottom 2).");
+    crate::lang::set(crate::lang::Lang::Zh);
+}
+
+#[test]
+fn pvp_small_team_verdict_reason_scales_bottom_count() {
+    let mk = |v: &str, rank: u32, team_n: u32, dr: Option<f64>| Brief {
+        mode: "pvp".into(),
+        v: v.into(),
+        rank,
+        team_n: Some(team_n),
+        dr,
+        alive: true,
+        life: 600.0,
+        damage: 24_500.0,
+        wo: (v == "fed_rigged").then_some(0.095),
+        ..Default::default()
+    };
+    // 3v3, 4v4, 5v5 random battles: bottom_count == 1; rank 1..team_n-1 never enter `last`, only rank == team_n does.
+    for team_n in [3u32, 4, 5] {
+        for rank in 1..team_n {
+            let carried = reason(&mk("carried", rank, team_n, Some(0.3)));
+            let fed = reason(&mk("fed", rank, team_n, Some(0.4)));
+            let rigged = reason(&mk("fed_rigged", rank, team_n, Some(0.4)));
+            let jail = reason(&mk("underdog_jail", rank, team_n, Some(0.3)));
+            assert_eq!(carried, "赢了，但伤害才同船平均 0.3 倍。", "pvp {rank}/{team_n}");
+            assert_eq!(fed, "输了，伤害才打到同船平均 0.4 倍。", "pvp {rank}/{team_n}");
+            assert_eq!(rigged, "输了，分房优劣 −81%，伤害 24 500，不到同船平均一半。", "pvp {rank}/{team_n}");
+            assert_eq!(jail, "输了，壮丁房，伤害才打到同船平均 0.3 倍。", "pvp {rank}/{team_n}");
+            for text in [&carried, &fed, &rigged, &jail] {
+                assert!(!text.contains("倒数"), "rank {rank}/{team_n} leaked bottom wording: {text}");
+            }
+        }
+        let carried = reason(&mk("carried", team_n, team_n, Some(0.3)));
+        let fed = reason(&mk("fed", team_n, team_n, Some(0.4)));
+        let rigged = reason(&mk("fed_rigged", team_n, team_n, Some(0.4)));
+        let jail = reason(&mk("underdog_jail", team_n, team_n, Some(0.3)));
+        assert_eq!(carried, format!("赢了，裸经验排第 {team_n}（倒数 1 名），全靠队友带。"));
+        assert_eq!(fed, format!("输了，队内经验排第 {team_n}，掉到倒数 1 名了。"));
+        assert_eq!(rigged, format!("输了，分房优劣 −81%，队内经验第 {team_n}（倒数 1 名）。"));
+        assert_eq!(jail, format!("输了，壮丁房，队内经验排第 {team_n}（倒数 1 名）。"));
+        for text in [&carried, &fed, &rigged, &jail] {
+            assert!(!text.contains("倒数 4 名") && !text.contains("倒数四名"), "{text}");
+        }
+    }
+    // 12v12 random battle: rank 8 is not bottom, rank 9..=12 keep bottom 4 wording.
+    assert_eq!(reason(&mk("carried", 8, 12, Some(0.3))), "赢了，但伤害才同船平均 0.3 倍。");
+    assert_eq!(reason(&mk("fed", 8, 12, Some(0.4))), "输了，伤害才打到同船平均 0.4 倍。");
+    assert_eq!(reason(&mk("carried", 9, 12, Some(0.3))), "赢了，裸经验排第 9（倒数四名），全靠队友带。");
+    assert_eq!(reason(&mk("fed", 9, 12, Some(0.4))), "输了，队内经验排第 9，掉到倒数四名了。");
+    assert_eq!(reason(&mk("fed_rigged", 9, 12, Some(0.4))), "输了，分房优劣 −81%，队内经验第 9（倒数 4 名）。");
+    // i18n template compatibility for bottom 1 (matches lang.json templates without untranslated Chinese).
+    crate::lang::set(crate::lang::Lang::En);
+    assert_eq!(crate::lang::t(&reason(&mk("carried", 3, 3, Some(0.3)))), "Won, though #3 Base XP (bottom 1) — carried.");
+    assert_eq!(crate::lang::t(&reason(&mk("fed", 3, 3, Some(0.4)))), "Lost, finishing #3 on team XP (bottom 1).");
+    assert_eq!(
+        crate::lang::t(&reason(&mk("fed_rigged", 3, 3, Some(0.4)))),
+        "Lost with −81% MM Balance, #3 on team XP (bottom 1)."
+    );
     crate::lang::set(crate::lang::Lang::Zh);
 }
 
@@ -506,8 +634,10 @@ fn ranked_summary_card_briefs_preserve_mode_for_reason() {
         xpw: 800.0,
         mode: "ranked".into(),
         account: None,
+        owner_inferred: false,
         region: None,
         name: None,
+        room: None,
         log: Log::default(),
     };
     let mut expected = ExpectedMap::default();
@@ -518,5 +648,40 @@ fn ranked_summary_card_briefs_preserve_mode_for_reason() {
     let card: Card = serde_json::from_str(&json).unwrap();
     assert_eq!(card.rows[0].mode, "ranked");
     assert_eq!(reason(&card.rows[0]), "赢了，但伤害才同船平均 0.3 倍。");
-    assert_eq!(reason(&card.rows[1]), "赢了，裸经验排第 5（倒数两名），躺赢。");
+    assert_eq!(reason(&card.rows[1]), "赢了，裸经验排第 5（倒数两名），全靠队友带。");
+}
+
+#[test]
+fn tier_room_labels_badges_reasons_and_daily_cross_roast() {
+    let big_bottom = TierRoom { my: 8, top: 10, min: 8, higher: 4 };
+    let pulled = TierRoom { my: 7, top: 10, min: 7, higher: 2 };
+    let big_top = TierRoom { my: 10, top: 10, min: 8, higher: 0 };
+    assert_eq!(room_label(big_bottom), "VIII–X 房 · 大壮丁");
+    assert_eq!(room_label(TierRoom { my: 10, top: 10, min: 10, higher: 0 }), "全 X 房");
+    assert_eq!(room_badge(big_bottom).map(|b| b.0), Some("壮"));
+    assert_eq!(room_badge(pulled).map(|b| b.0), Some("拉"));
+    assert_eq!(room_badge(big_top).map(|b| b.0), Some("班"));
+    assert_eq!(room_badge(TierRoom { my: 9, top: 10, min: 9, higher: 4 }), None);
+
+    for (k, ..) in BATTLE {
+        assert!(!reason(&brief(k)).is_empty(), "{k}");
+    }
+    let mut b = Brief { room: Some(big_bottom), spared: Some(BlameSpared { by: 4, potential: 720_000.0 }), ..brief("underdog_jail") };
+    assert!(reason(&b).contains("VIII 级进 X 级房") && reason(&b).contains("遭 4 船集火") && reason(&b).contains("不算背锅"));
+    b = Brief { room: Some(big_top), rank: 6, dr: Some(1.4), ..brief("feast") };
+    assert!(reason(&b).contains("大班长局") && reason(&b).contains("经验惩罚"));
+
+    // Daily cross-roast: heavy bottom-tier + against lean -> double grind
+    let c = Card {
+        total: Group { win: 33.3, ..Default::default() },
+        lean: Some(Lean { cell: Some([4, 1]), ..Default::default() }),
+        rows: vec![
+            Brief { win: 0, wo: Some(0.2), room: Some(big_bottom), ..Default::default() },
+            Brief { win: 0, wo: Some(0.2), room: Some(big_bottom), ..Default::default() },
+            Brief { win: 1, wo: Some(0.2), room: Some(big_top), ..Default::default() },
+        ],
+        ..Default::default()
+    };
+    let line: String = say(&c).into_iter().map(|r| r.0).collect();
+    assert!(line.contains("跨级分房：大壮丁 2/3 局、大班长 1 局。") && line.contains("双重坐牢"), "{line}");
 }

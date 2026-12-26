@@ -71,6 +71,9 @@ pub fn import_progress(i: &Import) -> String {
 }
 /// In 设置 after an import, until the next: what it did, so a click that found nothing does not look ignored.
 pub fn import_done(l: &ImportLast) -> String {
+    if l.refused {
+        return "没导入，数据目录写不了 · 再试 ›".into();
+    }
     match (l.filled, l.left) {
         (0, 0) => "没有要补的局 · 再查 ›".into(),
         (n, 0) => format!("补了 {n} 局 · 再查 ›"),
@@ -103,40 +106,25 @@ pub const RETRY: &str = "重试";
 
 // ---------- one battle's page ----------
 
-/// Under the ship's name: `VIII · 双排 · 12-11 21:05` (no division for clan battles).
+/// Under the ship's name: `VIII · 双排 · 12-11 21:05` (or `VIII–X 房 · 大壮丁 · 双排 · 12-11 21:05`).
 pub fn battle_subtitle_for(b: &Brief, t: u8, clan: bool) -> String {
+    let is_clan = clan || b.mode == "clan";
     let when = battle_when(&b.day, &b.t);
-    let div = if clan || b.mode == "clan" { "" } else { div_name(&b.div.to_string()) };
-    [tier(t), div, &when].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    let div = if is_clan { "" } else { div_name(&b.div.to_string()) };
+    let room = (!is_clan).then_some(b.room).flatten().map(room_label).filter(|s| !s.is_empty());
+    let head = room.unwrap_or_else(|| tier(t).to_string());
+    [head.as_str(), div, &when].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 /// Under the ship's name: `VIII · 双排 · 12-11 21:05`.
 #[cfg(test)]
 pub fn battle_subtitle(b: &Brief, t: u8) -> String {
     battle_subtitle_for(b, t, b.mode == "clan")
 }
-/// The facts shown at the top of an opened battle: nine for random/ranked, eight without XP/rank for clan.
-pub fn facts_for(b: &Brief, clan: bool) -> Vec<(&'static str, String, Option<String>)> {
-    if clan || b.mode == "clan" {
-        vec![
-            ("伤害", sp(Some(b.damage)), None),
-            ("击杀", b.kills.to_string(), None),
-            ("主炮命中", if b.shots > 0 { p2(Some(100.0 * f64::from(b.hits) / f64::from(b.shots))) } else { "–".into() }, None),
-            (if b.alive { "存活" } else { "沉没于" }, if b.alive { "到最后".into() } else { mmss(b.life) }, None),
-            ("5分钟胜率", pc(b.p5), None),
-            ("实况最低/最高", if b.pmin.or(b.pmax).is_some() { format!("{} – {}", pc(b.pmin), pc(b.pmax)) } else { "–".into() }, None),
-            ("对局时长", b.duration.map_or("–".into(), mmss), None),
-            ("剩余船数", b.left.map_or("–".into(), |l| format!("{} : {}", l[0], l[1])), None),
-        ]
-    } else {
-        facts(b).into_iter().collect()
-    }
-}
-/// The nine facts, three to a row: label, value, and a smaller grey part after it (`/ 12`).
-pub fn facts(b: &Brief) -> [(&'static str, String, Option<String>); 9] {
-    [
+/// The facts shown at the top of an opened clan battle; any other has bars against the user's usual (`view/after.rs`).
+pub fn clan_facts(b: &Brief) -> Vec<(&'static str, String, Option<String>)> {
+    vec![
+        ("伤害", sp(Some(b.damage)), None),
         ("击杀", b.kills.to_string(), None),
-        ("队内经验", format!("第 {}", b.rank), b.team_n.map(|n| format!("/ {n}"))),
-        ("裸经验", sp(b.xp), None),
         ("主炮命中", if b.shots > 0 { p2(Some(100.0 * f64::from(b.hits) / f64::from(b.shots))) } else { "–".into() }, None),
         (if b.alive { "存活" } else { "沉没于" }, if b.alive { "到最后".into() } else { mmss(b.life) }, None),
         ("5分钟胜率", pc(b.p5), None),

@@ -105,9 +105,50 @@ pub struct Clan {
     pub rows: Vec<ClanRow>,
 }
 
+/// The most valuable player of a side (radar-core's `awards::Mvp`). `won`: None of a draw; `pull`: where his pull before
+/// the battle stood in his team; `next`: the second of his team and his base experience. `damage`, `spotting`: None where
+/// a Lesta battle does not tell them.
+#[derive(Deserialize, Clone, Debug)]
+pub struct Mvp {
+    pub account: i64,
+    pub ally: bool,
+    pub won: Option<bool>,
+    pub xp: f64,
+    pub damage: Option<f64>,
+    pub kills: f64,
+    pub spotting: Option<f64>,
+    pub ratio: Option<f64>,
+    pub pull: Option<usize>,
+    pub next: Option<(i64, f64)>,
+    #[serde(default)]
+    pub underdog: bool,
+}
+
+/// An award of 领奖台 (radar-core's `awards::Award` says what the figures are of each kind).
+#[derive(Deserialize, Clone, Debug)]
+pub struct Award {
+    pub kind: String,
+    pub account: i64,
+    pub figures: Vec<f64>,
+    pub next: Option<(i64, f64)>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Awards {
+    pub mvp: Vec<Mvp>,
+    pub given: Vec<Award>,
+    pub mood: Option<String>,
+    pub peak: Option<f64>,
+    /// A Lesta battle: three kinds of awards at most, so the moments stay on the page.
+    pub partial: bool,
+}
+
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Review {
+    /// None of a clan battle, of a log without a settlement of everybody, and from a server from before it.
+    pub awards: Option<Awards>,
     pub clan: Option<Clan>,
     pub result: Option<Outcome>,
     /// The results are in: everyone has been judged by his final damage and experience.
@@ -187,7 +228,7 @@ impl Review {
 
     /// The lines the data supports, in the order they are told.
     pub fn lines(&self, b: &Battle, zh: bool) -> Vec<Line> {
-        [self.stage_line(), self.class_line(), self.sunk_line(), self.delivered_line(b, zh), self.own_line()].into_iter().flatten().collect()
+        [self.stage_line(), self.class_line(), self.sunk_line(), self.delivered_line(b, zh)].into_iter().flatten().collect()
     }
 
     /// 输赢在哪一段.
@@ -230,39 +271,34 @@ impl Review {
         Some(Line { label: "沉没", title, detail, figure: (points(fell.min(0.0)), if fell <= -0.005 { Tone::Bad } else { Tone::Plain }) })
     }
 
-    /// 分房兑现了没有.
+    /// 分房: how many of each side's best reached 85% of what they usually do (radar-core's `DELIVERED`).
     fn delivered_line(&self, b: &Battle, zh: bool) -> Option<Line> {
         let d = self.delivered.as_ref()?;
-        let all = |x: [u32; 2]| if x[0] == x[1] { "都打出来了".to_string() } else { format!("兑现{}个", x[0]) };
-        // the enemy's count said too when it is not ours (fewer of them have open stats)
-        let theirs = match d.theirs {
-            x if x[1] == d.ours[1] => all(x),
-            [n, of] if n == of => format!("前{of}都打出来了"),
-            [n, of] => format!("前{of}兑现{n}个"),
+        // each side with its own count: fewer of the enemies may have open stats
+        let ([a, n], [c, of]) = (d.ours, d.theirs);
+        let theirs = match c {
+            _ if c == of => format!("敌方前{}都到了", of),
+            0 => format!("敌方前{}没人做到", of),
+            _ => format!("敌方前{}有{}人做到", of, c),
         };
-        let title = format!("我方前{}{}，敌方{}", d.ours[1], all(d.ours), theirs);
+        let title = match a {
+            _ if a == n && c == of && n == of => format!("双方前{}都打到了平时的八成半", n),
+            _ if a == n => format!("我方前{}都打到了平时的八成半，{}", n, theirs),
+            0 => format!("我方前{}没人打到平时的八成半，{}", n, theirs),
+            _ => format!("我方前{}有{}人打到平时的八成半，{}", n, a, theirs),
+        };
         let detail = d.wasted.and_then(|(account, ally, ratio)| {
             let p = b.player(account)?;
-            let who = if p.is_self { "你".to_string() } else { format!("{} {}", if ally { "我方" } else { "敌方" }, p.ship_name(zh)) };
-            Some(format!("{who} 只打出该打的 {:.0}%", ratio * 100.0))
+            let share = ratio * 100.0;
+            Some(match (p.is_self, ally) {
+                (true, _) => format!("你这把只打出了平时的 {:.0}%", share),
+                (_, true) => format!("我方{}这把只打出了平时的 {:.0}%", p.ship_name(zh), share),
+                _ => format!("对面{}这把只打出了平时的 {:.0}%", p.ship_name(zh), share),
+            })
         });
         let ahead = d.ours[0] as f64 / d.ours[1].max(1) as f64 - d.theirs[0] as f64 / d.theirs[1].max(1) as f64;
         let side = if ahead > 0.0 { Tone::Good } else if ahead < 0.0 { Tone::Bad } else { Tone::Plain };
         Some(Line { label: "分房", title, detail: detail.unwrap_or_default(), figure: (format!("{} : {}", d.ours[0], d.theirs[0]), side) })
-    }
-
-    /// 和自己平时比: the damage leads, the rest follows as far as there is an average for it.
-    fn own_line(&self) -> Option<Line> {
-        let o = self.own.as_ref()?;
-        let [now, usual] = o.damage.filter(|d| d[1] > 0.0)?;
-        let times = now / usual;
-        let title = if times >= 1.0 { format!("伤害是这条船平时的 {times:.1} 倍") } else { format!("伤害只有这条船平时的 {:.0}%", times * 100.0) };
-        // what he usually gets; this battle's own numbers are in the cells at the top of the page
-        let mut parts = vec![format!("平时 {}", wan(Some(usual)))];
-        parts.extend(o.xp.map(|x| format!("经验 {:.0}", x[1])));
-        parts.extend(o.hit.map(|h| format!("命中 {:.0}%", h[1] * 100.0)));
-        parts.extend(o.life.map(|l| format!("存活 {}", mmss(l[1]))));
-        Some(Line { label: "平时", title, detail: parts.join(" · "), figure: (format!("{times:.1}倍"), tone(times >= 1.0)) })
     }
 }
 
@@ -324,17 +360,17 @@ impl Mark {
             (false, false) => format!("{:.0}秒掉{}%血", secs, share),
         };
         Some(match self.kind.as_str() {
-            "torpedoed" => ("吃雷", format!("吃了{}条雷，掉{}%血", self.n, share), lost),
+            "torpedoed" => ("吃雷", format!("吃了{}颗雷，掉{}%血", self.n, share), lost),
             "focused" => ("被集火", drop, lost),
             "ap" if self.sunk => ("吃AP", format!("{:.0}秒吃穿甲弹掉{}%血，沉了", secs, share), lost),
             "ap" => ("吃AP", format!("{:.0}秒吃穿甲弹掉{}%血", secs, share), lost),
-            "one_ship" if self.sunk => ("被打穿", format!("{:.0}秒被一条船打掉{}%血，沉了", secs, share), lost),
-            "one_ship" => ("被打穿", format!("{:.0}秒被一条船打掉{}%血", secs, share), lost),
-            "sunk_in_one" => ("一波沉", drop, lost),
-            "hurt" => ("大掉血", drop, lost),
-            "early" => ("早沉", format!("沉前打掉对面{:.2}条船的血", self.dealt), String::new()),
-            "fired" if self.own_ship => ("没输出", format!("主炮{}发命中{}%，分均伤害仅同船的{}%", self.n, pct(self.hit), share), wan(Some(self.dealt))),
-            "fired" => ("没输出", format!("主炮{}发命中{}%，分均伤害仅同舰种的{}%", self.n, pct(self.hit), share), wan(Some(self.dealt))),
+            "one_ship" if self.sunk => ("单舰重创", format!("{:.0}秒被一条船打掉{}%血，沉了", secs, share), lost),
+            "one_ship" => ("单舰重创", format!("{:.0}秒被一条船打掉{}%血", secs, share), lost),
+            "sunk_in_one" => ("一波回港", drop, lost),
+            "hurt" => ("血量骤降", drop, lost),
+            "early" => ("沉得太早", format!("沉前打掉对面{:.2}条船的血", self.dealt), String::new()),
+            "fired" if self.own_ship => ("输出偏低", format!("主炮{}发命中{}%，分均伤害仅同船的{}%", self.n, pct(self.hit), share), wan(Some(self.dealt))),
+            "fired" => ("输出偏低", format!("主炮{}发命中{}%，分均伤害仅同舰种的{}%", self.n, pct(self.hit), share), wan(Some(self.dealt))),
             _ => return None,
         })
     }

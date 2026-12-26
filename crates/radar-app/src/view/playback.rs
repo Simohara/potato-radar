@@ -126,6 +126,10 @@ mod tests {
         // a capture starting or stopping is named, not 原因不明 (20261218_194019 at 10:32)
         let capture = |ally: Option<bool>| why(&swing(0.45, 0.23, vec![Cause { ally, ..cause("capture", Some(0), None) }]), &b, true);
         assert_eq!([capture(Some(false)), capture(Some(true)), capture(None)], ["A点敌方开始占", "A点我方开始占", "A点没人占了"]);
+        // a connection lost or back is named, whose it is
+        let link = |kind| why(&swing(0.5, 0.36, vec![Cause { account: Some(b.allies.players[1].account_id.as_ref().unwrap().parse().unwrap()), ..cause(kind, None, None) }]), &b, true);
+        let ship = b.allies.players[1].ship_name(true);
+        assert_eq!([link("gone"), link("back")], [format!("我方 {ship} 掉线"), format!("我方 {ship} 重连")]);
         // two zones in one line: each said on its own, `{letter}点{}` not spread over the " · " (Gemini, 2026-12-19:
         // "Cap A Cap being capped by enemy · B being capped by enemy")
         let two = |first: Cause| why(&swing(0.45, 0.23, vec![first, Cause { ally: Some(false), ..cause("capture", Some(1), None) }]), &b, true);

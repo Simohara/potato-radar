@@ -724,6 +724,7 @@ mod tests {
             plans: None,
             blame: None,
             listing: Arc::default(),
+            uploads: Vec::new(),
             view_busy: Default::default(),
         })
     }

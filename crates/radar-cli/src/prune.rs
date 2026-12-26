@@ -379,7 +379,8 @@ fn run_inner(data: &Path, game_dir: Option<&Path>, dry_run: bool, serve_port: Op
                     continue;
                 }
                 let seen_vec: Vec<String> = p.pre.seen.iter().cloned().collect();
-                let rebuilt = crate::learn::rebuild_personal(account, &seen_vec, &replay_dirs, data, &models)?;
+                let hidden = path.file_name().and_then(|n| n.to_str()).is_some_and(|s| s.starts_with("personal-hidden-"));
+                let rebuilt = crate::learn::rebuild_personal(account, hidden, &seen_vec, &replay_dirs, data, &models)?;
                 personal::save(&rebuilt, &path).context("写个人修正失败")?;
                 println!(
                     "  -> rebuilt {}: pre.n_battles={}, m5.n_battles={}",
@@ -412,8 +413,8 @@ mod tests {
         dirty_row["id"] = json!("20261216_110000");
         std::fs::write(root.join("recent.jsonl"), format!("{clean_row}\n{dirty_row}\n")).unwrap();
 
-        let seen_clean = r#"{"id":"20261216_100000","win":true,"p":[[2007854337,1,1,500,10000,1,600]]}"#;
-        let seen_dirty = r#"{"id":"20261216_110000","win":true,"p":[[-1000001,1,1,500,10000,1,600],[2007854337,1,0,400,8000,1,600]]}"#;
+        let seen_clean = r#"{"id":"20261216_100000","win":true,"p":[[2000000901,1,1,500,10000,1,600]]}"#;
+        let seen_dirty = r#"{"id":"20261216_110000","win":true,"p":[[-1000001,1,1,500,10000,1,600],[2000000901,1,0,400,8000,1,600]]}"#;
         std::fs::write(root.join(seen::FILE), format!("{seen_clean}\n{seen_dirty}\n")).unwrap();
 
         std::fs::write(logs.join("20261216_100000.jsonl"), "{\"battle\":{\"mode\":\"pvp\",\"allies\":{\"players\":[{\"name\":\"Player_01\",\"status\":\"ready\"}]}}}\n").unwrap();
@@ -450,14 +451,14 @@ mod tests {
         row["id"] = json!("20261216_120000");
         std::fs::write(root.join("recent.jsonl"), format!("{row}\n")).unwrap();
 
-        let seen_row = r#"{"id":"20261216_120000","win":true,"p":[[2031646775,1,1,500,10000,1,600],[2031646776,1,0,400,8000,1,600]]}"#;
+        let seen_row = r#"{"id":"20261216_120000","win":true,"p":[[2000000910,1,1,500,10000,1,600],[2000000911,1,0,400,8000,1,600]]}"#;
         std::fs::write(root.join(seen::FILE), format!("{seen_row}\n")).unwrap();
 
         let log_line = json!({
             "battle": {
                 "mode": "pvp",
-                "allies": {"players": [{"is_self": true, "account_id": "2031646775", "name": "IDS_SNIPER", "status": "ready"}]},
-                "enemies": {"players": [{"account_id": "2031646776", "name": "EnemyHuman", "status": "ready"}]}
+                "allies": {"players": [{"is_self": true, "account_id": "2000000910", "name": "IDS_SNIPER", "status": "ready"}]},
+                "enemies": {"players": [{"account_id": "2000000911", "name": "EnemyHuman", "status": "ready"}]}
             }
         });
         std::fs::write(logs.join("20261216_120000.jsonl"), format!("{log_line}\n")).unwrap();
@@ -470,7 +471,7 @@ mod tests {
         let arena_bytes = br#"{"clientVersionFromXml":"26,12,0,8873943","playerName":"IDS_SNIPER","vehicles":[{"id":1,"name":"IDS_SNIPER","relation":0,"shipId":4279154384},{"id":2,"name":"EnemyHuman","relation":2,"shipId":4279154384}],"matchGroup":"pvp","playersPerTeam":12}"#;
         let mut rep = vec![0x12, 0x32, 0x34, 0x11];
         rep.extend_from_slice(&2u32.to_le_bytes());
-        for blk in [&arena_bytes[..], b"2031646775.12345"] {
+        for blk in [&arena_bytes[..], b"2000000910.12345"] {
             rep.extend_from_slice(&(blk.len() as u32).to_le_bytes());
             rep.extend_from_slice(blk);
         }
@@ -480,7 +481,7 @@ mod tests {
         std::fs::write(replays.join("20261216_120000_ids_sniper.wowsreplay"), &rep).unwrap();
 
         let hyper = Mode::NoApi.hyper();
-        let personal_file = personal::file(&root, 2031646775);
+        let personal_file = personal::file(&root, 2000000910);
         let mut p = radar_model_sys::Personal::new(hyper);
         p.pre.seen = ["20261216_120000".to_string()].into_iter().collect();
         p.m5.seen = ["20261216_120000".to_string()].into_iter().collect();
@@ -521,6 +522,7 @@ mod tests {
 
     #[test]
     fn prune_rebuild_passes_unreadable_results_without_seats_and_continues() {
+        if radar_model_sys::is_stub() { return; }
         assert!(Mode::NoApi.available(), "setup: no plan A model linked");
         let root = std::env::temp_dir().join(format!("potato-radar-prune-c10-3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -708,6 +710,7 @@ mod tests {
 
     #[test]
     fn prune_skips_directory_named_as_dirty_log_and_finishes_later_steps() {
+        if radar_model_sys::is_stub() { return; }
         let root = std::env::temp_dir().join(format!("potato-radar-prune-dirlog-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let logs = root.join("live-log");
@@ -895,7 +898,7 @@ mod tests {
                 "{}\n{}\n{}\n",
                 json!({"id": r"..\victim", "win": true, "p": []}),
                 json!({"id": "CON", "win": true, "p": []}),
-                json!({"id": "20261216_100000", "win": true, "p": [[2007854337, 1, 1, 500, 10000, 1, 600]]}),
+                json!({"id": "20261216_100000", "win": true, "p": [[2000000901, 1, 1, 500, 10000, 1, 600]]}),
             ),
         )
         .unwrap();

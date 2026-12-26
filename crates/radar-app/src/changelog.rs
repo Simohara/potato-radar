@@ -47,9 +47,10 @@ impl Item {
     pub fn text(&self, lang: Lang) -> (&str, &str) {
         split(said(&self.says, lang))
     }
-    /// Its picture (name, hash) in `lang`, else the Chinese one.
+    /// Its picture (name, hash) in `lang`; Traditional Chinese without one of its own shows the Simplified one, English
+    /// and Japanese none, so a picture can be for the Chinese windows alone (user, 2026-12-22).
     pub fn img(&self, lang: Lang) -> Option<&(String, String)> {
-        self.imgs[lang as usize].as_ref().or(self.imgs[0].as_ref())
+        self.imgs[lang as usize].as_ref().or(self.imgs[0].as_ref().filter(|_| lang == Lang::Tw))
     }
     /// The points under it, in `lang` (else in Chinese).
     pub fn subs(&self, lang: Lang) -> impl Iterator<Item = &str> {
@@ -195,7 +196,8 @@ mod tests {
         assert_eq!(i.text(Lang::En), ("Urgent: ", "keep it ==on=="));
         assert_eq!(i.subs(Lang::En).collect::<Vec<_>>(), ["No upload: untick", "第二点"]);
         assert_eq!(i.subs(Lang::Ja).next(), Some("不想传：去掉勾"));
-        assert_eq!(i.img(Lang::En), Some(&("urgent.png".into(), "00ff".into())));
+        assert_eq!(i.img(Lang::Tw), Some(&("urgent.png".into(), "00ff".into())));
+        assert_eq!((i.img(Lang::En), i.img(Lang::Ja)), (None, None), "a Chinese picture is not for the others");
         assert_eq!(runs("**代查**：要==开着=="), [("代查", Mark::Bold), ("：要", Mark::Plain), ("开着", Mark::Hue)]);
         assert_eq!(runs("a**b"), [("a", Mark::Plain), ("b", Mark::Bold)]);
         assert_eq!(runs(""), []);

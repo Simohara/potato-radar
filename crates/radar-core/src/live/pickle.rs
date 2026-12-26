@@ -21,6 +21,8 @@ pub enum Obj {
     Seq(Vec<Obj>),
     /// (key, value) as written: a key set twice is here twice.
     Dict(Vec<(Obj, Obj)>),
+    /// msgpack's extension type 3, which Lesta wraps a seat's config in.
+    Ext(Vec<u8>),
     Other,
 }
 
@@ -427,7 +429,8 @@ fn unpack(c: &mut &[u8], depth: usize) -> Result<Obj> {
         (0..n).map(|_| Ok((unpack(c, depth + 1)?, unpack(c, depth + 1)?))).collect::<Result<Vec<_>>>().map(Obj::Dict)
     };
     let bytes = |c: &mut &[u8], n: u64| take(c, n as usize).map(|b| Obj::Bytes(b.to_vec()));
-    let skip = |c: &mut &[u8], n: u64| take(c, n as usize + 1).map(|_| Obj::Other); // ext: its type byte, then the data
+    // ext: its type byte, then the data
+    let skip = |c: &mut &[u8], n: u64| take(c, n as usize + 1).map(|b| if b[0] == 3 { Obj::Ext(b[1..].to_vec()) } else { Obj::Other });
     Ok(match op {
         0x00..=0x7f => Obj::Int(op as i64),
         0xe0..=0xff => Obj::Int(op as i8 as i64),
@@ -502,7 +505,7 @@ mod tests {
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         z.write_all(packed).unwrap();
         let pair = |k, v| Obj::Seq(vec![Obj::Int(k), v]);
-        let row = vec![pair(0, Obj::Int(79351523)), pair(1, Obj::Other), pair(8, Obj::Bytes(b"CRATE".to_vec())), pair(38, Obj::Other), pair(42, Obj::Int(-1)), pair(9, Obj::Dict(vec![(Obj::Bytes(b"k".to_vec()), Obj::Float(1.5))]))];
+        let row = vec![pair(0, Obj::Int(79351523)), pair(1, Obj::Other), pair(8, Obj::Bytes(b"CRATE".to_vec())), pair(38, Obj::Ext(vec![7])), pair(42, Obj::Int(-1)), pair(9, Obj::Dict(vec![(Obj::Bytes(b"k".to_vec()), Obj::Float(1.5))]))];
         assert_eq!(blob(&z.finish().unwrap()).unwrap(), Obj::Seq(vec![Obj::Seq(row)]));
         // WG's pickle still goes to `loads`
         assert_eq!(blob(b"\x80\x02J\xff\xff\xff\xff.").unwrap(), Obj::Int(-1));

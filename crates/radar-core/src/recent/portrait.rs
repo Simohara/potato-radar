@@ -18,20 +18,20 @@ pub struct Portrait {
     /// in the middle, in the end (the last fifth of the log): where the chance fell most.
     pub losses: u32,
     pub lost_in: [u32; 3],
-    /// The ships that won the largest share of their 逆风 rooms, best first: (ship id, such rooms, won).
+    /// The ships that won the largest share of their 逆风 rooms, best first: (`Row::ship_key`, such rooms, won).
     pub turned: Vec<(String, u32, u32)>,
     /// The maps with the lowest share of wins, those under the user's share over all maps, worst first: (map, battles, won).
     pub maps: Vec<(String, u32, u32)>,
 }
 
 /// (key, battles, won) of every key, by the share won (highest first when `best_first`), ties to more battles.
-fn tally<'a>(rows: impl Iterator<Item = (&'a str, bool)>, best_first: bool) -> Vec<(String, u32, u32)> {
-    let mut by: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
+fn tally<K: AsRef<str> + Ord>(rows: impl Iterator<Item = (K, bool)>, best_first: bool) -> Vec<(String, u32, u32)> {
+    let mut by: BTreeMap<K, (u32, u32)> = BTreeMap::new();
     for (key, win) in rows {
         let e = by.entry(key).or_default();
         (e.0, e.1) = (e.0 + 1, e.1 + u32::from(win));
     }
-    let mut v: Vec<(String, u32, u32)> = by.into_iter().map(|(k, (n, won))| (k.to_owned(), n, won)).collect();
+    let mut v: Vec<(String, u32, u32)> = by.into_iter().map(|(k, (n, won))| (k.as_ref().to_owned(), n, won)).collect();
     // by share, then the one with more battles: it says more
     v.sort_by(|a, b| {
         let share = (u64::from(a.2) * u64::from(b.1)).cmp(&(u64::from(b.2) * u64::from(a.1)));
@@ -52,7 +52,7 @@ pub fn portrait(rows: &[Row]) -> Portrait {
         out.lost_in[most] += 1;
     }
     let against = pvp.iter().filter(|r| r.log.without.is_some_and(|w| w < AGAINST));
-    out.turned = tally(against.map(|r| (r.ship.as_str(), r.win)), true).into_iter().filter(|s| s.1 >= ROOMS && s.2 > 0).take(TOLD).collect();
+    out.turned = tally(against.map(|r| (r.ship_key(), r.win)), true).into_iter().filter(|s| s.1 >= ROOMS && s.2 > 0).take(TOLD).collect();
     let (n, won) = (pvp.len() as u32, pvp.iter().filter(|r| r.win).count() as u32);
     out.maps = tally(pvp.iter().map(|r| (r.map.as_str(), r.win)), false).into_iter().filter(|m| m.1 >= BATTLES && u64::from(m.2) * u64::from(n) < u64::from(won) * u64::from(m.1)).take(TOLD).collect();
     out

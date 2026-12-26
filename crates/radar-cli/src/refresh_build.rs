@@ -146,7 +146,7 @@ fn build_decoded(
 
     let mut follower = live::Follower::new(live::Decoder::new(defs));
     follower.lesta = false;
-    follower.decoder.enable_research();
+    follower.decoder.enable_signals(); // the mode was found ticked above
 
     let (old_trail_opt, staked_lines, generated_lines, last_unsettled, old_settled) =
         match parsed.staking {
@@ -1017,6 +1017,7 @@ mod tests {
             plans: None,
             blame: None,
             listing: Arc::new(Mutex::new(())),
+            uploads: Vec::new(),
             view_busy: Mutex::new(()),
         }
     }
@@ -1922,6 +1923,7 @@ mod tests {
             plans: None,
             blame: None,
             listing: Arc::new(Mutex::new(())),
+            uploads: Vec::new(),
             view_busy: Mutex::new(()),
         };
         let modes: Vec<String> = upload::MODES.iter().map(|m| (*m).to_owned()).collect();

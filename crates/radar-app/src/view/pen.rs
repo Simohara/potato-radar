@@ -32,7 +32,8 @@ pub(super) struct Pen<'a> {
     pub(super) ships: Option<Bar>,
     /// The releases listed in the window about an update.
     pub(super) log: Option<Bar>,
-    pub(super) heights: [f32; 2],
+    /// As drawn: the two tables of 战绩, and 胜率解读 under its heading.
+    pub(super) heights: [f32; 3],
     /// What a tip says when it is not a key of `TIPS`, by the index in `tips`.
     said: Vec<Option<Said>>,
 }
@@ -83,7 +84,7 @@ impl<'a> Pen<'a> {
             rows: None,
             ships: None,
             log: None,
-            heights: [0.0; 2],
+            heights: [0.0; 3],
             said: Vec::new(),
         }
     }
@@ -106,6 +107,7 @@ impl<'a> Pen<'a> {
         self.hits.clear();
         self.tips.clear();
         self.said.clear();
+        self.log = None;
     }
     /// A tip in its own words; `kind` stands for it where the app asks what the pointer is on.
     pub(super) fn say(&mut self, r: Rect, kind: &'static str, words: Words, up: bool, floor: f32) {
@@ -273,24 +275,31 @@ impl<'a> Pen<'a> {
         self.wide(&t(text), ink)
     }
     pub(super) fn wide(&self, text: &str, (size, weight, _): Ink) -> f32 {
-        self.measure.width(text, Style::face(()), size, weight)
+        self.measure.width(text, Style::face(Font::Ui), size, weight)
     }
     /// `y` is the baseline. The kit puts it 0.3806 em below the middle of the line.
     pub(super) fn text(&mut self, text: &str, x: f32, y: f32, align: Align, ink: Ink) {
         self.put(&t(text), x, y, align, ink);
     }
     pub(super) fn put(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink) {
-        self.item(Kind::Text { text: text.into(), x, y: y - 0.3806 * size, align, font: (), size, weight, line_height: 0.0, color });
+        self.item(Kind::Text { text: text.into(), x, y: y - 0.3806 * size, align, font: Font::Ui, size, weight, line_height: 0.0, color });
         self.next();
     }
     /// The same, with letter spacing or a line.
     pub(super) fn styled(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink, style: TextStyle) {
-        self.item(Kind::Styled { text: t(text).into(), x, y: y - 0.3806 * size, align, font: (), size, weight, line_height: 0.0, color, style });
+        self.item(Kind::Styled { text: t(text).into(), x, y: y - 0.3806 * size, align, font: Font::Ui, size, weight, line_height: 0.0, color, style });
         self.next();
     }
     pub(super) fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
         self.item(Kind::Fill { rect: Rect::new(x, y, w, h), radius, color });
         self.next();
+    }
+    /// The padlock of the mini window: 16 by 16, answering a little beyond that.
+    pub(super) fn padlock(&mut self, x: f32, y: f32, locked: bool, color: Color) {
+        self.fill(x + 2.5, y + 7.2, 11.0, 7.8, 1.5, color);
+        let icon = if locked { Icon::Locked } else { Icon::Unlocked };
+        self.item(Kind::Icon { icon, rect: Rect::new(x, y, 16.0, 16.0), color, rotation: 0.0 });
+        self.hit(Rect::new(x - 5.0, y - 5.0, 26.0, 26.0), Hit::Lock);
     }
     /// On the pixel grid, as the browser draws a 1px border.
     pub(super) fn hairline(&mut self, x: f32, y: f32, w: f32) {
@@ -302,7 +311,7 @@ impl<'a> Pen<'a> {
     }
     /// The same of a text already worded.
     pub(super) fn cut(&mut self, text: &str, x: f32, y: f32, room: f32, align: Align, ink: Ink) -> f32 {
-        let cut = ellipsis(self.measure, text, room, Style::face(()), ink.0, ink.1);
+        let cut = ellipsis(self.measure, text, room, Style::face(Font::Ui), ink.0, ink.1);
         self.put(&cut, x, y, align, ink);
         self.wide(&cut, ink)
     }
@@ -442,9 +451,10 @@ pub(super) fn shade(items: &mut [Item<Style>], alpha: f32, dx: f32, dy: f32) {
     }
 }
 
-/// `c` goes on the piece before it rather than start a new one: a closing mark, or more of a figure or a Latin word.
+/// `c` goes on the piece before it rather than start a new one: a closing mark, or more of a figure (after its minus too) or
+/// a Latin word.
 pub(super) fn joins(piece: &str, c: char) -> bool {
-    "，。：；、）」".contains(c) || c.is_ascii_graphic() && piece.ends_with(|c: char| c.is_ascii_graphic())
+    "，。：；、）」！？》".contains(c) || c.is_ascii_graphic() && piece.ends_with(|c: char| c.is_ascii_graphic() || c == '−')
 }
 
 /// `text` in lines of at most `room`. Figures and Latin words stay whole, and a closing mark stays with the character
@@ -506,6 +516,11 @@ mod tests {
             }
         }
         lines
+    }
+
+    #[test]
+    fn a_minus_stays_with_its_figure() {
+        assert_eq!(wrap("沉没 −7.4", 4.0, &|s| s.chars().count() as f32), ["沉没 ", "−7.4"]);
     }
 
     #[test]

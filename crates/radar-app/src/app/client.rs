@@ -34,10 +34,31 @@ fn ask_since_with(port: u16, request: &str, tag: &str, wait: Duration) -> Option
     parse_since(exchange(port, request, &condition, "", wait), tag)
 }
 
+fn remaining(deadline: std::time::Instant) -> Option<Duration> {
+    let rem = deadline.checked_duration_since(std::time::Instant::now())?;
+    (!rem.is_zero()).then_some(rem)
+}
+
+fn write_all_by_deadline(stream: &mut TcpStream, mut data: &[u8], deadline: std::time::Instant) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let Some(rem) = remaining(deadline) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write deadline exceeded"));
+        };
+        stream.set_write_timeout(Some(rem))?;
+        match stream.write(data) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write request")),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// One request and the (head, body) of its answer, waited for at most `wait`.
 fn exchange(port: u16, request: &str, headers: &str, body: &str, wait: Duration) -> Option<(String, String)> {
     exchange_with(
-        &|| crate::port_with_wait(port, crate::PORT_WAIT),
+        &|cap| crate::port_with_wait(port, cap),
         request,
         headers,
         body,
@@ -49,7 +70,7 @@ fn exchange(port: u16, request: &str, headers: &str, body: &str, wait: Duration)
 }
 
 fn exchange_with(
-    resolve_port: &impl Fn() -> Option<u16>,
+    resolve_port: &impl Fn(Duration) -> Option<u16>,
     request: &str,
     headers: &str,
     body: &str,
@@ -59,19 +80,20 @@ fn exchange_with(
     read_key: &impl Fn() -> String,
 ) -> Option<(String, String)> {
     let deadline = std::time::Instant::now() + wait;
+    let resolve = || resolve_port(remaining(deadline)?.min(crate::PORT_WAIT));
     if request.starts_with("GET ") {
-        let port = resolve_port()?;
+        let port = resolve()?;
         return exchange_once(port, request, headers, body, None, deadline);
     }
     // Snapshot STARTS before waiting for port readiness so a concurrent restart cannot stamp an old key under a newer generation.
     let starts = starts_now();
-    let port = resolve_port()?;
+    let port = resolve()?;
     let key = cached_local_key(cache, starts, read_key);
     let answer = exchange_once(port, request, headers, body, Some(&key), deadline)?;
-    if answer.0.starts_with("HTTP/1.1 403") && std::time::Instant::now() < deadline {
+    if answer.0.starts_with("HTTP/1.1 403") && remaining(deadline).is_some() {
         let retry_starts = starts_now();
-        if let Some(retry_port) = resolve_port()
-            && std::time::Instant::now() < deadline
+        if let Some(retry_port) = resolve()
+            && remaining(deadline).is_some()
             && let Some(fresh) = refresh_local_key(cache, retry_starts, &key, read_key)
         {
             return exchange_once(retry_port, request, headers, body, Some(&fresh), deadline);
@@ -81,25 +103,16 @@ fn exchange_with(
 }
 
 fn exchange_once(port: u16, request: &str, headers: &str, body: &str, key: Option<&str>, deadline: std::time::Instant) -> Option<(String, String)> {
-    let rem = deadline.checked_duration_since(std::time::Instant::now())?;
-    if rem.is_zero() {
-        return None;
-    }
+    let rem = remaining(deadline)?;
     let mut conn = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), rem.min(Duration::from_secs(1))).ok()?;
     let _ = conn.set_nodelay(true);
-    let rem = deadline.checked_duration_since(std::time::Instant::now())?;
-    if rem.is_zero() {
-        return None;
-    }
-    conn.set_read_timeout(Some(rem)).ok()?;
-    conn.set_write_timeout(Some(rem)).ok()?;
     // A POST is open to the app's own page only, known by its origin and the server's key of this run.
     let length = if body.is_empty() { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
     let key = key.map(|k| format!("{}: {k}\r\n", radar_cli::KEY_HEADER)).unwrap_or_default();
     let text = format!("{request} HTTP/1.1\r\n{headers}{length}{key}Host: 127.0.0.1\r\nOrigin: http://tauri.localhost\r\nConnection: close\r\n\r\n{body}");
-    conn.write_all(text.as_bytes()).ok()?;
+    write_all_by_deadline(&mut conn, text.as_bytes(), deadline).ok()?;
     let mut reader = BufReader::new(conn);
-    let (head, body, _) = read_http_response(&mut reader).ok()?;
+    let (head, body, _) = read_http_response(&mut reader, deadline).ok()?;
     Some((head, body))
 }
 
@@ -149,9 +162,9 @@ fn refresh_local_key(cache: &Mutex<KeyCache>, starts: u64, prev: &str, read: imp
     cache.lock().unwrap_or_else(|e| e.into_inner()).refresh(starts, prev, read)
 }
 
-/// The key the server wrote at its start (`radar_cli::KEY_FILE`), cached per `STARTS` generation and refreshed on 403.
-pub(super) fn local_key() -> String {
-    cached_local_key(&KEY_CACHE, crate::STARTS.load(Ordering::Acquire), read_local_key)
+/// Scoped key for the browser layout page (`radar_cli::LAYOUT_KEY_FILE`), read on demand when opening the editor.
+pub(super) fn layout_key() -> String {
+    std::fs::read_to_string(radar_core::data::dir().join(radar_cli::LAYOUT_KEY_FILE)).unwrap_or_default().trim().to_owned()
 }
 
 const MAX_RESP_HEAD: usize = 1 << 16;
@@ -164,7 +177,55 @@ enum ReadErr {
     Bad,
 }
 
-fn read_bounded_head(reader: &mut BufReader<TcpStream>) -> Result<(String, Vec<u8>), ReadErr> {
+fn arm_read_timeout(reader: &BufReader<TcpStream>, deadline: std::time::Instant) -> Result<(), ReadErr> {
+    let Some(rem) = remaining(deadline) else {
+        return Err(ReadErr::Timeout);
+    };
+    reader.get_ref().set_read_timeout(Some(rem)).map_err(|_| ReadErr::Disconnect)
+}
+
+fn read_exact_by_deadline(reader: &mut BufReader<TcpStream>, mut dst: &mut [u8], deadline: std::time::Instant) -> Result<(), ReadErr> {
+    while !dst.is_empty() {
+        arm_read_timeout(reader, deadline)?;
+        match reader.read(dst) {
+            Ok(0) => return Err(ReadErr::Disconnect),
+            Ok(n) => dst = &mut dst[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                return Err(ReadErr::Timeout);
+            }
+            Err(_) => return Err(ReadErr::Disconnect),
+        }
+    }
+    Ok(())
+}
+
+fn read_to_end_bounded(reader: &mut BufReader<TcpStream>, out: &mut Vec<u8>, max_len: usize, deadline: std::time::Instant) -> Result<(), ReadErr> {
+    if out.len() > max_len {
+        return Err(ReadErr::Bad);
+    }
+    let mut buf = [0u8; 8192];
+    loop {
+        arm_read_timeout(reader, deadline)?;
+        let allow = buf.len().min(max_len + 1 - out.len());
+        match reader.read(&mut buf[..allow]) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.len() > max_len {
+                    return Err(ReadErr::Bad);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                return Err(ReadErr::Timeout);
+            }
+            Err(_) => return Err(ReadErr::Disconnect),
+        }
+    }
+}
+
+fn read_bounded_head(reader: &mut BufReader<TcpStream>, deadline: std::time::Instant) -> Result<(String, Vec<u8>), ReadErr> {
     let mut got = Vec::new();
     let mut buf = [0u8; 4096];
     let (split, sep_len) = loop {
@@ -177,6 +238,7 @@ fn read_bounded_head(reader: &mut BufReader<TcpStream>) -> Result<(String, Vec<u
         if got.len() >= MAX_RESP_HEAD {
             return Err(ReadErr::Bad);
         }
+        arm_read_timeout(reader, deadline)?;
         let allow = buf.len().min(MAX_RESP_HEAD + 1 - got.len());
         match reader.read(&mut buf[..allow]) {
             Ok(0) => return Err(ReadErr::Disconnect),
@@ -197,8 +259,8 @@ fn read_bounded_head(reader: &mut BufReader<TcpStream>) -> Result<(String, Vec<u
     Ok((head, rest))
 }
 
-fn read_http_response(reader: &mut BufReader<TcpStream>) -> Result<(String, String, bool), ReadErr> {
-    let (head, mut rest) = read_bounded_head(reader)?;
+fn read_http_response(reader: &mut BufReader<TcpStream>, deadline: std::time::Instant) -> Result<(String, String, bool), ReadErr> {
+    let (head, mut rest) = read_bounded_head(reader, deadline)?;
     let first = head.lines().next().unwrap_or_default();
     let Some(status) = first.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()) else {
         return Err(ReadErr::Bad);
@@ -252,33 +314,14 @@ fn read_http_response(reader: &mut BufReader<TcpStream>) -> Result<(String, Stri
         if buf.len() < len {
             let have = buf.len();
             buf.resize(len, 0);
-            if let Err(e) = reader.read_exact(&mut buf[have..len]) {
-                return Err(if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
-                    ReadErr::Timeout
-                } else {
-                    ReadErr::Disconnect
-                });
-            }
+            read_exact_by_deadline(reader, &mut buf[have..len], deadline)?;
         }
         String::from_utf8(buf).map_err(|_| ReadErr::Bad)?
     } else if keep_alive {
         // Cannot frame a body without Content-Length on a persistent socket.
         return Err(ReadErr::Bad);
     } else {
-        if rest.len() > MAX_RESP_BODY {
-            return Err(ReadErr::Bad);
-        }
-        let cap = (MAX_RESP_BODY - rest.len()).saturating_add(1) as u64;
-        if let Err(e) = reader.take(cap).read_to_end(&mut rest) {
-            return Err(if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
-                ReadErr::Timeout
-            } else {
-                ReadErr::Disconnect
-            });
-        }
-        if rest.len() > MAX_RESP_BODY {
-            return Err(ReadErr::Bad);
-        }
+        read_to_end_bounded(reader, &mut rest, MAX_RESP_BODY, deadline)?;
         String::from_utf8(rest).map_err(|_| ReadErr::Bad)?
     };
     Ok((head, body, keep_alive))
@@ -302,7 +345,8 @@ impl KeepAliveConn {
 
     fn get(&mut self, port: u16, request: &str, headers: &str, wait: Duration) -> Option<(String, String)> {
         let deadline = std::time::Instant::now() + wait;
-        let resolved = crate::port_with_wait(port, crate::PORT_WAIT)?;
+        let cap = remaining(deadline)?.min(crate::PORT_WAIT);
+        let resolved = crate::port_with_wait(port, cap)?;
         let addr = SocketAddr::from(([127, 0, 0, 1], resolved));
         if self.addr != Some(addr) {
             self.close();
@@ -315,10 +359,7 @@ impl KeepAliveConn {
             "{request} HTTP/1.1\r\n{headers}Host: 127.0.0.1\r\nOrigin: http://tauri.localhost\r\nConnection: keep-alive\r\n\r\n"
         );
         for _ in 0..2 {
-            let rem = deadline.checked_duration_since(std::time::Instant::now())?;
-            if rem.is_zero() {
-                return None;
-            }
+            let rem = remaining(deadline)?;
             let reused = self.reader.is_some();
             if !reused {
                 let stream = TcpStream::connect_timeout(&addr, rem.min(Duration::from_secs(1))).ok()?;
@@ -326,22 +367,15 @@ impl KeepAliveConn {
                 self.reader = Some(BufReader::new(stream));
                 self.addr = Some(addr);
             }
-            let rem = deadline.checked_duration_since(std::time::Instant::now())?;
-            if rem.is_zero() {
-                self.close();
-                return None;
-            }
             let reader = self.reader.as_mut().unwrap();
-            let _ = reader.get_ref().set_read_timeout(Some(rem));
-            let _ = reader.get_ref().set_write_timeout(Some(rem));
-            if let Some(e) = reader.get_mut().write_all(text.as_bytes()).err() {
+            if let Err(e) = write_all_by_deadline(reader.get_mut(), text.as_bytes(), deadline) {
                 self.close();
                 if reused && !matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
                     continue;
                 }
                 return None;
             }
-            match read_http_response(reader) {
+            match read_http_response(reader, deadline) {
                 Ok((head, body, keep_alive)) => {
                     if !keep_alive {
                         self.close();
@@ -382,18 +416,24 @@ pub(super) fn backup(port: u16, import: bool, zip: &Path) -> News {
     News::Backup(import, backup_note(import, answer), settings)
 }
 
+/// How much of the replay that `replay` waits for is prepared, in percent.
+pub(super) fn replay_at(port: u16) -> Option<u8> {
+    ask(port, "GET /replay-view")?.trim().parse().ok()
+}
+
 /// 录像回放: has the server find or make the log of `replay` (`import::view`), and reads it with its swings. Waits long:
 /// a replay without a log is looked up and run through the live pipeline.
 pub(super) fn replay(port: u16, replay: &Path) -> News {
     let answer = exchange(port, "POST /replay-view", "", &replay.to_string_lossy(), Duration::from_secs(600));
     let answer: Option<serde_json::Value> = answer.filter(|(head, _)| head.starts_with("HTTP/1.1 200")).and_then(|(_, body)| serde_json::from_str(&body).ok());
-    let Some(v) = answer else { return News::Replay(Err("没打开：后台没有回应".into())) };
+    let Some(mut v) = answer else { return News::Replay(Err("没打开：后台没有回应".into())) };
     if let Some(why) = v["error"].as_str() {
         return News::Replay(Err(format!("没打开：{why}")));
     }
+    let joint = v["joint"].take();
     let (dir, id) = (Path::new(v["dir"].as_str().unwrap_or_default()), v["id"].as_str().unwrap_or_default());
     let swings = radar_core::history::swings(dir, id).and_then(|s| serde_json::from_value(serde_json::to_value(s).ok()?).ok()).unwrap_or_default();
-    let played = radar_core::history::read_log(dir, id).and_then(|log| Playback::of_log(&log, swings));
+    let played = radar_core::history::read_log(dir, id).and_then(|log| Playback::of_log(&log, swings)).map(|p| p.with_joint(joint));
     // opened with whoever was found: the row says who was not, and why
     let note = v["missed"].as_str().map(|m| format!("已打开，{m}")).unwrap_or_default();
     News::Replay(played.map(|p| (p, note)).ok_or_else(|| "没打开：这局的记录读不懂".into()))
@@ -431,6 +471,12 @@ pub(super) enum FeedbackReply {
 
 pub(super) const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How much of 胜率解读 the server works out (`Radar::explain`).
+pub(super) fn explain(port: u16, level: u8) -> Option<News> {
+    exchange(port, "POST /explain", "", &level.to_string(), POLL_TIMEOUT);
+    None
+}
+
 pub(super) fn send_feedback(port: u16, text: &str, app_version: &str, ui_lang: &str, ship_name_lang: &str) -> News {
     let payload = serde_json::json!({
         "text": text,
@@ -459,6 +505,66 @@ pub(super) fn send_feedback(port: u16, text: &str, app_version: &str, ui_lang: &
     News::FeedbackDone(reply)
 }
 
+const REPLIES_EVERY: u32 = 15;
+
+#[derive(serde::Deserialize)]
+struct RepliesJson {
+    replies: Vec<radar_core::feedback::ReplyEntry>,
+}
+
+pub(super) fn get_feedback_replies(port: u16, starts: u64) -> Option<News> {
+    let (body, _) = ask_since_with(port, "GET /feedback/replies", "", POLL_TIMEOUT)?;
+    let parsed: RepliesJson = serde_json::from_str(&body).ok()?;
+    Some(News::FeedbackReplies { starts, items: parsed.replies, from_mark_read: false })
+}
+
+pub(super) fn mark_replies_read(port: u16, starts: u64, items: Vec<(String, u32)>) -> Option<News> {
+    let body = serde_json::json!({
+        "items": items.into_iter().map(|(id, rev)| serde_json::json!({ "id": id, "rev": rev })).collect::<Vec<_>>()
+    })
+    .to_string();
+    mark_replies_read_with(
+        starts,
+        || crate::STARTS.load(Ordering::Acquire),
+        || exchange(port, "POST /feedback/replies/read", "", &body, POLL_TIMEOUT),
+        std::thread::sleep,
+    )
+}
+
+fn mark_replies_read_with(
+    starts: u64,
+    starts_now: impl Fn() -> u64,
+    mut send: impl FnMut() -> Option<(String, String)>,
+    pause: impl Fn(Duration),
+) -> Option<News> {
+    // The same (id, rev) is idempotent. Only retry on this background thread, never across server restarts.
+    for delay in [0, 250, 1000] {
+        if delay > 0 {
+            pause(Duration::from_millis(delay));
+        }
+        if starts_now() != starts {
+            return None;
+        }
+        if let Some((head, body)) = send()
+            && head.starts_with("HTTP/1.1 200")
+            && let Ok(parsed) = serde_json::from_str::<RepliesJson>(&body)
+        {
+            return (starts_now() == starts).then_some(News::FeedbackReplies { starts, items: parsed.replies, from_mark_read: true });
+        }
+    }
+    None
+}
+
+/// How 导出诊断日志 went, as its row says it.
+pub(super) fn log_note(saved: &std::io::Result<()>) -> &'static str {
+    match saved.as_ref().map_err(std::io::Error::kind) {
+        Ok(()) => "已导出",
+        Err(std::io::ErrorKind::NotFound) => "没导出成：还没有日志",
+        Err(std::io::ErrorKind::AlreadyExists) => "没导出成：已有同名文件，换个名字",
+        Err(_) => "没导出成：写不进去，换个文件夹",
+    }
+}
+
 /// The server's answer to a backup as the row says it; None: it did not answer.
 pub(super) fn backup_note(import: bool, answer: Option<serde_json::Value>) -> String {
     let did = if import { "导入" } else { "导出" };
@@ -480,13 +586,19 @@ pub(super) fn backup_note(import: bool, answer: Option<serde_json::Value>) -> St
 pub(super) fn get<T: DeserializeOwned>(port: u16, path: &str) -> Option<T> {
     serde_json::from_str(&ask(port, &format!("GET {path}"))?).ok()
 }
+/// 全部账号, where 战绩 and 历史 say whose battles they show; no account has this id.
+pub(super) const ALL: i64 = -1;
+/// /recent of one account, of `ALL`, or (None) of the one last played.
+fn recent_path(account: Option<i64>) -> String {
+    match account {
+        Some(ALL) => "/recent?account=all".into(),
+        Some(id) => format!("/recent?account={id}"),
+        None => "/recent".into(),
+    }
+}
 /// None when the service did not answer or answered nonsense.
 pub(super) fn get_recent(port: u16, account: Option<i64>) -> News {
-    let path = match account {
-        Some(id) => format!("GET /recent?account={id}"),
-        None => "GET /recent".into(),
-    };
-    News::Recent(ask(port, &path).and_then(|t| recent::parse(&t).ok()))
+    News::Recent(ask(port, &format!("GET {}", recent_path(account))).and_then(|t| recent::parse(&t).ok()))
 }
 
 /// What the threads that talk to the server bring back.
@@ -507,6 +619,8 @@ pub(super) enum News {
     Swings(Option<String>, u64, Vec<Swing>),
     /// What 导入数据 (true) or 导出数据 has to say now, and whether an import has just put a ui.json where there was none.
     Backup(bool, String, bool),
+    /// How 导出诊断日志 went.
+    LogExported(String),
     /// What a look for a newer release found: one and the lines to fetch it from, none, or why it failed.
     Checked(Result<Option<(Vec<usize>, crate::update::Release)>, &'static str>),
     /// Bytes of the download so far; then whether it is in the running one's place.
@@ -523,12 +637,18 @@ pub(super) enum News {
     /// 录像回放: the battle to step through, or why it could not be opened.
     /// The replay with what the 设置 row says of it then.
     Replay(Result<(Playback, String), String>),
+    /// How much of the picked replay is prepared, in percent.
+    Replaying(u8),
     /// The folder picked in 游戏目录.
     GameDir(std::path::PathBuf),
     /// 近7天 and per-ship division modes of an account.
     Seven(String, Option<Option<crate::battle::Recent>>, Option<String>, Option<crate::battle::ShipModes>),
     /// 小本本's box was left with this typed: by account and name, and what it was for.
     Noted(String, String, Typed, String),
+    /// Change `seq` of 小本本 is in `notes.json`, which now has `notes`; or it is not (no lock, unreadable, not
+    /// replaced), and the file still has `notes`, None when it cannot be read.
+    NotesSynced { seq: u64, notes: radar_core::notes::Notes },
+    NotesFailed { seq: u64, notes: Option<radar_core::notes::Notes> },
     /// ApeRadar `WatchList.json` read in the background for 小本本's group picker.
     WatchList(Result<Vec<radar_core::notes::Group>, String>),
     /// 帮助和反馈: live typing sync, box closed with draft or Ctrl+Enter send, Esc canceled, or server reply arrived.
@@ -536,6 +656,11 @@ pub(super) enum News {
     FeedbackEdited { seq: u64, text: String, send: bool },
     FeedbackCanceled { seq: u64 },
     FeedbackDone(FeedbackReply),
+    FeedbackReplies {
+        starts: u64,
+        items: Vec<radar_core::feedback::ReplyEntry>,
+        from_mark_read: bool,
+    },
     /// Background `layout.json` check result.
     Layout {
         epoch: u64,
@@ -551,22 +676,26 @@ pub(super) enum News {
         mod_in: bool,
         maybe_in: bool,
     },
+    /// Events from the independent always-on-top mini window.
+    Mini(super::mini_win::MiniEvent),
 }
 
-/// What 小本本's box was opened for: a tag of the user's own, a new line (written in this battle), or line `n`.
+/// What 小本本's box was opened for: a tag of the user's own, one put on nobody (标签's ＋新标签), a new line (written in
+/// this battle), the line it was, or the tag WatchList group `n` goes on as, with the list it is in (`Radar::found_rev`).
 #[derive(Debug)]
 pub enum Typed {
     Tag,
+    NewTag,
     Add(radar_core::notes::Place),
-    Edit(usize),
-    MapTag(usize),
+    Edit(radar_core::notes::Line),
+    MapTag(u64, usize),
 }
 
 /// How many looks at the battle between two asks for /recent while 战绩 or 历史 is on show.
 const RECENT_EVERY: u32 = 5;
 /// How many looks between two asks for /latest: the shared cache tells it once a battle.
 const LATEST_EVERY: u32 = 10;
-/// Read timeout for live polling requests (`/poll` and legacy fallback).
+/// Read timeout for live polling requests (`/poll`, `/feedback/replies`, and legacy fallback).
 const POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(serde::Deserialize)]
@@ -590,6 +719,7 @@ struct PollState {
     has_battle: bool,
     legacy: bool,
     n: u32,
+    replies_due: bool,
     // Fallback state when talking to an older server that does not serve /poll.
     shown: String,
     date: String,
@@ -606,6 +736,7 @@ impl PollState {
             has_battle: false,
             legacy: false,
             n: 0,
+            replies_due: true,
             shown: String::new(),
             date: String::new(),
             tag: String::new(),
@@ -619,6 +750,7 @@ impl PollState {
         self.clock = None;
         self.has_battle = false;
         self.legacy = false;
+        self.replies_due = true;
         self.shown.clear();
         self.date.clear();
         self.tag.clear();
@@ -783,10 +915,7 @@ impl Follower {
         starts_now: &impl Fn() -> u64,
         post: &impl Fn(News) -> bool,
     ) -> bool {
-        let cur_account = || match account.load(Ordering::Relaxed) {
-            id if id > 0 => Some(id),
-            _ => None,
-        };
+        let cur_account = || Some(account.load(Ordering::Relaxed)).filter(|id| *id != 0);
         if self.recent_job.as_ref().is_some_and(|h| h.is_finished()) {
             let job = self.recent_job.take().unwrap();
             if let Ok((job_starts, job_acc, news)) = job.join()
@@ -804,6 +933,26 @@ impl Follower {
             let req_starts = starts_now();
             let req_acc = cur_account();
             self.recent_job = Some(std::thread::spawn(move || (req_starts, req_acc, get_recent(port, req_acc))));
+        }
+        if self.poll.replies_due || self.poll.n.is_multiple_of(REPLIES_EVERY) {
+            let before = starts_now();
+            if before != self.poll.starts {
+                self.poll.reset_for_server(before);
+            } else {
+                let req_starts = self.poll.starts;
+                let news = get_feedback_replies(port, req_starts);
+                let after = starts_now();
+                if after != req_starts {
+                    self.poll.reset_for_server(after);
+                } else {
+                    self.poll.replies_due = false;
+                    if let Some(news) = news
+                        && !post(news)
+                    {
+                        return false;
+                    }
+                }
+            }
         }
         true
     }
@@ -1089,7 +1238,7 @@ mod tests {
                 let _ = block_rx.lock().unwrap().recv();
                 let body = r#"{"summary":{"periods":{"today":null,"3d":null,"7d":null},"days":{},"verdicts":{}},"battles":{},"ships":{},"now":"2026-12-19T12:00:00","syncing":false}"#;
                 write_http(&mut conn, "200 OK", body);
-            } else {
+            } else if path == "/poll" {
                 let n = poll_count_c.fetch_add(1, Ordering::SeqCst);
                 let body = if n == 0 {
                     format!(r#"{{"cursor":"1.1.1.0","reset":true,"battle":{battle},"frames":[],"live":null,"swings":[],"latest":null}}"#)
@@ -1097,6 +1246,8 @@ mod tests {
                     r#"{"cursor":"1.1.1.0","reset":false,"battle":null,"frames":null,"live":null,"swings":null,"latest":null}"#.into()
                 };
                 write_http(&mut conn, "200 OK", &body);
+            } else {
+                write_http(&mut conn, "204 No Content", "");
             }
         });
 
@@ -1140,6 +1291,11 @@ mod tests {
     }
 
     #[test]
+    fn recent_is_asked_for_the_account_last_played_one_picked_or_all() {
+        assert_eq!([None, Some(2002), Some(ALL)].map(recent_path), ["/recent", "/recent?account=2002", "/recent?account=all"]);
+    }
+
+    #[test]
     fn local_key_cache_reuses_until_gen_bump_or_403() {
         let reads = AtomicU64::new(0);
         let disk_key = Mutex::new(String::new());
@@ -1175,7 +1331,7 @@ mod tests {
             }
         });
         let starts = || 2u64;
-        let resolve = || Some(port);
+        let resolve = |_| Some(port);
         // Same key on disk -> no retry.
         let (head, _) = exchange_with(&resolve, "POST /refresh", "", "", POLL_TIMEOUT, &cache, &starts, &read).unwrap();
         assert!(head.starts_with("HTTP/1.1 403"));
@@ -1209,7 +1365,7 @@ mod tests {
             disk_key.lock().unwrap().clone()
         };
         let starts = || 2u64;
-        let resolve = || {
+        let resolve = |_| {
             // Simulate server writing its fresh key before reporting its port.
             *disk_key.lock().unwrap() = "new-key".into();
             Some(port)
@@ -1253,7 +1409,7 @@ mod tests {
             disk_key.lock().unwrap().clone()
         };
         let starts = || 2u64;
-        let resolve_ready = || {
+        let resolve_ready = |_| {
             *disk_key.lock().unwrap() = "key-2".into();
             Some(port)
         };
@@ -1268,7 +1424,7 @@ mod tests {
         // 2. If port resolution returns None, key is never read or cached.
         let empty_cache = Mutex::new(KeyCache::new());
         let no_reads = AtomicU64::new(0);
-        assert!(exchange_with(&|| None, "POST /refresh", "", "", POLL_TIMEOUT, &empty_cache, &|| 1, &|| {
+        assert!(exchange_with(&|_| None, "POST /refresh", "", "", POLL_TIMEOUT, &empty_cache, &|| 1, &|| {
             no_reads.fetch_add(1, Ordering::SeqCst);
             "stale".into()
         })
@@ -1284,7 +1440,7 @@ mod tests {
             race_reads.fetch_add(1, Ordering::SeqCst);
             race_disk.lock().unwrap().clone()
         };
-        let race_resolve = || {
+        let race_resolve = |_| {
             // Restart starts after STARTS=1 was snapshotted, before server 2 writes key-2.
             race_starts.store(2, Ordering::SeqCst);
             Some(port)
@@ -1331,7 +1487,7 @@ mod tests {
         // Seed gen 1 with stale key-1.
         assert_eq!(cached_local_key(&cache, 1, read), "key-1");
 
-        let resolve = || {
+        let resolve = |_| {
             let n = calls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
                 // First attempt runs under gen 1; before retry begins, server 2 starts.
@@ -1456,7 +1612,7 @@ mod tests {
             });
             let client = TcpStream::connect(addr).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let res = read_http_response(&mut BufReader::new(client));
+            let res = read_http_response(&mut BufReader::new(client), std::time::Instant::now() + Duration::from_secs(2));
             let _ = handle.join();
             res
         };
@@ -1483,7 +1639,7 @@ mod tests {
         });
         let client = TcpStream::connect(addr).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        assert!(matches!(read_http_response(&mut BufReader::new(client)), Err(ReadErr::Bad)));
+        assert!(matches!(read_http_response(&mut BufReader::new(client), std::time::Instant::now() + Duration::from_secs(2)), Err(ReadErr::Bad)));
         let _ = handle.join();
     }
 
@@ -1557,5 +1713,411 @@ mod tests {
                 ("swings", 6),
             ]
         );
+    }
+
+    #[test]
+    fn read_receipt_retries_transient_failures_but_stops_on_success_or_restart() {
+        let ok = || Some(("HTTP/1.1 200 OK".to_owned(), r#"{"replies":[]}"#.to_owned()));
+        let mut attempts = 0;
+        let result = mark_replies_read_with(7, || 7, || {
+            attempts += 1;
+            match attempts {
+                1 => None,
+                2 => Some(("HTTP/1.1 200 OK".to_owned(), r#"{"error":"busy"}"#.to_owned())),
+                _ => ok(),
+            }
+        }, |_| {});
+        assert!(matches!(result, Some(News::FeedbackReplies { starts: 7, from_mark_read: true, .. })));
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        assert!(mark_replies_read_with(7, || 7, || { attempts += 1; None }, |_| {}).is_none());
+        assert_eq!(attempts, 3);
+        let generation = std::cell::Cell::new(7);
+        let mut attempts = 0;
+        let stale = mark_replies_read_with(7, || generation.get(), || {
+            attempts += 1;
+            generation.set(8);
+            ok()
+        }, |_| {});
+        assert!(stale.is_none());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn feedback_replies_uses_poll_timeout_instead_of_30s() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let replies_hits = Arc::new(AtomicU64::new(0));
+        let replies_hits_c = replies_hits.clone();
+        let port = spawn_mock(move |line, _headers, mut conn| {
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            if path == "/poll" {
+                let body = r#"{"cursor":"1","reset":false,"battle":null,"frames":null,"live":null,"swings":null,"latest":null}"#;
+                write_http(&mut conn, "200 OK", body);
+            } else if path == "/feedback/replies" {
+                replies_hits_c.fetch_add(1, Ordering::SeqCst);
+                if matches!(
+                    release_rx.lock().unwrap().recv_timeout(POLL_TIMEOUT + Duration::from_secs(3)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    write_http(&mut conn, "200 OK", r#"{"replies":[]}"#);
+                }
+            } else {
+                write_http(&mut conn, "204 No Content", "");
+            }
+        });
+
+        let recent_on = AtomicBool::new(false);
+        let account = AtomicI64::new(0);
+        let starts = || 1u64;
+        let mut follower = Follower::new(1);
+        let got_replies = AtomicBool::new(false);
+
+        let t0 = std::time::Instant::now();
+        assert!(follower.step(port, &recent_on, &account, &starts, &|n| {
+            if matches!(n, News::FeedbackReplies { .. }) {
+                got_replies.store(true, Ordering::SeqCst);
+            }
+            true
+        }));
+        let elapsed = t0.elapsed();
+        let _ = release_tx.send(());
+
+        assert_eq!(replies_hits.load(Ordering::SeqCst), 1);
+        assert!(!got_replies.load(Ordering::SeqCst), "slow /feedback/replies must time out instead of delivering late reply");
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < POLL_TIMEOUT + Duration::from_secs(3),
+            "expected /feedback/replies timeout near POLL_TIMEOUT ({POLL_TIMEOUT:?}), got {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn feedback_replies_drops_stale_reply_when_starts_changes() {
+        let reply_json = r#"{"replies":[{"id":"F20261226-0123abcd","rev":1,"text":"收到","replied_at_utc":"2026-12-26T00:00:00Z","orig_text":"测试","unread":true}]}"#;
+        let starts_val = Arc::new(AtomicU64::new(1));
+        let starts_in_server = starts_val.clone();
+        let bump_on_replies = Arc::new(AtomicBool::new(false));
+        let bump_c = bump_on_replies.clone();
+        let send_swings = Arc::new(AtomicBool::new(false));
+        let send_swings_c = send_swings.clone();
+        let replies_hits = Arc::new(AtomicU64::new(0));
+        let replies_hits_c = replies_hits.clone();
+
+        let port = spawn_mock(move |line, _headers, mut conn| {
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            if path == "/poll" {
+                let body = if send_swings_c.load(Ordering::SeqCst) {
+                    r#"{"cursor":"1","reset":false,"battle":null,"frames":null,"live":null,"swings":[],"latest":null}"#
+                } else {
+                    r#"{"cursor":"1","reset":false,"battle":null,"frames":null,"live":null,"swings":null,"latest":null}"#
+                };
+                write_http(&mut conn, "200 OK", body);
+            } else if path == "/feedback/replies" {
+                replies_hits_c.fetch_add(1, Ordering::SeqCst);
+                if bump_c.load(Ordering::SeqCst) {
+                    starts_in_server.fetch_add(1, Ordering::SeqCst);
+                }
+                write_http(&mut conn, "200 OK", reply_json);
+            } else {
+                write_http(&mut conn, "204 No Content", "");
+            }
+        });
+
+        let recent_on = AtomicBool::new(false);
+        let account = AtomicI64::new(0);
+        let starts_now = || starts_val.load(Ordering::SeqCst);
+
+        // 1. Same generation: replies are delivered normally with matching starts tag.
+        let mut same_gen = Follower::new(1);
+        let delivered = Mutex::new(Vec::<(u64, String, bool)>::new());
+        assert!(same_gen.step(port, &recent_on, &account, &starts_now, &|n| {
+            if let News::FeedbackReplies { starts, items, from_mark_read } = n {
+                delivered.lock().unwrap().extend(items.into_iter().map(|r| (starts, r.id, from_mark_read)));
+            }
+            true
+        }));
+        assert_eq!(delivered.lock().unwrap().as_slice(), [(1, "F20261226-0123abcd".into(), false)]);
+        assert_eq!(replies_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Generation bumps while GET /feedback/replies is in flight: stale reply must be dropped.
+        bump_on_replies.store(true, Ordering::SeqCst);
+        let mut mid_flight = Follower::new(1);
+        let posted_stale = AtomicBool::new(false);
+        assert!(mid_flight.step(port, &recent_on, &account, &starts_now, &|n| {
+            if matches!(n, News::FeedbackReplies { .. }) {
+                posted_stale.store(true, Ordering::SeqCst);
+            }
+            true
+        }));
+        assert_eq!(replies_hits.load(Ordering::SeqCst), 2);
+        assert!(!posted_stale.load(Ordering::SeqCst), "stale /feedback/replies after restart must not be posted");
+        assert_eq!(mid_flight.poll.starts, 2);
+
+        // 3. Generation bumps after /poll finishes and before /feedback/replies starts: skip request and do not post.
+        bump_on_replies.store(false, Ordering::SeqCst);
+        send_swings.store(true, Ordering::SeqCst);
+        let mut pre_check = Follower::new(2);
+        let posted_pre = AtomicBool::new(false);
+        assert!(pre_check.step(port, &recent_on, &account, &starts_now, &|n| {
+            match n {
+                News::Swings(..) => starts_val.store(3, Ordering::SeqCst),
+                News::FeedbackReplies { .. } => posted_pre.store(true, Ordering::SeqCst),
+                _ => {}
+            }
+            true
+        }));
+        assert_eq!(replies_hits.load(Ordering::SeqCst), 2, "must skip /feedback/replies when starts already changed");
+        assert!(!posted_pre.load(Ordering::SeqCst));
+        assert_eq!(pre_check.poll.starts, 3);
+    }
+
+    #[test]
+    fn feedback_replies_slow_drip_enforces_total_deadline() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = stop.clone();
+        let port = spawn_mock(move |line, _headers, mut conn| {
+            let _ = conn.set_nodelay(true);
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            if path == "/feedback/replies" {
+                let body = br#"{"replies":[]}"#;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if conn.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                for &b in body {
+                    if stop_c.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(350));
+                    if conn.write_all(&[b]).is_err() {
+                        return;
+                    }
+                }
+            } else if path == "/slow-head" {
+                let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                for &b in raw {
+                    if stop_c.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    if conn.write_all(&[b]).is_err() {
+                        return;
+                    }
+                }
+            } else if path == "/slow-eof" {
+                if conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").is_err() {
+                    return;
+                }
+                for _ in 0..12 {
+                    if stop_c.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    if conn.write_all(b"x").is_err() {
+                        return;
+                    }
+                }
+            } else {
+                write_http(&mut conn, "204 No Content", "");
+            }
+        });
+
+        // 1. Slow-drip body on GET /feedback/replies (14 * 350ms = 4.9s) must abort near POLL_TIMEOUT (2s).
+        let t0 = std::time::Instant::now();
+        let got = get_feedback_replies(port, 1);
+        let elapsed = t0.elapsed();
+        assert!(got.is_none(), "slow-drip /feedback/replies must time out at total deadline");
+        assert!(
+            elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_millis(3500),
+            "expected slow-drip timeout near POLL_TIMEOUT ({POLL_TIMEOUT:?}), got {elapsed:?}"
+        );
+
+        // 2. Slow-drip header and EOF-framed body also obey the total deadline instead of resetting per read.
+        let cache = Mutex::new(KeyCache::new());
+        let short_wait = Duration::from_millis(350);
+        for path in ["GET /slow-head", "GET /slow-eof"] {
+            let t1 = std::time::Instant::now();
+            let res = exchange_with(&|_| Some(port), path, "", "", short_wait, &cache, &|| 1, &String::new);
+            let dt = t1.elapsed();
+            assert!(res.is_none(), "{path} slow-drip must time out");
+            assert!(dt < Duration::from_millis(900), "{path} exceeded total deadline budget: {dt:?}");
+        }
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn exchange_port_wait_budget_is_capped_by_request_wait_and_deadline() {
+        let cache = Mutex::new(KeyCache::new());
+
+        // 1. Short wait (POLL_TIMEOUT = 2s) caps port_with_wait to <= 2s, never PORT_WAIT (15s).
+        let seen_short = Mutex::new(Vec::<Duration>::new());
+        let res = exchange_with(
+            &|cap| {
+                seen_short.lock().unwrap().push(cap);
+                None
+            },
+            "GET /feedback/replies",
+            "",
+            "",
+            POLL_TIMEOUT,
+            &cache,
+            &|| 1,
+            &String::new,
+        );
+        assert!(res.is_none());
+        let caps = seen_short.lock().unwrap().clone();
+        assert_eq!(caps.len(), 1);
+        assert!(caps[0] > Duration::ZERO && caps[0] <= POLL_TIMEOUT && caps[0] < crate::PORT_WAIT, "got {caps:?}");
+
+        // 2. Long wait (> PORT_WAIT) still caps port_with_wait at PORT_WAIT (15s).
+        let seen_long = Mutex::new(Vec::<Duration>::new());
+        let res = exchange_with(
+            &|cap| {
+                seen_long.lock().unwrap().push(cap);
+                None
+            },
+            "GET /history",
+            "",
+            "",
+            Duration::from_secs(30),
+            &cache,
+            &|| 1,
+            &String::new,
+        );
+        assert!(res.is_none());
+        let long_caps = seen_long.lock().unwrap().clone();
+        assert_eq!(long_caps.len(), 1);
+        assert!(long_caps[0] <= crate::PORT_WAIT, "got {long_caps:?}");
+
+        // 3. Time spent resolving port == 0 is charged against the same end-to-end deadline.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let done_rx = Arc::new(Mutex::new(done_rx));
+        let slow_port = spawn_mock(move |_line, _headers, mut conn| {
+            if matches!(done_rx.lock().unwrap().recv_timeout(Duration::from_millis(550)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                write_http(&mut conn, "200 OK", "late");
+            }
+        });
+        let t0 = std::time::Instant::now();
+        let res = exchange_with(
+            &|cap| {
+                assert!(cap <= Duration::from_millis(400));
+                std::thread::sleep(Duration::from_millis(250));
+                Some(slow_port)
+            },
+            "GET /feedback/replies",
+            "",
+            "",
+            Duration::from_millis(400),
+            &cache,
+            &|| 1,
+            &String::new,
+        );
+        let elapsed = t0.elapsed();
+        let _ = done_tx.send(());
+        assert!(res.is_none(), "port wait + response read exceeding wait must time out");
+        assert!(elapsed < Duration::from_millis(700), "port wait must share the total deadline, got {elapsed:?}");
+
+        // 4. POST 403 retry also passes the shrunken remaining budget to the second port resolution.
+        let attempt = Arc::new(AtomicU64::new(0));
+        let attempt_c = attempt.clone();
+        let retry_port = spawn_mock(move |_line, _headers, mut conn| {
+            let n = attempt_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(120));
+                write_http(&mut conn, "403 Forbidden", "");
+            } else {
+                write_http(&mut conn, "200 OK", "ok");
+            }
+        });
+        let retry_cache = Mutex::new(KeyCache::new());
+        let key_seq = AtomicU64::new(0);
+        let retry_caps = Mutex::new(Vec::<Duration>::new());
+        let (head, body) = exchange_with(
+            &|cap| {
+                retry_caps.lock().unwrap().push(cap);
+                Some(retry_port)
+            },
+            "POST /feedback/replies/read",
+            "",
+            "{}",
+            Duration::from_millis(800),
+            &retry_cache,
+            &|| 1,
+            &|| format!("k-{}", key_seq.fetch_add(1, Ordering::SeqCst)),
+        )
+        .unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert_eq!(body, "ok");
+        let caps = retry_caps.lock().unwrap().clone();
+        assert_eq!(caps.len(), 2);
+        assert!(caps[1] < caps[0], "403 retry must deduct elapsed time from port wait cap: {caps:?}");
+    }
+
+    #[test]
+    fn feedback_replies_fetches_immediately_on_next_step_after_starts_reset() {
+        let reply_json = r#"{"replies":[{"id":"F20261226-feedbeef","rev":1,"text":"重启后新回信","replied_at_utc":"2026-12-26T03:00:00Z","orig_text":null,"unread":true}]}"#;
+        let starts_val = Arc::new(AtomicU64::new(2));
+        let send_swings = Arc::new(AtomicBool::new(true));
+        let send_swings_c = send_swings.clone();
+        let replies_hits = Arc::new(AtomicU64::new(0));
+        let replies_hits_c = replies_hits.clone();
+
+        let port = spawn_mock(move |line, _headers, mut conn| {
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            if path == "/poll" {
+                let body = if send_swings_c.swap(false, Ordering::SeqCst) {
+                    r#"{"cursor":"1","reset":false,"battle":null,"frames":null,"live":null,"swings":[],"latest":null}"#
+                } else {
+                    r#"{"cursor":"1","reset":false,"battle":null,"frames":null,"live":null,"swings":null,"latest":null}"#
+                };
+                write_http(&mut conn, "200 OK", body);
+            } else if path == "/feedback/replies" {
+                replies_hits_c.fetch_add(1, Ordering::SeqCst);
+                write_http(&mut conn, "200 OK", reply_json);
+            } else {
+                write_http(&mut conn, "204 No Content", "");
+            }
+        });
+
+        let recent_on = AtomicBool::new(false);
+        let account = AtomicI64::new(0);
+        let starts_now = || starts_val.load(Ordering::SeqCst);
+        let mut follower = Follower::new(2);
+
+        // Tick 1: starts changes to 3 right after /poll finishes -> /feedback/replies is skipped and reset runs.
+        let delivered = Mutex::new(Vec::<(u64, String)>::new());
+        assert!(follower.step(port, &recent_on, &account, &starts_now, &|n| {
+            match n {
+                News::Swings(..) => starts_val.store(3, Ordering::SeqCst),
+                News::FeedbackReplies { starts, items, .. } => {
+                    delivered.lock().unwrap().extend(items.into_iter().map(|r| (starts, r.id)));
+                }
+                _ => {}
+            }
+            true
+        }));
+        assert_eq!(replies_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(follower.poll.starts, 3);
+        assert!(follower.poll.replies_due);
+
+        // Tick 2 (n == 2, well before REPLIES_EVERY == 15): immediately fetches replies for generation 3.
+        assert!(follower.step(port, &recent_on, &account, &starts_now, &|n| {
+            if let News::FeedbackReplies { starts, items, from_mark_read } = n {
+                assert!(!from_mark_read);
+                delivered.lock().unwrap().extend(items.into_iter().map(|r| (starts, r.id)));
+            }
+            true
+        }));
+        assert_eq!(replies_hits.load(Ordering::SeqCst), 1);
+        assert!(!follower.poll.replies_due);
+        assert_eq!(delivered.lock().unwrap().as_slice(), [(3, "F20261226-feedbeef".into())]);
+
+        // Tick 3 (n == 3): replies_due is now cleared, so normal cadence resumes without fetching every tick.
+        assert!(follower.step(port, &recent_on, &account, &starts_now, &|_| true));
+        assert_eq!(replies_hits.load(Ordering::SeqCst), 1);
     }
 }

@@ -2,7 +2,7 @@
 name = "radar-model-sys"
 version = "0.1.0"
 edition = "2021"
-# The C ABI of the win module and its byte format, shared by the app (feature `host`) and the module itself.
+# The C ABI of the model library and its byte format. The library is outside the repository (build.rs).
 
 [features]
 host = []

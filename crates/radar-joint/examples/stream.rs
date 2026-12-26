@@ -12,7 +12,7 @@ fn emit(
     let win: Vec<_> = u
         .predictions
         .iter()
-        .map(|p| json!([p.second, p.arrival_ms, p.p]))
+        .map(|p| json!([p.second, p.arrival_ms, p.p, p.display_p]))
         .collect();
     let damage =
         s.map(|d| json!({"second":d.second,"ms":d.observed_ms,"seq":d.seq,"points":d.points}));

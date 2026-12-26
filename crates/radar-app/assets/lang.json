@@ -1,4 +1,149 @@
 {
+"隐藏了战绩，这个 PR 是估的：别人按本机以往随机战里见过的那几局，自己按打过的局。局数越少越不准，点开能看范围。算进均分和胜率，不给底色和标签。": [
+"Hidden profile, so this PR is an estimate: from the past Randoms this PC has met them in, or from your own battles if it is you. The fewer the battles, the rougher; open the row for the range. Counts in the team average and win odds, gives no tint or tags.",
+"戦績非公開のため推定 PR です。相手はこの PC の過去のランダム戦で同席した試合から、自分は自分の試合から推定。試合数が少ないほど粗く、行を開くと範囲が出ます。平均と勝率には入り、背景色とタグは付きません。",
+"隱藏了戰績，這個 PR 是估的：別人按本機以往隨機戰裡見過的那幾場，自己按打過的場次。場數越少越不準，點開能看範圍。算進均分和勝率，不給底色和標籤。"
+],
+"预估 PR {pr}({}–{}) · 见过 {} 局": [
+"Est. PR {pr} ({}–{}) · Met {}×",
+"推定PR {pr}({}–{}) · 同席 {} 戦",
+"預估 PR {pr}({}–{}) · 遇過 {} 場"
+],
+"预估 PR {pr} · 按自己的 {} 局": [
+"Est. PR {pr} · from {} own battles",
+"推定PR {pr} · 自分の {} 戦から",
+"預估 PR {pr} · 按自己的 {} 場"
+],
+"预估 PR {pr}": [
+"Est. PR {pr}",
+"推定PR {pr}",
+"預估 PR {pr}"
+],
+"约{}": [
+"~{}",
+"約{}",
+"約{}"
+],
+"沉没风险": [
+"Sinking Risk",
+"撃沈注意",
+"沉沒風險"
+],
+"局势易变 · 低": [
+"Volatility · Low",
+"形勢変動 · 低",
+"局勢易變 · 低"
+],
+"局势易变 · 中": [
+"Volatility · Medium",
+"形勢変動 · 中",
+"局勢易變 · 中"
+],
+"局势易变 · 高": [
+"Volatility · High",
+"形勢変動 · 高",
+"局勢易變 · 高"
+],
+"局势易变 · 很高": [
+"Volatility · Very high",
+"形勢変動 · 最高",
+"局勢易變 · 很高"
+],
+"易变 · 低": [
+"Vol. · Low",
+"変動 · 低",
+"易變 · 低"
+],
+"易变 · 中": [
+"Vol. · Med",
+"変動 · 中",
+"易變 · 中"
+],
+"易变 · 高": [
+"Vol. · High",
+"変動 · 高",
+"易變 · 高"
+],
+"易变 · 很高": [
+"Vol. · V.high",
+"変動 · 最高",
+"易變 · 很高"
+],
+"倒计时预览 {}": [
+"Countdown {}",
+"開戦前予測 {}",
+"倒數預覽 {}"
+],
+"倒计时预览": [
+"Countdown",
+"開戦前予測",
+"倒數預覽"
+],
+"战后估算": [
+"Post-battle Est.",
+"戦後推定",
+"戰後估算"
+],
+"未来 60 秒内，显示胜率相对当前值向任一方向变化至少 15 个百分点的概率": [
+"Chance that the win rate shown moves by at least 15 points from now, either way, within 60 seconds",
+"今後60秒以内に、表示中の勝率が現在値から上下どちらかへ15ポイント以上動く確率",
+"未來 60 秒內，顯示勝率相對目前值往任一方向變化至少 15 個百分點的機率"
+],
+"开打前按当时已知的情况先算的胜率，开打后换成实时胜率。开局预判不受它影响。": [
+"Win odds worked out before the battle starts from what is known by then; the live win rate takes over once it starts. The forecast is not affected.",
+"開戦前に、その時点で分かっている情報から出した勝率。開戦後はリアルタイム勝率に切り替わります。開幕予測には影響しません。",
+"開打前按當時已知的情況先算的勝率，開打後換成即時勝率。開局預判不受它影響。"
+],
+"≈是按录像里看得到的战况估的累计伤害，只供参考，不计入战犯和评分。—是还不知道。": [
+"≈ is total damage estimated from what the replay shows; for reference only, never part of thrower tags or ratings. — means not known yet.",
+"≈はリプレイで見える戦況から推定した累計ダメージ。参考用で、戦犯判定や評価には入りません。—はまだ不明です。",
+"≈是按錄影裡看得到的戰況估的累計傷害，只供參考，不計入戰犯和評分。—是還不知道。"
+],
+"未来 2 分钟": [
+"Next 2 min",
+"今後 2 分",
+"未來 2 分鐘"
+],
+"{}%沉": [
+"{}% to sink",
+"撃沈{}%",
+"{}%沉"
+],
+"{}（{}）：2分钟内沉没的可能约 {}。": [
+"{} ({}): about {} to sink within 2 minutes.",
+"{}（{}）：2分以内に沈む見込み 約{}。",
+"{}（{}）：2分鐘內沉沒的可能約 {}。"
+],
+"还没沉的船里，2分钟内（对局结束前）最可能沉的：我方最多2艘，可能就是你；敌方1艘。超过50%才列，开打90秒后每5秒算一次。只当提醒：以往被点名的约三分之二真沉了。右边勾掉就不显示。": [
+"Ships afloat most likely to sink within 2 minutes (before the battle ends): up to 2 allies, maybe you, and 1 enemy. Listed above 50% only, updated every 5 s from 1:30. A hint, no more: about two thirds of those named did sink. Untick to hide.",
+"生存艦のうち、2分以内（戦闘終了まで）に沈みそうな艦：味方は最大2隻（自分のことも）、敵は1隻。50%超のみ表示、開戦90秒後から5秒ごとに更新。目安です：これまで名前が出た艦の約3分の2が実際に沈みました。右のチェックを外すと非表示。",
+"還沒沉的船裡，2分鐘內（對局結束前）最可能沉的：我方最多2艘，可能就是你；敵方1艘。超過50%才列，開打90秒後每5秒算一次。只當提醒：以往被點名的約三分之二真沉了。右邊勾掉就不顯示。"
+],
+"开局预判胜率：两边阵容加上你和车队的战绩估的胜率，开打前显示。随机战一开打就换成实时胜率，其余模式2分钟后换。": [
+"Forecast: win odds from both lineups plus your/your div's stats, shown before the battle. In random battles it switches to the live WR as the battle starts, in other modes after 2 minutes.",
+"開幕予測勝率：両チームの編成と自分やプラの戦績から出した勝率。開戦前に表示。ランダム戦は開戦と同時に、他のモードは2分後にリアルタイム勝率へ切り替わります。",
+"開局預判勝率：兩邊陣容加上你和組隊的戰績估的勝率，開打前顯示。隨機戰一開打就換成即時勝率，其餘模式2分鐘後換。"
+],
+"勾上后，随机战胜率会按你近期对局的经验排名、伤害和击杀与账号水平的差距修正，开打 2 分钟后逐渐减弱，10 分钟后不再修正。战绩隐藏时，账号水平按本机估计，还会参考以往开局胜率与实际胜负的差。其他模式只微调开打前的胜率。分房优劣不变，切换会重启后台。": [
+"Adjusts the win chance in random battles by how your recent XP rank, damage and kills differ from your account's level; fades from 2:00 and ends at 10:00. With a hidden profile the level is estimated on this PC, and past results against the opening odds count too. Other modes: pre-battle odds only. MM Balance unchanged; restarts backend.",
+"ランダム戦の勝率を、最近の経験値順位・ダメージ・撃沈数とアカウントの実力との差で補正。開戦2分後から弱まり、10分で終了。戦績非公開なら実力はこのPCで推定し、過去の開幕予測と勝敗の差も反映。他のモードは開戦前の勝率のみ微調整。マッチ運は不変。切替時に再起動。",
+"勾上後，隨機戰勝率會按你近期對局的經驗排名、傷害和擊殺與帳號水平的差距修正，開打 2 分鐘後逐漸減弱，10 分鐘後不再修正。戰績隱藏時，帳號水平按本機估計，還會參考以往開局勝率與實際勝負的差。其他模式只微調開打前的勝率。分房優劣不變，切換會重啟後台。"
+],
+"勾上后，随机战的个人修正会按本机所有账号的对局计算，适合使用多个账号或借用账号的玩家。不勾时各账号分开计算。「个人修正」没勾时不起作用，切换会重启后台。": [
+"Works out the correction for random battles from every account played on this PC, for those who use several or borrowed accounts. Off keeps each account separate. Does nothing unless Personal Correction is on; restarts backend.",
+"ランダム戦の個人補正を、このPCで使った全アカウントの戦闘から計算します。複数のアカウントや借りたアカウントを使う方向け。オフならアカウントごとに計算。「個人補正」がオフなら効果なし。切替時に再起動。",
+"勾上後，隨機戰的個人修正會按本機所有帳號的對局計算，適合使用多個帳號或借用帳號的玩家。不勾時各帳號分開計算。「個人修正」沒勾時不起作用，切換會重啟後台。"
+],
+"共享个人修正": [
+"Shared Personal Correction",
+"個人補正の共有",
+"共享個人修正"
+],
+"本机近期对局": [
+"Recent battles on this PC",
+"このPCでの最近の戦闘",
+"本機近期對局"
+],
 " · {x:.0}经验": [
 " · {x:.0} XP",
 " · {x:.0} EXP",
@@ -88,11 +233,6 @@
 "8+ pt shift in 10s",
 "10秒で8pt以上変動",
 "10秒內變8個點以上"
-],
-"2分连沉风险{}，胜率至{}": [
-"2m sink risk {}, WR to {}",
-"2分連沈リスク{}、勝率{}へ",
-"2分連沉風險{}，勝率至{}"
 ],
 "2分钟切换实时模型": [
 "2m switch to live model",
@@ -369,11 +509,6 @@
 "{was}で{}pt上げ、{name}で逆転負け",
 "{was}漲了{}個點，{name}被翻盤"
 ],
-"{who} 只打出该打的 {:.0}%": [
-"{who} only dealt {:.0}% of expected",
-"{who} は期待値の {:.0}% 止まり",
-"{who} 只打出應有的 {:.0}%"
-],
 "{} {n}局赢{won}": [
 "{} {won}W/{n}G",
 "{} {n}戦{won}勝",
@@ -649,10 +784,10 @@
 "「個人補正」が初期 ON になりました",
 "「個人修正」已預設開啟"
 ],
-"「匿名统计」只记多少人、几点在用，不带名字和账号。": [
-"\"Anonymous count\" only notes how many people use it and when; no names, no accounts.",
-"「匿名統計」は何人がいつ使っているかだけを記録し、名前やアカウントは含みません。",
-"「匿名統計」只記多少人、幾點在用，不帶名字和帳號。"
+"「匿名统计」只记多少人、几点在用、程序版本和界面语言，不带名字和账号。": [
+"\"Anonymous count\" only notes how many people use it, when, the app version and the display language; no names, no accounts.",
+"「匿名統計」は利用者数・利用時間帯・アプリのバージョン・表示言語だけを記録し、名前やアカウントは含みません。",
+"「匿名統計」只記多少人、幾點在用、程式版本和介面語言，不帶名字和帳號。"
 ],
 "「设置」里随时能改。": [
 "You can change these in Settings any time.",
@@ -669,10 +804,10 @@
 "1列1戦で左から時系列。上段がマッチ運（青有利・橙不利・±10%内は無色）、下段が勝敗。逆転勝ち・逆転負けも表示。列クリックで下に展開。負け越し日は逆風戦をやや重めに集計。",
 "一列是一場，從左到右依序排。上格是這場的分房優劣：藍是順風，橘是逆風，越深越偏，±10內不上色；下格是輸贏。逆風贏了標「翻盤」，順風輸了標「翻車」。點一列可在圖下展開這場。"
 ],
-"一波沉": [
+"一波回港": [
 "Burst Down",
 "一気に撃沈",
-"一波沉"
+"一波回港"
 ],
 "一跪到底": [
 "Loss Spiral",
@@ -704,10 +839,10 @@
 "前回の処理がまだ完了していません",
 "上一次還沒跑完"
 ],
-"上排前7分钟是开局，7到13分钟中盘，之后收官：写胜率涨跌、起止和沉船（左我右敌），绿涨红跌，带框是决胜段。下面有数据才列阶段、对位、沉没、分房和平时。": [
-"Top: Early (0–7m), Mid (7–13m), Late (13m+) with win-odds swing and sinks (Allies : Enemies); box = decisive phase. Below lists phase, mirror, sink cost, MM & normal comparison when available.",
-"上段は序盤(0–7分)・中盤(7–13分)・終盤の勝率変動・開始終了値・沈没数(左味方右敵)、枠付が決定打。下段にデータがあれば時間帯・対面・沈没・マッチ・普段比を表示。",
-"上排前7分鐘是開局，7到13分鐘中盤，之後收官：寫勝率漲跌、起訖和沉船（左我右敵），綠漲紅跌，帶框是決勝段。下面有數據才列階段、對位、沉沒、分房和平時。"
+"上排前7分钟是开局，7到13分钟中盘，之后收官：写胜率涨跌、起止和沉船（左我右敌），绿涨红跌，带框是决胜段。下面有数据才列阶段、对位、沉没和分房。分房看两边战绩最好的3人，各有几人打到自己平时的八成半。": [
+"Top: Early (0–7m), Mid (7–13m), Late (13m+) with win-odds swing and sinks (Allies : Enemies); box = decisive phase. Below lists phase, mirror, sink cost & MM when available. MM counts how many of each side's 3 best players by record hit 85% of their own usual.",
+"上段は序盤(0–7分)・中盤(7–13分)・終盤の勝率変動・開始終了値・沈没数(左味方右敵)、枠付が決定打。下段にデータがあれば時間帯・対面・沈没・マッチを表示。マッチは両軍の戦績上位3人のうち、普段の85%以上を出した人数。",
+"上排前7分鐘是開局，7到13分鐘中盤，之後收官：寫勝率漲跌、起訖和沉船（左我右敵），綠漲紅跌，帶框是決勝段。下面有數據才列階段、對位、沉沒和分房。分房看兩邊戰績最好的3人，各有幾人打到自己平時的八成半。"
 ],
 "上行是这条船，下行是全账号，字色从红到紫分8档。靠里是综合分，开打后换这局伤害，下面小字是分。船名划线是沉了，点这行看详情。": [
 "Top row = this ship, bottom = account; colors span 8 tiers (red to purple). Center shows PR, then battle DMG once live (PR below). Strike = sunk; click row for details.",
@@ -889,25 +1024,50 @@
 "金",
 "五"
 ],
-"五五开伤害已够": [
-"Dmg for 50%: done",
-"50%分のダメ達成",
-"五五開傷害已夠"
+"劣势来自：{}": [
+"Behind: {}",
+"劣勢の理由：{}",
+"劣勢來自：{}"
 ],
-"五五开已达标": [
-"50% Goal Met",
-"50%目標達成",
-"五五開已達標"
+"沉船 {} 比 {}": [
+"ships lost {} to {}",
+"沈没 {}対{}",
+"沉船 {} 比 {}"
+],
+"落后 {} 分": [
+"{} pts down",
+"{}ptビハインド",
+"落後 {} 分"
+],
+"敌方占 {} 点": [
+"enemy caps: {}",
+"敵の占領 {}か所",
+"敵方佔 {} 點"
+],
+"队友输出约为平时的 {}%": [
+"Allies' dmg ~{}% of usual",
+"味方の与ダメは普段の約{}%",
+"隊友輸出約為平時的 {}%"
+],
+"开局五五开线已够": [
+"Opening 50/50 dmg: done",
+"開幕時の五分ライン達成",
+"開局五五開線已夠"
+],
+"开局的五五开线": [
+"Opening 50/50",
+"開幕時の五分ライン",
+"開局的五五開線"
+],
+"已达标": [
+"goal met",
+"達成",
+"已達標"
 ],
 "五五开至少打": [
 "50/50 Goal",
 "五分ライン",
 "五五開至少打"
-],
-"五五开还差 {}": [
-"Need {} for 50%",
-"50%まであと {}",
-"五五開還差 {}"
 ],
 "亚服": [
 "ASIA",
@@ -984,11 +1144,6 @@
 "ゲームからフレンド・グループ・ブラックリストを読む ›",
 "從遊戲裡讀好友、分組和黑名單 ›"
 ],
-"他隐藏了战绩，但本机在以往随机战遇见过。「约」后面是按他那几局的经验、伤害、存活估出的这个舰种的 PR，括号里是八成人会落在的范围；百分比是裸经验在队内的常见排位（前30%指常在前三成）。只见过一两局时范围很宽，仅作参考，别下定论。": [
-"Hidden profile seen in prior Randoms locally. ~PR estimates class PR from those games (bracket = 80% range); % is usual team XP rank. Small sample = wide range, use lightly.",
-"戦績隠しだが過去のランダム戦で遭遇記録あり。「約」は遭遇時のEXP・与ダメ・生還から推定した艦種別PR（括弧は8割の収束範囲）、%は味方内EXP順位目安。1〜2戦は誤差大。",
-"他隱藏了戰績，但本機在以往隨機戰遇過。「約」後面是依他那幾場的經驗、傷害、存活估出的這個艦種 PR，括號是八成人會落的區間；百分比是基本經驗在隊內的常見排位（前30%指常在前三成）。只見過一兩場時範圍很寬，僅供參考。"
-],
 "以后再说": [
 "Later",
 "後で",
@@ -1044,10 +1199,15 @@
 "{} に沈没、当時勝率 {:.0}%",
 "你 {} 沉沒，當時勝率 {:.0}%"
 ],
-"你或车队的目标伤害：胜率<30%是五五开至少打，30%-75%是稳赢至少打(到75%)，≥75%显示已稳，过线自动切换。2:00起进度条计输出和潜在，驱逐/潜艇/航母再加点亮，按基础经验折成伤害，满条变金。": [
-"Your (or your div's) dmg goal: below 30% WR it shows \"50/50 min dmg\" (to get back to 50/50), 30%–75% shows \"Safe-win min dmg\" (for 75% WR), and 75%+ shows \"Secured\", switching automatically across those lines. From 2:00 the bar tracks dmg + potential dmg (+ spotting for DDs/SSs/CVs), converted to dmg by base XP value; full turns gold.",
-"自分またはプラの目標ダメです。勝率30%未満は「50/50まで最低」、30%〜75%は「安泰まで最低」（勝率75%到達）、75%以上は「安泰」に自動切替。2:00から与ダメ＋潜在（駆逐・潜水・空母は観測も）を基本経験値換算で集計し、満タンで金色になります。",
-"你或組隊的目標傷害：勝率<30%是五五開至少打，30%-75%是穩贏至少打(到75%)，≥75%顯示已穩，過線自動切換。2:00起進度條計輸出和潛在，驅逐/潛艦/航母再加偵查，按基礎經驗折成傷害，滿條變金。"
+"你或车队的目标伤害：胜率<30%时，分房为负是五五开至少打，不为负是等效伤害(你们的船平均一局的伤害)；30%-75%是稳赢至少打(到75%)，≥75%显示已稳，过线自动切换。目标是开局按整局估的，定下就不变，不看后来沉了几条船、还剩多久，打够了也不等于局面扳平。2:00起进度条计输出和潜在，驱逐/潜艇/航母再加点亮，按基础经验折成等效伤害，满条变金。": [
+"Your (or your div's) dmg goal: below 30% WR it is the 50/50 goal if your MM Balance is negative, else Equiv. Dmg (what your ships deal in an average battle); 30%–75% the 75% goal, and 75%+ shows \"Secured\", switching automatically across those lines. Goals are estimated at the start for the whole battle and stay fixed: ships sunk since and time left don't count, so reaching one doesn't mean the battle is level. From 2:00 the bar tracks dmg + potential dmg (+ spotting for DDs/SSs/CVs), converted to equivalent dmg by base XP value; full turns gold.",
+"自分またはプラの目標ダメです。勝率30%未満は、マッチ運がマイナスなら「五分ライン」、それ以外は「換算ダメージ」（自分たちの艦の平均的な1戦分）、30%〜75%は「75%ライン」、75%以上は「安泰」に自動切替。目標は開幕時に1戦分として見積もった固定値で、その後の沈没数や残り時間は反映しません。達成しても互角に戻ったわけではありません。2:00から与ダメ＋潜在（駆逐・潜水・空母は観測も）を基本経験値換算で集計し、満タンで金色になります。",
+"你或組隊的目標傷害：勝率<30%時，分房為負是五五開至少打，不為負是等效傷害(你們的船平均一場的傷害)；30%-75%是穩贏至少打(到75%)，≥75%顯示已穩，過線自動切換。目標是開局按整場估的，定下就不變，不看後來沉了幾艘船、還剩多久，打夠了也不等於局面扳平。2:00起進度條計輸出和潛在，驅逐/潛艦/航母再加偵察，按基本經驗折成等效傷害，滿條變金。"
+],
+"胜率不到30%时，局面上落后在哪：沉船（我方在前）、落后100分以上、敌方占点更多，没有的不写。队友输出是你和车队以外的人合计和平时比，沉了的也按当前时间算，5:30以后、看得到的伤害够多才写；它只是背景，不是落后的原因，也不算进上面的目标。": [
+"Below 30% WR, shows where your team is behind: ships lost (ours first), 100+ pts down, or more enemy caps (only what applies). Allies' dmg compares teammates outside you and your div against their usual (sunk ships are held to the current minute too); shown from 5:30 once enough dmg is visible. It's context, not a cause, and isn't part of the goal above.",
+"勝率30%未満のとき、盤面のどこで負けているか：沈没数（味方が先）、100pt以上のビハインド、敵の占領数が多いこと。当てはまらないものは出ません。味方の与ダメは自分とプラ以外の合計を普段と比べたもので、沈んだ人も現在の時刻で計算します。5:30以降、見えているダメージが十分なときだけ出ます。背景情報で、劣勢の原因でも上の目標の一部でもありません。",
+"勝率不到30%時，局面上落後在哪：沉船（我方在前）、落後100分以上、敵方佔點更多，沒有的不寫。隊友輸出是你和組隊以外的人合計和平時比，沉了的也按目前時間算，5:30以後、看得到的傷害夠多才寫；它只是背景，不是落後的原因，也不算進上面的目標。"
 ],
 "侦察尖兵": [
 "Top Spotter",
@@ -1064,10 +1224,10 @@
 "RU サーバー非対応",
 "俄服暫不支援"
 ],
-"保它": [
-"Protect",
-"援護優先",
-"保住"
+"我方胜率支柱": [
+"Our Key Ship",
+"味方の勝率の要",
+"我方勝率支柱"
 ],
 "借了点顺风，赢得挺像回事": [
 "Light tailwind—clean, earned wins",
@@ -1088,21 +1248,6 @@
 "Hover a row for full stats. Click to open battle; gray rows have no log.",
 "行にホバーで全データ表示。クリックで詳細へ（灰色の行は未記録）。",
 "停在行上看全部數據。點一行進詳情，灰行沒紀錄打不開。"
-],
-"兑现{}个": [
-"{} delivered",
-"{}人が活躍",
-"打出{}個"
-],
-"前{of}兑现{n}个": [
-"top {of}, {n} delivered",
-"上位{of}人中{n}人が活躍",
-"前{of}打出{n}個"
-],
-"前{of}都打出来了": [
-"top {of}, all delivered",
-"上位{of}人全員活躍",
-"前{of}都打出來了"
 ],
 "连沉": [
 "Streak",
@@ -1159,6 +1304,16 @@
 "OFFで全艦名を英語表示にします。",
 "關掉後船名全部顯示英文。"
 ],
+"关闭": [
+"Close",
+"閉じる",
+"關閉"
+],
+"致舰长 ›": [
+"To Captains ›",
+"艦長の皆さんへ ›",
+"致艦長 ›"
+],
 "关键占点": [
 "Clutch Cap",
 "重要占領",
@@ -1194,15 +1349,15 @@
 "クラン戦のアカウントは借り物が多く、戦績は実際の操艦者を表しません。そのため開幕予測は出さず、全員を同じ腕前として扱います。開始2分以降は艦数・HP・ポイント・占領だけでリアルタイム勝率を出します。",
 "軍團戰的帳號多是借的，帳號戰績不代表開船的人，所以不做開局預判，每個人按一樣的水準算。開打2分鐘後只按船數、血量、點數、佔點算即時勝率。"
 ],
-"军团战里刚做了和局面相反的事的人，最多5行，看近30秒：吃雷、巡洋和战列吃大量穿甲弹、驱逐被集火、被一条船打穿、一波被打沉、大掉血；刚沉的也列，右边写沉了。后面是连杀、点火、抗线，第8分钟起还有开火没输出。红字敌方，绿字我方。": [
-"Who in a clan battle has just done the opposite of what the moment asked, up to 5 rows, by the last 30s: torpedoed, heavy AP on a cruiser or battleship, a focused destroyer, taken apart by one ship, burst down, a big hit. A ship that has just sunk is listed too, shown as Sunk. Then kills, fires, tanking, and from minute 8 firing without result. Red is the enemy, green is ours.",
-"クラン戦で、状況と逆のことをした直後のプレイヤー。最大5行、直近30秒で判定：被雷、巡洋艦・戦艦の大量AP被弾、駆逐艦への集中砲火、単艦に抜かれた、一気に撃沈、大ダメージ。沈んだ直後の艦も載り、右に「沈没」と出ます。続いて連続撃沈、放火、タンク、8分以降は空振り。赤字は敵、緑字は味方。",
-"軍團戰裡剛做了和局面相反的事的人，最多5行，看近30秒：吃雷、巡洋和戰艦吃大量穿甲彈、驅逐被集火、被一艘船打穿、一波被打沉、大掉血；剛沉的也列，右邊寫沉了。後面是連殺、點火、抗線，第8分鐘起還有開火沒輸出。紅字敵方，綠字我方。"
+"军团战里刚做了和局面相反的事的人，最多5行，看近30秒：吃雷、巡洋和战列吃大量穿甲弹、驱逐被集火、单舰重创、一波回港、血量骤降；刚沉的也列，右边写沉了。后面是连杀、点火、抗线，第8分钟起还有输出偏低。红字敌方，绿字我方。": [
+"Who in a clan battle has just done the opposite of what the moment asked, up to 5 rows, by the last 30s: torpedoed, heavy AP on a cruiser or battleship, a focused destroyer, taken apart by one ship, burst down, a big hit. A ship that has just sunk is listed too, shown as Sunk. Then kills, fires, tanking, and from minute 8 low output. Red is the enemy, green is ours.",
+"クラン戦で、状況と逆のことをした直後のプレイヤー。最大5行、直近30秒で判定：被雷、巡洋艦・戦艦の大量AP被弾、駆逐艦への集中砲火、単艦に抜かれた、一気に撃沈、大ダメージ。沈んだ直後の艦も載り、右に「沈没」と出ます。続いて連続撃沈、放火、タンク、8分以降は火力不足。赤字は敵、緑字は味方。",
+"軍團戰裡剛做了和局面相反的事的人，最多5行，看近30秒：吃雷、巡洋和戰艦吃大量穿甲彈、驅逐被集火、單艦重創、一波回港、血量驟降；剛沉的也列，右邊寫沉了。後面是連殺、點火、抗線，第8分鐘起還有輸出偏低。紅字敵方，綠字我方。"
 ],
-"军团战里谁做了和局面相反的事：吃雷、驱逐被集火、巡洋和战列短时间吃大量穿甲弹排最前，后面是被一条船打穿、一波被打沉、大掉血、早沉和开火没输出。右边的数是这一下让我方胜率动了几个点：我方失误是负的，敌方失误是正的；没问模型的写掉血或伤害。绿标我方、红标敌方，最多12条。": [
-"Who in a clan battle did the opposite of what the moment asked for. First: eating torpedoes, a destroyer focused down, a cruiser or battleship taking heavy AP in a short time. Then: holed by one ship, sunk in one wave, a big hit, an early death, and firing without result. The number on the right is how many points it moved our win chance: our mistakes are negative, theirs positive; where the model was not asked it shows the HP lost or the damage. Green tags are ours, red are theirs, 12 lines at most.",
-"クラン戦で局面と逆のことをした人。先頭は被雷、駆逐艦への集中砲火、巡洋艦・戦艦が短時間に大量のAP弾を受けた場合。続いて単艦に抜かれた、一気に撃沈、大ダメージ、早期沈没、撃っても与ダメなし。右の数字はその出来事で味方の勝率が何ポイント動いたか：味方のミスはマイナス、敵のミスはプラス。モデルに尋ねていない行はHP減少量か与ダメージ。緑タグは味方、赤タグは敵、最大12行。",
-"軍團戰裡誰做了和局面相反的事：吃雷、驅逐被集火、巡洋和戰艦短時間吃大量穿甲彈排最前，後面是被一艘船打穿、一波被擊沉、大掉血、早沉和開火沒輸出。右邊的數字是這一下讓我方勝率動了幾個點：我方失誤是負的，敵方失誤是正的；沒問模型的寫掉血或傷害。綠標我方、紅標敵方，最多12條。"
+"军团战里谁做了和局面相反的事：吃雷、驱逐被集火、巡洋和战列短时间吃大量穿甲弹排最前，后面是单舰重创、一波回港、血量骤降、沉得太早和输出偏低。右边的数是这一下让我方胜率动了几个点：我方失误是负的，敌方失误是正的；没问模型的写掉血或伤害。绿标我方、红标敌方，最多12条。": [
+"Who in a clan battle did the opposite of what the moment asked for. First: eating torpedoes, a destroyer focused down, a cruiser or battleship taking heavy AP in a short time. Then: holed by one ship, sunk in one wave, a big hit, an early death, and low output. The number on the right is how many points it moved our win chance: our mistakes are negative, theirs positive; where the model was not asked it shows the HP lost or the damage. Green tags are ours, red are theirs, 12 lines at most.",
+"クラン戦で局面と逆のことをした人。先頭は被雷、駆逐艦への集中砲火、巡洋艦・戦艦が短時間に大量のAP弾を受けた場合。続いて単艦に抜かれた、一気に撃沈、大ダメージ、早期沈没、火力不足。右の数字はその出来事で味方の勝率が何ポイント動いたか：味方のミスはマイナス、敵のミスはプラス。モデルに尋ねていない行はHP減少量か与ダメージ。緑タグは味方、赤タグは敵、最大12行。",
+"軍團戰裡誰做了和局面相反的事：吃雷、驅逐被集火、巡洋和戰艦短時間吃大量穿甲彈排最前，後面是單艦重創、一波回港、血量驟降、沉得太早和輸出偏低。右邊的數字是這一下讓我方勝率動了幾個點：我方失誤是負的，敵方失誤是正的；沒問模型的寫掉血或傷害。綠標我方、紅標敵方，最多12條。"
 ],
 "击杀": [
 "Kills",
@@ -1284,11 +1439,6 @@
 "マッチ互角",
 "分房膠著"
 ],
-"看这局两边本身的纸面差距（假设把你和车队换成同船普通路人）。数值是两边开局胜率相差多少（范围−100到+100）：0是五五开，+20就是60%对40%，+100/−100是极端天胡/天崩。绿顺风、红逆风，±10内灰胶着，整局不变。": [
-"Raw paper gap between the two teams if average players took your and your div's ships. It's the opening win-chance gap (−100 to +100): 0 is 50/50, +20 is 60% vs 40%, ±100 is an extreme mismatch. Green good, red bad, gray within ±10. Fixed all battle.",
-"自分やプラを同じ艦の平均的な野良に置き換えた両チームの素の戦力差。開幕勝率の差（−100〜+100）で、0が五分、+20は60%対40%、+100/−100は極端な格差。緑は有利、赤は不利、±10以内は灰色で互角。試合中は変わりません。",
-"看這場兩邊本身的帳面差距（假設把你和分艦隊換成同船普通路人）。數值是兩邊開局勝率相差多少（範圍−100到+100）：0是五五開，+20就是60%對40%，+100/−100是極端天胡/天崩。綠順風、紅逆風，±10內灰膠著，整場不變。"
-],
 "分量": [
 "Pull",
 "影響",
@@ -1369,20 +1519,15 @@
 "加重勝率",
 "加權勝率"
 ],
-"加群反馈 274187814": [
+"反馈二群 1104118837": [
 "GitHub",
 "GitHub",
-"加群回報 274187814"
+"回報二群 1104118837"
 ],
 "勾上后，五分钟胜率会多查军团和深层战绩再算，这些不上界面，查不到自动回退。勾不勾准头差不多，切换会重启后台。": [
 "When checked, 5m WR also pulls clan & deeper stats (hidden from UI; auto-falls back on error). Accuracy is similar; restarts backend.",
 "ONにすると5分予測でクラン・詳細戦績も参照（非表示、失敗時は自動フォールバック）。精度差は僅かで、切替時に再起動。",
 "勾上後，五分鐘勝率會多查公會和深層戰績再算，這些不上介面，查不到自動退回。勾不勾準度差不多，切換會重啟後台。"
-],
-"勾上后，大数字胜率会按你比队友强多少、再加从录像里学到的个人偏差微调。分房优劣不变，切换会重启后台。": [
-"Adjusts live big win odds using your skill gap vs teammates and personal replay calibration. MM Balance stays unchanged; restarts backend.",
-"味方との実力差とリプレイ学習の個人補正でメイン勝率を微調整。マッチ運は不変、切替時に再起動。",
-"勾上後，大數字勝率會按你比隊友強多少、再加從重播學到的個人偏差微調。分房優劣不變，切換會重啟後台。"
 ],
 "勾了的模式，打完的对局加密后传给作者的服务器，用来改进胜率模型；用本程序的玩家自己开测试船的对局不传。要先勾上「收集对局信息帮助进行改进」才传，改了会重启后台。": [
 "Battles of the ticked modes are encrypted and sent to the author's server to improve the win-rate model; a battle in which the player using this app sails a test ship is not sent. Needs \"Share battle info to help improve\" on; changing it restarts the background service.",
@@ -1394,15 +1539,15 @@
 "公開戦績を共有します。選択したモードの対戦データはアカウント・送信元と紐付け可能な形で暗号化し、モデル研究用に送信します。詳細は設定へ。リプレイは送りません。",
 "共享公開戰績。所選模式加密上傳可關聯帳號與來源的對局資料，用於模型研究。詳情見設定，不上傳重播檔。"
 ],
-"开启后共享公开战绩，加快进图。局间每分钟最多替缓存复查一个账号。所选模式加密上传对局数据。包括玩家名、账号和对局编号、战绩与取数时间、组队和装载状态、舰船组件、位置与朝向、显隐、血量与状态、开火和消耗品、交战双方的伤害与结算。按上传来源分组评估胜率模型，不采集设备指纹。本人开测试船的局不传。复验时从本机录像重算并加密上传，录像不传。关闭后仅自行查询，不上传对局。切换会重启后台。": [
-"Share public stats to load faster. Between games, recheck at most one account per minute. Selected modes send encrypted data. This includes names, account and battle IDs, stats and timestamps, divisions and loading status, ship modules, positions and headings, visibility, HP and status, shots, consumables, damage between ships and results. Uploads are grouped by source to evaluate predictions. No device fingerprints. Your test-ship battles are excluded. Rechecks send encrypted results recalculated locally, never replay files. Turn off to look up stats yourself and stop battle uploads. Changing this restarts the background service.",
-"公開戦績の共有で読み込みを高速化。対戦の合間に毎分最大1件の戦績を再確認します。選択モードのデータは暗号化して送信。名前、アカウント・対戦ID、戦績と時刻、分艦隊・読み込み状況、艦の構成、位置・艦首方位、可視状況、HP・状態、発砲・消耗品、艦同士のダメージ、戦闘結果を含みます。送信元ごとに勝率モデルを評価し、端末の指紋は収集しません。自分がテスト艦に乗った対戦は除外します。再検証でも暗号化した再計算結果のみを送信。リプレイは送りません。オフで自力検索に戻り、対戦の送信も停止します。変更時にバックグラウンドを再起動します。",
-"開啟後共享公開戰績，加快進場。局間每分鐘最多替快取複查一個帳號。所選模式加密上傳對局資料。包括玩家名稱、帳號和對局編號、戰績與取數時間、組隊和載入狀態、艦船組件、位置與朝向、顯隱、血量與狀態、開火和消耗品、交戰雙方的傷害與結算。依上傳來源分組評估勝率模型，不採集裝置指紋。本人開測試船的局不傳。複驗時從本機重播檔重算並加密上傳，重播檔不傳。關閉後僅自行查詢，不上傳對局。切換會重啟背景服務。"
+"开启后共享公开战绩，加快进图。局间每分钟最多替缓存复查一个账号。所选模式加密上传对局数据。包括玩家名、账号和对局编号、战绩与取数时间、组队和装载状态、舰船组件、位置与朝向、显隐、血量与状态、开火和消耗品、交战双方的伤害与结算，以及双方配装、消耗品和小地图位置。按上传来源分组评估胜率模型，不采集设备指纹。本人开测试船的局不传。复验时从本机录像重算并加密上传，录像不传。关闭后仅自行查询，不上传对局。切换会重启后台。": [
+"Share public stats to load faster. Between games, recheck at most one account per minute. Selected modes send encrypted data. This includes names, account and battle IDs, stats and timestamps, divisions and loading status, ship modules, positions and headings, visibility, HP and status, shots, consumables, damage between ships and results, plus both teams' builds, consumable stock and minimap positions. Uploads are grouped by source to evaluate predictions. No device fingerprints. Your test-ship battles are excluded. Rechecks send encrypted results recalculated locally, never replay files. Turn off to look up stats yourself and stop battle uploads. Changing this restarts the background service.",
+"公開戦績の共有で読み込みを高速化。対戦の合間に毎分最大1件の戦績を再確認します。選択モードのデータは暗号化して送信。名前、アカウント・対戦ID、戦績と時刻、分艦隊・読み込み状況、艦の構成、位置・艦首方位、可視状況、HP・状態、発砲・消耗品、艦同士のダメージ、戦闘結果、両チームの装備構成・消耗品・ミニマップ上の位置を含みます。送信元ごとに勝率モデルを評価し、端末の指紋は収集しません。自分がテスト艦に乗った対戦は除外します。再検証でも暗号化した再計算結果のみを送信。リプレイは送りません。オフで自力検索に戻り、対戦の送信も停止します。変更時にバックグラウンドを再起動します。",
+"開啟後共享公開戰績，加快進場。局間每分鐘最多替快取複查一個帳號。所選模式加密上傳對局資料。包括玩家名稱、帳號和對局編號、戰績與取數時間、組隊和載入狀態、艦船組件、位置與朝向、顯隱、血量與狀態、開火和消耗品、交戰雙方的傷害與結算，以及雙方配裝、消耗品和小地圖位置。依上傳來源分組評估勝率模型，不採集裝置指紋。本人開測試船的局不傳。複驗時從本機重播檔重算並加密上傳，重播檔不傳。關閉後僅自行查詢，不上傳對局。切換會重啟背景服務。"
 ],
-"勾着时，每个账号第一次在这台电脑上用本程序，会下载一次 GitHub 上的一个小文件，用下载次数估算有多少人在用；程序开着的每小时还会告诉作者的服务器一次「在用」和程序的版本号，同时开着「收集对局信息帮助进行改进」时再带上区服。不发送名字、账号或任何战绩。": [
-"When on, each account's first use on this PC downloads one tiny file from GitHub, and the download count tells how many people use the app; while it runs, the app also tells the author's server once an hour that it is in use and which version it is, and with \"Share battle info to help improve\" on, on which game server. No name, account or stats are sent.",
-"ON にすると、各アカウントがこの PC で初めて使ったときに GitHub の小さなファイルを一度だけダウンロードし、そのダウンロード数で利用者数を数えます。起動中は 1 時間に 1 回、使用中であることとアプリのバージョンを作者のサーバーに伝え、「対戦情報を共有して改善に協力」も ON ならサーバー名も伝えます。名前・アカウント・戦績は送信しません。",
-"勾選時，每個帳號第一次在這台電腦上使用本程式，會下載一次 GitHub 上的小檔案，用下載次數估算有多少人在用；程式開著的每小時還會告訴作者的伺服器一次「在用」和程式的版本號，同時開著「收集對局資訊幫助改進」時再帶上伺服器區。不會傳送名字、帳號或任何戰績。"
+"勾着时，每个账号第一次在这台电脑上用本程序，会下载一次 GitHub 上的一个小文件，用下载次数估算有多少人在用；程序开着的每小时还会告诉作者的服务器一次「在用」、程序的版本号和界面语言，同时开着「收集对局信息帮助进行改进」时再带上区服。不发送名字、账号或任何战绩。": [
+"When on, each account's first use on this PC downloads one tiny file from GitHub, and the download count tells how many people use the app; while it runs, the app also tells the author's server once an hour that it is in use, which version it is and its display language, and with \"Share battle info to help improve\" on, on which game server. No name, account or stats are sent.",
+"ON にすると、各アカウントがこの PC で初めて使ったときに GitHub の小さなファイルを一度だけダウンロードし、そのダウンロード数で利用者数を数えます。起動中は 1 時間に 1 回、使用中であること、アプリのバージョン、表示言語を作者のサーバーに伝え、「対戦情報を共有して改善に協力」も ON ならサーバー名も伝えます。名前・アカウント・戦績は送信しません。",
+"勾選時，每個帳號第一次在這台電腦上使用本程式，會下載一次 GitHub 上的小檔案，用下載次數估算有多少人在用；程式開著的每小時還會告訴作者的伺服器一次「在用」、程式的版本號和介面語言，同時開著「收集對局資訊幫助改進」時再帶上伺服器區。不會傳送名字、帳號或任何戰績。"
 ],
 "勾选后，每次启动都会查新版，有更新就弹窗列改动让你选，不点不会下载替换，对局中也不弹。去掉勾就只在点检查更新时查。": [
 "Checks for updates on launch and prompts with release notes (never mid-battle). Uncheck to check manually only.",
@@ -1604,10 +1749,10 @@
 "AP被弾",
 "吃AP"
 ],
-"吃了{}条雷，掉{}%血": [
+"吃了{}颗雷，掉{}%血": [
 "ate {} torps, lost {}% HP",
 "魚雷{}本被弾、HP{}%減",
-"吃了{}條雷，掉{}%血"
+"吃了{}顆雷，掉{}%血"
 ],
 "吃肉": [
 "Feasting",
@@ -1623,6 +1768,61 @@
 "Missed freebies, never missed jail",
 "美味い試合ゼロ、苦行部屋は皆勤賞",
 "吃肉總是沒跟上，坐牢場場全勤"
+],
+"执行": [
+"Slips",
+"ミス",
+"執行"
+],
+"无失误": [
+"Clean",
+"ミスなし",
+"無失誤"
+],
+"失误 {}": [
+"Slips {}",
+"ミス {}",
+"失誤 {}"
+],
+"吃雷{}": [
+"Torps {}",
+"被雷{}",
+"吃雷{}"
+],
+"集火{}": [
+"Focus {}",
+"集中{}",
+"集火{}"
+],
+"吃AP{}": [
+"AP {}",
+"AP被弾{}",
+"吃AP{}"
+],
+"吃雷 {}条": [
+"Torps: {}",
+"被雷 {}本",
+"吃雷 {}條"
+],
+"被集火 {}次": [
+"Focused: {}",
+"集中砲火 {}回",
+"被集火 {}次"
+],
+"吃AP {}次": [
+"Ate AP: {}",
+"AP被弾 {}回",
+"吃AP {}次"
+],
+"这局没有这项数据": [
+"Not recorded for this battle",
+"この戦闘には該当データがありません",
+"這場沒有這項資料"
+],
+"你自己的失误：吃雷、驱逐被集火、巡洋和战列短时间吃大量AP。": [
+"Your own mistakes: eating torps, getting focused in a DD, or taking heavy AP in a short time in a cruiser or BB.",
+"自分のミス：被雷、駆逐への集中砲火、巡洋・戦艦で短時間に大量のAP被弾。",
+"你自己的失誤：吃雷、驅逐被集火、巡洋和戰艦短時間吃大量AP。"
 ],
 "吃雷": [
 "Ate Torps",
@@ -1844,11 +2044,6 @@
 "ユニカム",
 "紫表"
 ],
-"大佬平均": [
-"Unicum",
-"ユニカム",
-"紫表水準"
-],
 "大佬车": [
 "Carry Div",
 "猛者プラ",
@@ -1864,10 +2059,10 @@
 "恵まれた部屋をことごとく落とし逆転負け常習",
 "大半福利局還在輸，優勢翻車變日常了"
 ],
-"大掉血": [
+"血量骤降": [
 "Big Hit",
 "大ダメージ",
-"大掉血"
+"血量驟降"
 ],
 "大腿分我这边，结果我更粗": [
 "Strong teams—and you out-carried",
@@ -2024,10 +2219,10 @@
 "実勝率",
 "實際勝率"
 ],
-"实验功能。点一下选一份打完的录像，逐秒看那局的雷达：历史里有的直接打开，没有的用现在的战绩重跑一遍，要几十秒，不进历史和战绩。": [
-"Beta: pick a finished replay to scrub the radar second by second. Opens logged battles instantly; unlogged ones re-run with current stats (~tens of sec, not saved).",
-"実験機能：完了済リプレイを選び1秒単位でレーダーを再生。戦歴にあれば即開き、無ければ現戦績で再計算（数十秒、戦歴・戦績には非保存）。",
-"實驗功能。點一下選一份打完的重播檔，逐秒看那場的雷達：歷史裡有的直接打開，沒有的用現在戰績重跑一遍，約需數十秒，不進歷史和戰績。"
+"实验功能。点一下选一份打完的录像，逐秒看那局的雷达：历史里有的按当时的记录打开；没有的，和当时没存玩家战绩的，用现在的战绩补算，要几十秒，不进历史和战绩。": [
+"Beta: pick a finished replay to scrub the radar second by second. Logged battles open as recorded; unlogged ones, and those logged without player stats, are computed with current stats (~tens of sec, not saved).",
+"実験機能：完了済リプレイを選び1秒単位でレーダーを再生。戦歴にあれば当時の記録で開き、無い戦闘や当時の戦績が無い戦闘は現戦績で計算（数十秒、戦歴・戦績には非保存）。",
+"實驗功能。點一下選一份打完的重播檔，逐秒看那場的雷達：歷史裡有的按當時的記錄打開；沒有的，和當時沒存玩家戰績的，用現在的戰績補算，約需數十秒，不進歷史和戰績。"
 ],
 "对位": [
 "Mirror",
@@ -2374,11 +2569,6 @@
 "開幕予測勝率",
 "開局預判勝率"
 ],
-"开局预判胜率：两边阵容加上你和车队的战绩估的胜率，开打前和前2分钟显示，开打后不变；2分钟后换成实时胜率。": [
-"Forecast: win odds from both lineups plus your/your div's stats. Shown before the battle and for the first 2 minutes, fixed; from 2:00 it switches to the live WR.",
-"開幕予測勝率：両チームの編成と自分やプラの戦績から出した勝率。開戦前と最初の2分間に表示され、変わりません。2分後はリアルタイム勝率に切り替わります。",
-"開局預判勝率：兩邊陣容加上你和組隊的戰績估的勝率，開打前和前2分鐘顯示，開打後不變；2分鐘後換成即時勝率。"
-],
 "开战": [
 "Time",
 "開始",
@@ -2534,16 +2724,6 @@
 "味方上位{}人は{}、敵は{}",
 "我方前{}{}，敵方{}"
 ],
-"我方前{}兑现{}个，敌方{}": [
-"Our top {}: {} delivered; theirs: {}",
-"味方上位{}人は{}人が活躍、敵は{}",
-"我方前{}打出{}個，敵方{}"
-],
-"我方前{}都打出来了，敌方{}": [
-"Our top {}: all delivered; theirs: {}",
-"味方上位{}人は全員活躍、敵は{}",
-"我方前{}都打出來了，敵方{}"
-],
 "我方已{ours:.0}分": [
 "We hit {ours:.0} pts",
 "味方 {ours:.0} pt到達",
@@ -2563,16 +2743,6 @@
 "Our most critical ship to keep alive (could be you); right number shows WR drop if lost.",
 "味方で最も沈めてはいけない艦（自分を含む場合あり）。右は沈没時の勝率低下幅。",
 "我方最沉不起的那艘船，也可能就是你。右邊是它沉了勝率掉多少。"
-],
-"我方现在的胜率，含你和车队：看船数、血量、点数、占点。绿优红劣灰胶着，55%起微优，60%小优，70%顺风，80%大优，90%起定局。": [
-"Your team's live win odds with you and your div: ships, HP, points, caps. Green = favored, red = uphill, gray = even. 55%+ Edge, 60%+ Ahead, 70%+ Favored, 80%+ Big Lead, 90%+ Locked In.",
-"味方のリアルタイム勝率（自分とプラ込）：残存数・HP・ポイント・占領で算出。緑は有利・赤は不利・灰は互角。55%〜ちょい有利、60%〜やや有利、70%〜有利、80%〜圧倒的有利、90%〜勝ち確。",
-"我方現在的勝率，含你和分艦隊：看船數、血量、點數、佔點。綠優紅劣灰膠著，55%起微優，60%小優，70%順風，80%大優，90%起定局。"
-],
-"我的纸面分量": [
-"My Paper Weight",
-"自分の紙上ウェイト",
-"我的紙面分量"
 ],
 "战列": [
 "BB",
@@ -2694,10 +2864,10 @@
 "自分とプラを平均的野良に置き換えた開幕勝率。低いほど逆風。",
 "把你和分艦隊換成路人後的賽前勝率，負得越多越逆風。"
 ],
-"去掉你和车队（换成同船普通路人）后，两边本身的纸面差距。0%是五五开，数值是两边开局胜率之差（如60%对40%记+20%，极限±100%），正顺负逆。": [
-"Raw paper gap between the two teams with you and your div replaced by average players in the same ships. 0% is 50/50; the value is the opening win-chance gap (e.g. 60% vs 40% is +20%, range ±100%). + favored, − uphill.",
-"自分やプラを同じ艦の平均的な野良に置き換えた両チームの素の戦力差。0%が五分、数値は開幕勝率の差（例：60%対40%なら+20%、上限±100%）。正が有利・負が不利。",
-"去掉你和分艦隊（換成同船普通路人）後，兩邊本身的帳面差距。0%是五五開，數值是兩邊開局勝率之差（如60%對40%記+20%，極限±100%），正順負逆。"
+"把你换成同船普通路人（组队时换成同船、同人数的普通车队）后，两边本身的纸面差距。0%是五五开，数值是两边开局胜率之差（如60%对40%记+20%，极限±100%），正顺负逆。": [
+"Raw paper gap between the two teams with you replaced by an average player in the same ship (your div by an average div of its size in the same ships). 0% is 50/50; the value is the opening win-chance gap (e.g. 60% vs 40% is +20%, range ±100%). + favored, − uphill.",
+"自分を同じ艦の平均的な野良に（プラなら同じ艦・同じ人数の平均的なプラに）置き換えた両チームの素の戦力差。0%が五分、数値は開幕勝率の差（例：60%対40%なら+20%、上限±100%）。正が有利・負が不利。",
+"把你換成同船普通路人（組隊時換成同船、同人數的普通車隊）後，兩邊本身的帳面差距。0%是五五開，數值是兩邊開局勝率之差（如60%對40%記+20%，極限±100%），正順負逆。"
 ],
 "把把顺风像逛鱼塘，躺着也能笑出声": [
 "Every match felt like Co-op—cruising to port rich",
@@ -2859,6 +3029,56 @@
 "閉じる ▴",
 "收起 ▴"
 ],
+"由微软商店更新": [
+"Updated by Microsoft Store",
+"Microsoft Storeで更新",
+"由 Microsoft Store 更新"
+],
+"代查与统计": [
+"Lookup & count",
+"代理照会と統計",
+"代查與統計"
+],
+"服务器代查": [
+"Server lookup",
+"サーバー代理照会",
+"伺服器代查"
+],
+"当前版本": [
+"Version",
+"バージョン",
+"目前版本"
+],
+"「服务器代查」开局先向作者服务器要现成战绩，自己查不到的由它代查。只发区服、本局玩家编号（没有编号就发名字）和哪位是你，不上传战绩、对局和录像。": [
+"\"Server lookup\" asks the author's server for stats it already has, and has it look up players the app cannot reach. It sends only the game server, this battle's player IDs (a name if there is no ID) and which player is you. No stats, battles or replays are uploaded.",
+"「サーバー代理照会」は、開戦時に作者のサーバーが持つ戦績をもらい、自分で取得できないプレイヤーを代わりに照会してもらう機能です。送るのはサーバー地域、この対戦のプレイヤーID（なければ名前）、どれが自分かだけ。戦績・対戦・リプレイは送りません。",
+"「伺服器代查」開局先向作者伺服器要現成戰績，自己查不到的由它代查。只傳伺服器區、本局玩家編號（沒有編號就傳名字）和哪位是你，不上傳戰績、對局和重播。"
+],
+"开局先向作者服务器要现成战绩，自己查不到的由它代查。只发区服、本局玩家编号（没有编号就发名字）和哪位是你，不上传战绩、对局和录像。关掉后全靠自己查。切换会重启后台。": [
+"At the start of a battle, asks the author's server for stats it already has, and has it look up players the app cannot reach. Sends only the game server, this battle's player IDs (a name if there is no ID) and which player is you. No stats, battles or replays are uploaded. When off, the app does all lookups itself. Changing this restarts the background service.",
+"開戦時に作者のサーバーが持つ戦績をもらい、自分で取得できないプレイヤーは代わりに照会してもらいます。送るのはサーバー地域、この対戦のプレイヤーID（なければ名前）、どれが自分かだけ。戦績・対戦・リプレイは送りません。オフにするとすべて自力で照会します。変更時にバックグラウンドを再起動します。",
+"開局先向作者伺服器要現成戰績，自己查不到的由它代查。只傳伺服器區、本局玩家編號（沒有編號就傳名字）和哪位是你，不上傳戰績、對局和重播。關掉後全靠自己查。切換會重啟背景服務。"
+],
+"勾着时，每个账号第一次在这台电脑上用本程序，会下载一次 GitHub 上的一个小文件，用下载次数估算有多少人在用；程序开着的每小时还会告诉作者的服务器一次「在用」、版本号和界面语言。不发名字、账号、战绩和区服。": [
+"When on, each account's first use on this PC downloads one tiny file from GitHub, and the download count tells how many people use the app; while it runs, the app also tells the author's server once an hour that it is in use, which version it is and its display language. No name, account, stats or game server are sent.",
+"ON にすると、各アカウントがこの PC で初めて使ったときに GitHub の小さなファイルを一度だけダウンロードし、そのダウンロード数で利用者数を数えます。起動中は 1 時間に 1 回、使用中であること、バージョン、表示言語を作者のサーバーに伝えます。名前・アカウント・戦績・サーバー地域は送りません。",
+"勾選時，每個帳號第一次在這台電腦上使用本程式，會下載一次 GitHub 上的小檔案，用下載次數估算有多少人在用；程式開著的每小時還會告訴作者的伺服器一次「在用」、版本號和介面語言。不傳名字、帳號、戰績和伺服器區。"
+],
+"新版由微软商店安装，本程序自己不检查、不下载、不安装。": [
+"The Microsoft Store installs new versions. The app itself never checks for, downloads or installs them.",
+"新バージョンは Microsoft Store がインストールします。アプリ自身は確認・ダウンロード・インストールを行いません。",
+"新版由 Microsoft Store 安裝，本程式自己不檢查、不下載、不安裝。"
+],
+"点一下用浏览器开项目主页。有问题和建议，加 QQ 二群（1104118837）反馈。": [
+"Opens the project's GitHub page in your browser.",
+"ブラウザで GitHub のプロジェクトページを開きます。",
+"點一下用瀏覽器開專案主頁。有問題和建議，加 QQ 二群（1104118837）回報。"
+],
+"请先在「代查与统计」弹窗点确定，再发送反馈。": [
+"Press OK in the \"Lookup & count\" window first, then send feedback.",
+"先に「代理照会と統計」の画面で「OK」を押してから送信してください。",
+"請先在「代查與統計」視窗按確定，再傳送回饋。"
+],
 "收集对局信息帮助进行改进": [
 "Share battle info to help improve",
 "対戦情報を共有して改善に協力",
@@ -2898,6 +3118,31 @@
 "Enemy took a buff",
 "敵がバフ獲得",
 "敵方搶到增益"
+],
+"{} 掉线": [
+"{} disconnected",
+"{} 切断",
+"{} 斷線"
+],
+"{} 重连": [
+"{} reconnected",
+"{} 再接続",
+"{} 重連"
+],
+"{} 沉没": [
+"{} sunk",
+"{} 沈没",
+"{} 沉沒"
+],
+"{} {} 起": [
+"{} since {}",
+"{} {}から",
+"{} {} 起"
+],
+"掉线": [
+"Disconnected",
+"切断",
+"斷線"
 ],
 "数据": [
 "Data",
@@ -2964,10 +3209,10 @@
 "旧版で動作中、後ほど再試行可。",
 "舊版照常使用，可以稍後再試"
 ],
-"早沉": [
+"沉得太早": [
 "Early Death",
 "早期沈没",
-"早沉"
+"沉得太早"
 ],
 "易手后胜率变化": [
 "Win odds delta on flip",
@@ -2999,10 +3244,10 @@
 "予測なし",
 "暫無預判"
 ],
-"暴毙局": [
+"开局暴毙": [
 "Instant Port",
 "爆速帰港",
-"蒸發局"
+"開局蒸發"
 ],
 "更新信息校验不过": [
 "Update check failed",
@@ -3074,10 +3319,10 @@
 "新しいバージョンがあります。押すと変更内容を確認して、更新するかどうか選べます。",
 "有新版本了，點一下看更新內容，再決定要不要更新。"
 ],
-"有新版，还原后更新": [
-"Update ready; expand first",
-"更新あり：通常表示に戻して更新",
-"有新版，還原後更新"
+"有新版，打开大窗更新": [
+"Update ready in main window",
+"更新あり：メイン画面で更新",
+"有新版，打開大窗更新"
 ],
 "有记录的 {} 场输局：{}": [
 "Logged {} losses: {}",
@@ -3093,11 +3338,6 @@
 "Player not found",
 "プレイヤー未検出",
 "未找到玩家"
-],
-"未来2分钟我方比对面多沉至少2船的概率，小字是连沉后胜率。只当提醒，最高时也有约7成不会发生。": [
-"Chance our team loses 2+ more ships than them in 2m; small text = odds after. Just a heads-up — ~70% won't happen.",
-"今後2分間に味方が敵より2隻以上多く沈む確率、小文字はその後の勝率。あくまで警戒用で、最大時でも約7割は起きません。",
-"未來2分鐘我方比對面多沉至少2艘的機率，小字是連沉後勝率。只當提醒，最高時也有約7成不會發生。"
 ],
 "未点亮": [
 "Unspotted",
@@ -3229,10 +3469,10 @@
 "ダウンロード中 {} / {} MB",
 "正在下載 {} / {} MB"
 ],
-"正在准备，没记录过的要重跑几十秒…": [
-"Preparing; an unrecorded battle takes a few dozen seconds…",
-"準備中。未記録の戦闘は再計算に数十秒…",
-"準備中，沒記錄過的要重跑幾十秒…"
+"补算中 {}%": [
+"Computing {}%",
+"計算中 {}%",
+"補算中 {}%"
 ],
 "正在导入…": [
 "Importing…",
@@ -3318,6 +3558,11 @@
 "Daily WR",
 "日別勝率",
 "每日勝率"
+],
+"毫无体验": [
+"No Chance",
+"完封負け",
+"毫無體驗"
 ],
 "水平未知": [
 "Unrated",
@@ -3424,6 +3669,11 @@
 "新規データなし、変更なし",
 "沒有新東西，什麼都沒動"
 ],
+"没导入，数据目录写不了 · 再试 ›": [
+"Not run, can't write to data folder · Retry ›",
+"未取込、データフォルダーに書込不可 · 再試行 ›",
+"沒匯入，資料目錄寫不了 · 再試 ›"
+],
 "没有要补的局 · 再查 ›": [
 "Nothing to fill · Check again ›",
 "補完対象なし · 再確認 ›",
@@ -3454,10 +3704,10 @@
 "この戦闘は未記録のため開けません。",
 "沒紀錄這場，打不開。"
 ],
-"没输出": [
-"No Output",
-"空振り",
-"沒輸出"
+"输出偏低": [
+"Low Output",
+"火力不足",
+"輸出偏低"
 ],
 "活到最后的局占多少。": [
 "Share of battles survived.",
@@ -3554,10 +3804,10 @@
 "潜水",
 "潛艇"
 ],
-"点一下切换账号。战绩页和历史页只显示当前选中账号的对局，默认是最近打过一局的那个号。": [
-"Click to switch account. Stats and History show only the selected account's battles (defaults to the most recent).",
-"クリックでアカウント切替。戦績と履歴は選択中のアカウントの戦闘のみ表示（既定は直近で戦ったアカウント）。",
-"點一下切換帳號。戰績頁與歷史頁只顯示目前選中帳號的對局，預設為最近打過一場的帳號。"
+"点一下换一个账号看，打开时是最近打过的那个。最后一档是全部账号：对局按时间排在一起，胜率、评分也合着算，下次打开还是它。": [
+"Click for the next account; it opens on the one you played last. After them comes All accounts: every battle in time order, with win rate and PR worked out together. That choice is kept for next time.",
+"クリックで次のアカウントに切替。開いた時は最後にプレイしたアカウントです。最後は全アカウントで、対戦を時系列でまとめ、勝率とPRも合算します。全アカウントを選ぶと次回もそのままです。",
+"點一下換一個帳號看，打開時是最近打過的那個。最後一檔是全部帳號：對局依時間排在一起，勝率、評分也合著算，下次打開還是它。"
 ],
 "点一下把本程序记下的个人数据（近期战绩、每局的记录、个人修正、设置）存成一个压缩包，方便换电脑或备份。能重新拉取的玩家缓存和船表不在里面。": [
 "Packs your personal data (recent stats, battle logs, personal calibration, settings) into a zip for backup or moving PCs. Excludes cache & ship table.",
@@ -3574,10 +3824,10 @@
 "ブラウザでGitHubページを開き、更新履歴や最新版を確認します。",
 "點一下用瀏覽器開專案主頁，看更新了什麼、載新版。"
 ],
-"点一下用浏览器开项目主页，看更新了什么、下新版。有问题和建议，加 QQ 群 274187814 反馈。": [
+"点一下用浏览器开项目主页，看更新了什么、下新版。有问题和建议，加 QQ 二群（1104118837）反馈。": [
 "Opens the project's GitHub page in your browser for notes and downloads.",
 "ブラウザでGitHubページを開き、更新履歴や最新版を確認します。",
-"點一下用瀏覽器開專案主頁，看更新了什麼、載新版。有問題和建議，加 QQ 群 274187814 回報。"
+"點一下用瀏覽器開專案主頁，看更新了什麼、載新版。有問題和建議，加 QQ 二群（1104118837）回報。"
 ],
 "点一下读出游戏里的好友、好友分组和黑名单，选好要哪几组，再点「导入选中的」贴成小本本的标签：好友贴「好友」，黑名单贴「黑名单」，自己建的分组用分组名。第一次要在游戏里装一个只读的小插件，装之前会先问你。只加标签，不删。": [
 "Click to read the game's friends, friend groups and blacklist, tick the groups you want, then 'Import selected' puts them on as Notebook tags: friends get 'Friends', the blacklist 'Blacklist', a group of your own its name. The first time, a small read-only plugin has to go into the game, and you are asked before it does. Tags are only added, never removed.",
@@ -3739,11 +3989,6 @@
 "スパユニ",
 "頂尖紫表"
 ],
-"神佬平均": [
-"Super Unicum",
-"スパユニ",
-"頂尖水準"
-],
 "离下一档": [
 "To next",
 "次ランクまで",
@@ -3759,10 +4004,10 @@
 "別のウィンドウが更新中です",
 "另一個視窗正在更新"
 ],
-"稳稳拿下": [
-"Solid Win",
-"快勝",
-"穩穩拿下"
+"拿下了": [
+"Got the W",
+"白星",
+"拿下了"
 ],
 "稳赢(75%)": [
 "75% Goal",
@@ -3784,10 +4029,45 @@
 "75%ライン",
 "穩贏至少打"
 ],
-"稳赢还得打 {}": [
-"Need {} for 75%",
-"75%まであと {}",
-"穩贏還得打 {}"
+"稳赢至少 个人 {}": [
+"75% Goal, solo {}",
+"75%ライン 個人{}",
+"穩贏至少 個人 {}"
+],
+"稳赢至少 车队 {}": [
+"75% Goal, div {}",
+"75%ライン 分隊{}",
+"穩贏至少 車隊 {}"
+],
+"五五开至少 个人 {}": [
+"50/50 Goal, solo {}",
+"五分ライン 個人{}",
+"五五開至少 個人 {}"
+],
+"等效伤害": [
+"Equiv. Dmg",
+"換算ダメージ",
+"等效傷害"
+],
+"等效伤害已够": [
+"Equiv. dmg: done",
+"換算ダメージ達成",
+"等效傷害已夠"
+],
+"等效伤害 个人 {}": [
+"Equiv. Dmg, solo {}",
+"換算ダメージ 個人{}",
+"等效傷害 個人 {}"
+],
+"等效伤害 车队 {}": [
+"Equiv. Dmg, div {}",
+"換算ダメージ 分隊{}",
+"等效傷害 車隊 {}"
+],
+"五五开至少 车队 {}": [
+"50/50 Goal, div {}",
+"五分ライン 分隊{}",
+"五五開至少 車隊 {}"
 ],
 "突破口": [
 "Soft Targets",
@@ -3864,11 +4144,6 @@
 "システムが土下座で勝ちを譲っても落とす投げ試合王",
 "系統跪著送分都送不贏，真乃翻車之王"
 ],
-"约{}": [
-"~{}",
-"約{}",
-"約{}"
-],
 "纯均势局稳稳吃肉，水表自己会说话": [
 "Even lobbies, steady farming—stats talk",
 "互角マッチで安定稼ぎ、数字が実力を語る",
@@ -3889,11 +4164,6 @@
 "放火魔",
 "縱火犯"
 ],
-"纸面分量：按战绩算，你或车队比开同船的普通路人给开局胜率多加几个点；负数是拖了后腿。只看战绩不看这局打得怎样，具体要打多少伤害看下面那行目标。": [
-"Paper weight: by stats, how many points you (or your div) add to the opening win chance over average players in the same ships; negative drags the team down. Stats only, not how this battle goes; see the goal line below for the damage it takes.",
-"紙上ウェイト：戦績から見て、自分やプラが同艦の平均的なプレイヤーより開幕勝率を何ポイント押し上げるか。マイナスは足を引っ張る側。この試合の動きは見ていません。必要なダメージは下の目標行を見てください。",
-"紙面分量：按戰績算，你或車隊比開同船的普通路人給開局勝率多加幾個點；負數是拖了後腿。只看戰績不看這局打得怎樣，具體要打多少傷害看下面那行目標。"
-],
 "经验": [
 "XP",
 "EXP",
@@ -3909,15 +4179,15 @@
 "勝敗",
 "結果"
 ],
-"结算后列出双方超常发挥的玩家，每边最多3人：伤害和裸经验合起来达到应有水平的1.5倍及以上。色块里的数就是倍数，船名下写敌我、玩家名、伤害和裸经验。": [
-"Top 3 standouts per side post-battle: combined DMG & Base XP ≥1.5× expected. Badge shows multiplier; below lists side, player, DMG, and Base XP.",
-"戦後、両軍の大活躍プレイヤーを各最大3名：与ダメ＋基本EXPが基準の1.5倍以上。バッジが倍率、艦名下に敵味方・プレイヤー名・与ダメ・基本EXP。",
-"結算後列出雙方超常發揮的玩家，每邊最多3人：傷害和基本經驗合起來達到應有水準的1.5倍以上。色塊裡的數就是倍數，船名下寫敵我、玩家名、傷害和基本經驗。"
+"结算后列出双方超常发挥的玩家，每边最多3人：伤害和裸经验合起来是自己平时的1.5倍及以上（隐藏战绩的跟同船普通玩家比）。色块里的数就是倍数，船名下写敌我、玩家名、伤害和裸经验。": [
+"Top 3 standouts per side post-battle: combined DMG & Base XP ≥1.5× their own usual (hidden profiles: an average player in the same ship). Badge shows multiplier; below lists side, player, DMG, and Base XP.",
+"戦後、両軍の大活躍プレイヤーを各最大3名：与ダメ＋基本EXPが普段の1.5倍以上（戦績非公開は同艦の平均と比較）。バッジが倍率、艦名下に敵味方・プレイヤー名・与ダメ・基本EXP。",
+"結算後列出雙方超常發揮的玩家，每邊最多3人：傷害和基本經驗合起來是自己平時的1.5倍以上（隱藏戰績的跟同船普通玩家比）。色塊裡的數就是倍數，船名下寫敵我、玩家名、傷害和基本經驗。"
 ],
-"结算后被标成战犯的玩家，每边最多3人：裸经验明显低于同水平、相近时间沉没的人通常拿到的数。这里一并列出伤害、裸经验和相对应有水平的倍数。": [
-"Players tagged Thrower post-battle (max 3 per side): Base XP well below peers sunk around the same time. Lists DMG, Base XP, and ratio to expected.",
-"戦後に戦犯判定されたプレイヤーを各最大3名：同時刻に沈んだ同格と比べて基本EXPが極端に低い場合。与ダメ・基本EXP・基準倍率を併記。",
-"結算後被標成戰犯的玩家，每邊最多3人：基本經驗明顯低於同水準、相近時間沉沒的人通常拿到的數。這裡一併列出傷害、基本經驗和相對應有水準的倍數。"
+"结算后被标成战犯的玩家，每边最多3人：裸经验明显低于同水平、相近时间沉没的人通常拿到的数。这里一并列出伤害、裸经验，色块里是自己平时的几倍（隐藏战绩的跟同船普通玩家比）。": [
+"Players tagged Thrower post-battle (max 3 per side): Base XP well below peers sunk around the same time. Lists DMG and Base XP; the badge is the multiple of their own usual (hidden profiles: an average player in the same ship).",
+"戦後に戦犯判定されたプレイヤーを各最大3名：同時刻に沈んだ同格と比べて基本EXPが極端に低い場合。与ダメ・基本EXPを併記、バッジは普段の何倍か（戦績非公開は同艦の平均と比較）。",
+"結算後被標成戰犯的玩家，每邊最多3人：基本經驗明顯低於同水準、相近時間沉沒的人通常拿到的數。這裡一併列出傷害、基本經驗，色塊裡是自己平時的幾倍（隱藏戰績的跟同船普通玩家比）。"
 ],
 "结算里没有本人": [
 "Player missing from post-battle results",
@@ -3989,10 +4259,10 @@
 "勝",
 "勝"
 ],
-"胜券在握": [
+"优势在我": [
 "Locked In",
 "勝ち確",
-"勝券在握"
+"優勢在我"
 ],
 "胜率": [
 "WR",
@@ -4169,20 +4439,20 @@
 "味方ガチャ爆死",
 "被制裁了"
 ],
-"被带赢": [
+"抱大腿": [
 "Carried",
 "タダ乗り",
-"被帶贏"
+"抱大腿"
 ],
 "被我方占领": [
 "taken by us",
 "を味方が占領",
 "被我方佔領"
 ],
-"被打穿": [
+"单舰重创": [
 "Solo'd",
 "単艦に抜かれ",
-"被打穿"
+"單艦重創"
 ],
 "被敌方占领": [
 "taken by enemy",
@@ -4233,26 +4503,6 @@
 "Goal {}",
 "目安 {}",
 "要打 {}"
-],
-"见{}局 {side}{pct}%": [
-"Seen {} · {side} {pct}%",
-"{}戦 · {side}{pct}%",
-"見{}場 {side}{pct}%"
-],
-"见{}局 前{pct}%": [
-"seen {} · top {pct}%",
-"{}戦 上位{pct}%",
-"見{}場 前{pct}%"
-],
-"见{}局 后{pct}%": [
-"seen {} · bottom {pct}%",
-"{}戦 下位{pct}%",
-"見{}場 後{pct}%"
-],
-"见过 {} 局 · 队内经验{side} {pct}%": [
-"Seen {} · Team XP {side} {pct}%",
-"{}戦遭遇 · チームEXP {side} {pct}%",
-"遇過 {} 場 · 隊內經驗{side} {pct}%"
 ],
 "观察表没存上": [
 "Failed to save seen table",
@@ -4444,20 +4694,20 @@
 "勝利。普段通りの一戦。",
 "贏了，正常發揮。"
 ],
-"赢了，躺赢。": [
+"赢了，全靠队友带。": [
 "Won, carried.",
 "勝利。キャリーされた。",
-"贏了，躺贏。"
+"贏了，全靠隊友帶。"
 ],
 "赢了，胜率曾跌到 {}，裸经验第 {rank} 硬扛回来。": [
 "Won after dropping to {} — carried back at #{rank} Base XP.",
 "勝利。勝率 {} の劣勢から基本EXP {rank}位で逆転キャリー。",
 "贏了，勝率曾跌到 {}，基本經驗第 {rank} 硬扛回來。"
 ],
-"赢了，裸经验排第 {rank}（倒数四名），躺赢。": [
+"赢了，裸经验排第 {rank}（倒数四名），全靠队友带。": [
 "Won, though #{rank} Base XP (bottom 4) — carried.",
 "勝利。基本EXP {rank}位（下位4名）のタダ乗り。",
-"贏了，基本經驗排第 {rank}（倒數四名），躺贏。"
+"贏了，基本經驗排第 {rank}（倒數四名），全靠隊友帶。"
 ],
 "赢了，队内经验打到第 {rank}。": [
 "Won, finishing #{rank} on team XP.",
@@ -4559,10 +4809,10 @@
 "天国枠が大半なのに海底まで沈んでしまった",
 "躺贏佔多數，結果我躺進海底"
 ],
-"躺赢局": [
+"暴毙躺赢": [
 "Free Ride",
 "観戦勝ち",
-"躺贏局"
+"蒸發躺贏"
 ],
 "躺赢局没少排，躺姿可能不对": [
 "Plenty of free rides, sank early",
@@ -4573,16 +4823,6 @@
 "Div",
 "プラ",
 "組隊"
-],
-"车队稳赢差 {}": [
-"Div needs {} for 75%",
-"分隊75%まであと {}",
-"車隊穩贏差 {}"
-],
-"车队纸面分量": [
-"Div Paper Weight",
-"分隊の紙上ウェイト",
-"車隊紙面分量"
 ],
 "车队组件": [
 "Div Part",
@@ -4638,6 +4878,16 @@
 "Lost with brutal {} opening MM Balance.",
 "敗北。開幕のマッチ運が {}。",
 "輸了，開局分房優劣才 {}。"
+],
+"输了，分房优劣 {}，队内经验第 {rank}（倒数 {bottom_n} 名）。": [
+"Lost with {} MM Balance, #{rank} on team XP (bottom {bottom_n}).",
+"敗北。マッチ運 {}、味方内EXP {rank}位（下位{bottom_n}名）。",
+"輸了，分房優劣 {}，隊內經驗第 {rank}（倒數 {bottom_n} 名）。"
+],
+"输了，分房优劣 {}，伤害 {}，不到同船平均一半。": [
+"Lost with {} MM Balance and {} damage, less than half the ship average.",
+"敗北。マッチ運 {}、与ダメ {} で同艦平均の半分未満。",
+"輸了，分房優劣 {}，傷害 {}，不到同船平均一半。"
 ],
 "输了，才 {life} 就白给了。": [
 "Lost, devstruck at {life}.",
@@ -4764,11 +5014,6 @@
 "直近戦績を保存できませんでした",
 "近期戰績沒存到"
 ],
-"还原": [
-"Expand",
-"戻す",
-"還原"
-],
 "还在读": [
 "loading",
 "読込中",
@@ -4853,11 +5098,6 @@
 "Battle DMG, Base XP (no win bonus), and sink time. Thrower checks compare against peers' usual sink time and XP at that minute.",
 "今戦与ダメ、基本EXP（勝利ボーナス除）、沈没時刻。戦犯判定では同格の普段の沈没時間・同時刻EXPと比較。",
 "這場傷害、基本經驗（不含勝方加成）和沉沒時間。判戰犯時會比同水準通常幾分鐘沉、同時間沉的一般經驗。"
-],
-"这局打完了。右边的字是真输赢，大字仍是开局预判，别当赛果。": [
-"Battle is over. The word on the right is the real outcome; the big % is still the Forecast, not the result.",
-"試合は終わりました。右の文字が実際の勝敗で、大きな%は開幕予測のまま、結果ではありません。",
-"這場打完了。右邊的字是真輸贏，大字仍是開局預判，別當賽果。"
 ],
 "这局打完了。大字是真输赢，百分比仍是开局预判，别当赛果。": [
 "Battle is over. Big label shows the real outcome; the % stays your Forecast.",
@@ -4994,15 +5234,10 @@
 "お散歩",
 "觀光局"
 ],
-"速崩局": [
+"梦幻开局": [
 "Collapsed",
 "序盤崩壊",
-"速崩局"
-],
-"都打出来了": [
-"all delivered",
-"全員活躍",
-"都打出來了"
+"夢幻開局"
 ],
 "重度逆风照样杀穿，今天你就是海王": [
 "Carved straight through heavy headwinds—unstoppable",
@@ -5094,15 +5329,10 @@
 "戦績隠し",
 "隱藏戰績"
 ],
-"隐藏战绩 · {s}": [
-"Hidden Stats · {s}",
-"戦績隠し · {s}",
-"隱藏戰績 · {s}"
-],
-"集火": [
-"Primary",
-"最優先目標",
-"集火"
+"敌方胜率支柱": [
+"Enemy Key Ships",
+"敵の勝率の要",
+"敵方勝率支柱"
 ],
 "青铜": [
 "Bronze",
@@ -5184,11 +5414,6 @@
 "順風は俺が押し、逆風は俺が支える",
 "順風跟我推，逆風有我扛"
 ],
-"预估 PR {}({}–{}) · 见过 {} 局 · 队内经验{side} {pct}%": [
-"Est. PR {}({}–{}) · Seen {} · Team XP {side} {pct}%",
-"推定PR {}({}–{}) · {}戦 · チームEXP {side} {pct}%",
-"預估 PR {}({}–{}) · 遇過 {} 場 · 隊內經驗{side} {pct}%"
-],
 "预判": [
 "Forecast",
 "開幕",
@@ -5209,10 +5434,10 @@
 "駆逐",
 "驅逐"
 ],
-"高伤白打": [
-"All Dmg No Win",
+"打白工": [
+"Empty Dmg",
 "無駄ダメ負け",
-"空刷傷害"
+"做白工"
 ],
 "高到低": [
 "high→low",
@@ -5294,15 +5519,15 @@
 "個人あと {}",
 "個人還要打 {}"
 ],
-"赢了，裸经验排第 {rank}（倒数两名），躺赢。": [
+"赢了，裸经验排第 {rank}（倒数两名），全靠队友带。": [
 "Won, though #{rank} Base XP (bottom 2) — carried.",
 "勝利。基本EXP {rank}位（下位2名）のタダ乗り。",
-"贏了，基本經驗排第 {rank}（倒數兩名），躺贏。"
+"贏了，基本經驗排第 {rank}（倒數兩名），全靠隊友帶。"
 ],
-"赢了，裸经验排第 {rank}（倒数 {n} 名），躺赢。": [
+"赢了，裸经验排第 {rank}（倒数 {n} 名），全靠队友带。": [
 "Won, though #{rank} Base XP (bottom {n}) — carried.",
 "勝利。基本EXP {rank}位（下位{n}名）のタダ乗り。",
-"贏了，基本經驗排第 {rank}（倒數 {n} 名），躺贏。"
+"贏了，基本經驗排第 {rank}（倒數 {n} 名），全靠隊友帶。"
 ],
 "输了，队内经验排第 {rank}，掉到倒数两名了。": [
 "Lost, finishing #{rank} on team XP (bottom 2).",
@@ -5499,130 +5724,65 @@
 "マッチ {}",
 "開局分房 {}"
 ],
-"开局分房拆解": [
-"Opening MM breakdown",
-"序盤マッチ内訳",
-"開局分房拆解"
+"开局胜率拆解": [
+"Opening WR breakdown",
+"開幕勝率の内訳",
+"開局勝率拆解"
 ],
-"{} · 分房 {}": [
-"{} · MM {}",
-"{} · マッチ {}",
-"{} · 分房 {}"
+"从50%算起": [
+"From 50%",
+"50%から",
+"從50%算起"
 ],
-"路人 {}% → 含你 {}%（{} {}）": [
-"Randoms {}% → With you {}% ({} {})",
-"野良 {}% → 自分込 {}%（{} {}）",
-"路人 {}% → 含你 {}%（{} {}）"
+"均分 {} vs {}": [
+"Avg {} vs {}",
+"平均 {} vs {}",
+"均分 {} vs {}"
 ],
-"本人": [
-"Solo",
-"ソロ",
-"本人"
+"船只、等级、组队、地图": [
+"Ships, tiers, divs, map",
+"艦、Tier、分隊、マップ",
+"船艦、等級、組隊、地圖"
 ],
-"车队对位": [
-"Divisions",
-"分艦隊",
-"分艦隊對位"
+"敌方最强": [
+"Best enemies",
+"敵の最強",
+"敵方最強"
 ],
-"关键舰种": [
-"Key class",
-"主要艦種",
-"關鍵艦種"
+"我方最弱": [
+"Weakest allies",
+"味方の最弱",
+"我方最弱"
 ],
-"路人成色": [
-"Randoms",
-"野良の質",
-"路人成色"
+"把两边同舰种的人互换重算，看胜率变多少。每项是比50%多或少几个点，加起来就是开局胜率，含你和车队。其他是换人也不变的部分。2:00后隐藏。": [
+"Swaps both sides' players class by class and reruns the odds. Each figure is points above or below 50%; together they make the opening WR, you and your div included. Other is what stays the same after swapping. Hides at 2:00.",
+"同じ艦種の敵味方を入れ替えて勝率を計算し直し、どれだけ動くかを見ます。各数字は50%からの増減で、合計が開幕勝率です（自分と分隊を含む）。「その他」は入れ替えても変わらない分です。2:00に消えます。",
+"把兩邊同艦種的人互換重算，看勝率變多少。每項是比50%多或少幾個點，加起來就是開局勝率，含你和車隊。其他是換人也不變的部分。2:00後隱藏。"
 ],
-"说明": [
-"Note",
-"補足",
-"說明"
+"实力分 {}，底色按它分档。刻度和 PR 一样，但不是 PR：看账号和这艘船的历史战绩，不看击杀。": [
+"Strength {}, which sets the tint. On the PR scale but not a PR: his record on the account and in this ship, kills left out.",
+"実力スコア {}。色はこれで決まります。目盛りは PR と同じですが PR ではなく、通算とこの艦の戦績から出し、撃沈は含みません。",
+"實力分 {}，底色按它分檔。刻度和 PR 一樣，但不是 PR：看帳號和這艘船的歷史戰績，不看擊殺。"
 ],
-"无路人车队": [
-"No random div",
-"野良分艦隊なし",
-"無路人分艦隊"
+"历史实力在最高一档（深紫）：账号和这艘船的战绩都算在内，账号满300场才标。比大佬更猛，在敌方重点盯防，在我方多半能带飞。": [
+"Past strength in the top band (deep purple), from both the account and this ship; only marked from 300 Randoms up. Stronger than Unicum: watch him first on the enemy team, follow his lead on yours.",
+"過去の実力が最上位（濃紫）。通算とこの艦の戦績の両方で判定し、ランダム戦300戦以上の人だけに付きます。ユニカム超えの実力で、敵なら最優先で警戒、味方なら頼りになります。",
+"歷史實力在最高一檔（深紫）：帳號和這艘船的戰績都算在內，帳號滿300場才標。比紫表更猛，在敵方重點盯防，在我方多半能帶飛。"
 ],
-"无车队": [
-"No div",
-"分艦隊なし",
-"無分艦隊"
+"历史实力在第二高一档（紫）：账号和这艘船的战绩都算在内，账号满300场才标。在敌方优先盯防集火，在我方值得配合。": [
+"Past strength in the second-highest band (purple), from both the account and this ship; only marked from 300 Randoms up. Track and focus him on the enemy team, play with him on yours.",
+"過去の実力が上から2番目の段階（紫）。通算とこの艦の戦績の両方で判定し、ランダム戦300戦以上の人だけに付きます。敵なら優先して警戒・集中砲火、味方なら連携したい相手。",
+"歷史實力在第二高一檔（紫）：帳號和這艘船的戰績都算在內，帳號滿300場才標。在敵方優先盯防集火，在我方值得配合。"
 ],
-"我方 {} vs 敌方 {}": [
-"Allies {} vs Enemies {}",
-"味方 {} vs 敵 {}",
-"我方 {} vs 敵方 {}"
+"历史实力在最低一档（红）：账号和这艘船的战绩都算在内，账号满300场、不是新手才标。只说明以往成绩很低，不代表这局一定打不好。": [
+"Past strength in the lowest band (red), from both the account and this ship; only marked from 300 Randoms up and never on a rookie. It tells how he did so far, not how this battle will go.",
+"過去の実力が最も低い段階（赤）。通算とこの艦の戦績の両方で判定し、ランダム戦300戦以上で初心者でない人だけに付きます。これまでの成績がかなり低めというだけで、今戦の出来を決めつけるものではありません。",
+"歷史實力在最低一檔（紅）：帳號和這艘船的戰績都算在內，帳號滿300場、不是新手才標。只說明以往成績很低，不代表這場一定打不好。"
 ],
-"敌方 {}（分量 {}）": [
-"Enemies {} (pull {})",
-"敵 {}（影響 {}）",
-"敵方 {}（分量 {}）"
-],
-"我方路人 {}（分量 {}）": [
-"Ally randoms {} (pull {})",
-"味方野良 {}（影響 {}）",
-"我方路人 {}（分量 {}）"
-],
-"分量 {}": [
-"Pull {}",
-"影響 {}",
-"分量 {}"
-],
-"我方{}均分 {} vs 敌方 {}": [
-"Ally {} avg {} vs Enemy {}",
-"味方{}平均 {} vs 敵 {}",
-"我方{}均分 {} vs 敵方 {}"
-],
-"均分 {}": [
-"Avg {}",
-"平均 {}",
-"均分 {}"
-],
-"{}路人模型分量差较大": [
-"Large {} random pull gap",
-"{}の野良影響差が大",
-"{}路人模型分量差較大"
-],
-"{}短板·{}大佬": [
-"{} weak · {} unicum",
-"{}下振れ·{}上位",
-"{}短板·{}大佬"
-],
-"{}短板·{}大佬·{}脚本": [
-"{} weak · {} unicum · {} bot",
-"{}下振れ·{}上位·{}BOT",
-"{}短板·{}大佬·{}腳本"
-],
-"明显占优": [
-"Clear edge",
-"明確に有利",
-"明顯占優"
-],
-"占优": [
-"Edge",
-"有利",
-"占優"
-],
-"偏弱": [
-"Weaker",
-"やや不利",
-"偏弱"
-],
-"明显被压": [
-"Outmatched",
-"明確に不利",
-"明顯被壓"
-],
-"路人纸面接近，差距主要来自舰船强弱或隐性特征": [
-"Random player stats look even; the gap comes mainly from ship strength or hidden traits.",
-"野良の戦績は拮抗しており、差は主に艦艇性能や隠し要素によります。",
-"路人紙面接近，差距主要來自艦船強弱或隱性特徵。"
-],
-"把你和你的车队排除后，拆解开局分房失衡的主要来源（路人车队、关键舰种、路人成色）。2:00切实时胜率后自动隐藏。": [
-"Excludes you and your division to show what drives opening MM imbalance (random divisions, key class, randoms quality). Hides once live chance starts at 2:00.",
-"自分と分艦隊を除いた状態で、序盤マッチ偏りの主な要因（野良分艦隊・主要艦種・野良の質）を分解します。2:00でリアルタイム勝率に切り替わると自動で非表示になります。",
-"把你和你的分艦隊排除後，拆解開局分房失衡的主要來源（路人分艦隊、關鍵艦種、路人成色）。2:00切即時勝率後自動隱藏。"
+"顶尖": [
+"Super",
+"スパユニ",
+"頂尖"
 ],
 "估算": [
 "Est.",
@@ -5634,24 +5794,724 @@
 "推定ダメ",
 "即時估算"
 ],
-"基于实时战场观测估算的累计伤害，仅作参考，不替代实测伤害或计入战犯/评分。": [
-"Estimated cumulative damage from live battle observations; for reference only, never replaces exact damage or enters blame/rating.",
-"リアルタイム観測に基づく累計ダメージの推定値。参考用であり、実測値や評価・戦犯判定には入りません。",
-"基於即時戰場觀測估算的累計傷害，僅供參考，不替代實測傷害或計入戰犯/評分。"
+"导出诊断日志": [
+"Export Diagnostic Log",
+"診断ログを書き出す",
+"匯出診斷日誌"
 ],
-"开源版（旧模型）": [
-"Open-source (legacy)",
-"オープンソース版（旧モデル）",
-"開源版（舊模型）"
+"存成一个 txt ›": [
+"Save as txt ›",
+"txt に保存 ›",
+"存成一個 txt ›"
 ],
-"新版胜率模型": [
-"New win-rate model",
-"新版勝率モデル",
-"新版勝率模型"
+"已导出": [
+"Exported",
+"書き出しました",
+"已匯出"
 ],
-"默认开启，实时与开局胜率使用新版联合模型；关闭后切回旧版胜率模型，实时伤害估算仍使用新版。即时生效，无需重启后台。": [
-"On by default: uses the new joint model for opening and live win odds. Turn off to switch back to the legacy win-rate model; live damage estimates still use the new model. Takes effect immediately.",
-"デフォルトON：開幕・リアルタイム勝率に新版モデルを使用。OFFで旧版勝率モデルに戻せます（リアルタイム推定ダメージは新版のまま）。再起動不要で即反映。",
-"預設開啟，即時與開局勝率使用新版聯合模型；關閉後切回舊版勝率模型，即時傷害估算仍使用新版。即時生效，無需重啟後台。"
+"没导出成：还没有日志": [
+"Not exported: no log yet",
+"書き出せません：ログがまだありません",
+"沒匯出成：還沒有日誌"
+],
+"没导出成：已有同名文件，换个名字": [
+"Not exported: that file already exists, pick another name",
+"書き出せません：同名のファイルがあります。別の名前にしてください",
+"沒匯出成：已有同名檔案，換個名字"
+],
+"没导出成：写不进去，换个文件夹": [
+"Not exported: cannot write there, pick another folder",
+"書き出せません：書き込めないため、別のフォルダーを選んでください",
+"沒匯出成：寫不進去，換個資料夾"
+],
+"海猴通鉴日志": [
+"PotatoRadar-log",
+"PotatoRadar-log",
+"海猴通鑑日誌"
+],
+"诊断日志 (*.txt)": [
+"Diagnostic log (*.txt)",
+"診断ログ (*.txt)",
+"診斷日誌 (*.txt)"
+],
+"点一下把程序日志存成一个文本文件，报问题时发给作者。Windows 用户名会隐去，玩家名会保留。": [
+"Saves the program log as a text file to send to the author with a report. Your Windows user name is hidden; player names are kept.",
+"プログラムのログをテキストで保存します。不具合の報告時に作者へ送ってください。Windows のユーザー名は伏せられ、プレイヤー名は残ります。",
+"點一下把程式日誌存成一個文字檔，回報問題時傳給作者。Windows 使用者名稱會隱去，玩家名會保留。"
+],
+"不算你": [
+"Without you",
+"自分抜き",
+"不算你"
+],
+"不算车队": [
+"Without your div",
+"分隊抜き",
+"不算車隊"
+],
+"个人和隐藏战绩修正": [
+"Personal & hidden adj.",
+"個人・非公開補正",
+"個人和隱藏戰績修正"
+],
+"你来开": [
+"You",
+"自分",
+"你來開"
+],
+"其他修正": [
+"Other adj.",
+"その他の補正",
+"其他修正"
+],
+"军团战不看战绩，现在 {}%": [
+"Clan battle, stats ignored: {}% now",
+"クラン戦は戦績を見ません：現在{}%",
+"軍團戰不看戰績，現在 {}%"
+],
+"剩船": [
+"Ships left",
+"残存艦",
+"剩船"
+],
+"加上你": [
+"You add",
+"自分の分",
+"加上你"
+],
+"加上车队": [
+"Your div adds",
+"分隊の分",
+"加上車隊"
+],
+"取整": [
+"Rounded",
+"四捨五入",
+"取整"
+],
+"只看战绩，不看这局打得怎样": [
+"Stats only, not this battle",
+"戦績だけの計算。今の活躍は含みません",
+"只看戰績，不看這場打得怎樣"
+],
+"合计": [
+"Total",
+"合計",
+"合計"
+],
+"完成": [
+"Done",
+"達成",
+"完成"
+],
+"左我方右敌方，胜率主要看这几样": [
+"Us : them. These mainly set the odds",
+"左が味方、右が敵。勝率は主にこの数字",
+"左我方右敵方，勝率主要看這幾樣"
+],
+"已打": [
+"Dealt",
+"与ダメージ",
+"已打"
+],
+"平均血量": [
+"Avg HP",
+"平均HP",
+"平均血量"
+],
+"开局算的，打起来不变": [
+"Set at the start, fixed all battle",
+"開幕時の値。試合中は変わりません",
+"開局算的，打起來不變"
+],
+"开局预判 {}%": [
+"Forecast {}%",
+"開幕予測{}%",
+"開局預判 {}%"
+],
+"开局预判 {}%，不是赛果": [
+"Forecast {}%, not the result",
+"開幕予測{}%、結果ではない",
+"開局預判 {}%，不是賽果"
+],
+"开局预判 {}%，现在 {}%（{}）": [
+"Forecast {}%, now {}% ({})",
+"開幕予測{}%、現在{}%（{}）",
+"開局預判 {}%，現在 {}%（{}）"
+],
+"开局预判 {}%，现在一样": [
+"Forecast {}%, same now",
+"開幕予測{}%、今も同じ",
+"開局預判 {}%，現在一樣"
+],
+"打完了，最后算到 {}%": [
+"Battle over, last estimate {}%",
+"試合終了、最後の推定は{}%",
+"打完了，最後算到 {}%"
+],
+"把你们换成同船的普通车队算胜率": [
+"Odds with an average div",
+"分隊を同艦の平均的な分隊に替えた勝率",
+"把你們換成同船的普通車隊算勝率"
+],
+"把你换成同船路人算胜率": [
+"Odds with an average player",
+"自分を同艦の野良に替えた勝率",
+"把你換成同船路人算勝率"
+],
+"按两边的船和战绩估的": [
+"From both teams' ships and stats",
+"両軍の艦と戦績からの予測",
+"按兩邊的船和戰績估的"
+],
+"胜率贡献：按战绩算，你给胜率加几个点": [
+"WR Impact: points your stats add",
+"勝率貢献：戦績上、自分が足す分",
+"勝率貢獻：按戰績算，你給勝率加幾個點"
+],
+"胜率贡献：按战绩算，车队给胜率加几个点": [
+"WR Impact: points your div adds",
+"勝率貢献：戦績上、分隊が足す分",
+"勝率貢獻：按戰績算，車隊給勝率加幾個點"
+],
+"换成同船路人": [
+"Avg. player",
+"同艦の野良",
+"換成同船路人"
+],
+"换成普通车队": [
+"Avg. div",
+"平均的な分隊",
+"換成普通車隊"
+],
+"点数": [
+"Points",
+"ポイント",
+"點數"
+],
+"现在 {}%": [
+"Now {}%",
+"現在{}%",
+"現在 {}%"
+],
+"相差": [
+"Gap",
+"差",
+"相差"
+],
+"补上要打": [
+"Damage needed",
+"必要ダメージ",
+"補上要打"
+],
+"车队来开": [
+"Your div",
+"分隊",
+"車隊來開"
+],
+"胜率解读": [
+"WR Breakdown",
+"勝率の内訳",
+"勝率解讀"
+],
+"详情": [
+"Details",
+"詳細",
+"詳情"
+],
+"净变化": [
+"net",
+"合計",
+"淨變化"
+],
+"等待战况": [
+"Waiting for action",
+"戦況待ち",
+"等待戰況"
+],
+"刚才": [
+"Just now",
+"直前",
+"剛才"
+],
+"当前": [
+"Now",
+"現在",
+"目前"
+],
+"余波": [
+"Aftermath",
+"余波",
+"餘波"
+],
+"最近": [
+"Recent",
+"最近",
+"最近"
+],
+"来源": [
+"Sources",
+"内訳元",
+"來源"
+],
+"截至": [
+"As of",
+"時点",
+"截至"
+],
+"50 加上这些等于": [
+"50 plus these is",
+"50 にこれらを足すと",
+"50 加上這些等於"
+],
+"受到攻击": [
+"Under fire",
+"被弾中",
+"遭到攻擊"
+],
+"{}条船同时打：{}": [
+"{} ships on it: {}",
+"{}隻が同時攻撃：{}",
+"{}艘船同時打：{}"
+],
+"、": [
+", ",
+"、",
+"、"
+],
+"左路": [
+"Left",
+"左翼",
+"左路"
+],
+"中路": [
+"Mid",
+"中央",
+"中路"
+],
+"右路": [
+"Right",
+"右翼",
+"右路"
+],
+"位置不明": [
+"Position unknown",
+"位置不明",
+"位置不明"
+],
+"中途回过血": [
+"healed on the way",
+"途中で回復",
+"中途回過血"
+],
+"A点": [
+"Cap A",
+"A地点",
+"A點"
+],
+"B点": [
+"Cap B",
+"B地点",
+"B點"
+],
+"C点": [
+"Cap C",
+"C地点",
+"C點"
+],
+"D点": [
+"Cap D",
+"D地点",
+"D點"
+],
+"E点": [
+"Cap E",
+"E地点",
+"E點"
+],
+"A点内": [
+"inside A",
+"A内",
+"A點內"
+],
+"B点内": [
+"inside B",
+"B内",
+"B點內"
+],
+"C点内": [
+"inside C",
+"C内",
+"C點內"
+],
+"D点内": [
+"inside D",
+"D内",
+"D點內"
+],
+"E点内": [
+"inside E",
+"E内",
+"E點內"
+],
+"我方在占": [
+"We are capping",
+"味方が占領中",
+"我方在佔"
+],
+"敌方在占": [
+"Enemy capping",
+"敵が占領中",
+"敵方在佔"
+],
+"我方控制": [
+"Ours",
+"味方の支配",
+"我方控制"
+],
+"敌方控制": [
+"Theirs",
+"敵の支配",
+"敵方控制"
+],
+"原属我方": [
+"was ours",
+"元は味方",
+"原屬我方"
+],
+"原属敌方": [
+"was theirs",
+"元は敵",
+"原屬敵方"
+],
+"原本中立": [
+"was neutral",
+"元は中立",
+"原本中立"
+],
+"占领途中已提前加分，占下后回落": [
+"already counted while capping, eases once taken",
+"占領中に加算済み、確保後に少し戻る",
+"佔領途中已提前加分，佔下後回落"
+],
+"占领途中已提前扣分，占下后回升": [
+"already counted while capping, recovers once taken",
+"占領中に減算済み、確保後に少し戻る",
+"佔領途中已提前扣分，佔下後回升"
+],
+"占领退到": [
+"Cap back to",
+"占領が後退",
+"佔領退到"
+],
+"占领进度": [
+"Capping",
+"占領",
+"佔領進度"
+],
+"占点读数": [
+"Cap reading",
+"占領の読み",
+"佔點讀數"
+],
+"第一次看到血量": [
+"HP first seen",
+"HP初確認",
+"第一次看到血量"
+],
+"交火变化": [
+"Gunfire",
+"交戦の変化",
+"交火變化"
+],
+"其他船": [
+"Other ships",
+"その他の艦",
+"其他船"
+],
+"血量与交火": [
+"HP and gunfire",
+"HPと交戦",
+"血量與交火"
+],
+"比分": [
+"Score",
+"点数",
+"比分"
+],
+"比分与占点": [
+"Score and caps",
+"点数と占領",
+"比分與佔點"
+],
+"位置与视野": [
+"Positions and vision",
+"位置と視界",
+"位置與視野"
+],
+"发现": [
+"Spotted",
+"発見",
+"發現"
+],
+"其他信号": [
+"Other signals",
+"その他の信号",
+"其他訊號"
+],
+"时间与先前战况": [
+"Time and earlier events",
+"時間とこれまでの戦況",
+"時間與先前戰況"
+],
+"显示平滑": [
+"Display smoothing",
+"表示の平滑化",
+"顯示平滑"
+],
+"舰况与交火": [
+"Ships and gunfire",
+"艦の状態と交戦",
+"艦況與交火"
+],
+"其余局面": [
+"Rest of the board",
+"その他の局面",
+"其餘局面"
+],
+"综合局势": [
+"Overall picture",
+"総合的な形勢",
+"綜合局勢"
+],
+"双方战绩": [
+"Player records",
+"両軍の戦績",
+"雙方戰績"
+],
+"其余开局因素": [
+"Other opening factors",
+"その他の開幕要因",
+"其餘開局因素"
+],
+"之前的战况": [
+"Earlier events",
+"これまでの戦況",
+"之前的戰況"
+],
+"同时": [
+"Also now",
+"同時",
+"同時"
+],
+"追踪中": [
+"Tracking",
+"追跡中",
+"追蹤中"
+],
+"现在": [
+"now",
+"現在",
+"現在"
+],
+"近 5 分钟没事": [
+"Quiet for 5 min",
+"直近5分は動きなし",
+"近 5 分鐘沒事"
+],
+"还没有明显变化": [
+"No clear change yet",
+"まだ大きな変化なし",
+"還沒有明顯變化"
+],
+"计算中": [
+"Working it out",
+"計算中",
+"計算中"
+],
+"过去的事还在影响多少。逐条单独算，不能相加": [
+"What past events still do. Each worked out alone: they do not add up",
+"過去の出来事が今も与える影響。個別に計算、合計は不可",
+"過去的事還在影響多少。逐條單獨算，不能相加"
+],
+"近 5 分钟的重要提醒，新的在上": [
+"Key events of the last 5 min, newest first",
+"直近5分の重要な動き（新しい順）",
+"近 5 分鐘的重要提醒，新的在上"
+],
+"没有单一主因": [
+"No single main cause",
+"単独の主因なし",
+"沒有單一主因"
+],
+"其余小项": [
+"Small items",
+"その他の小項目",
+"其餘小項"
+],
+"其余 {} 条船": [
+"Other {} ships",
+"残り{}隻",
+"其餘 {} 艘船"
+],
+"次序误差": [
+"order error",
+"順序誤差",
+"次序誤差"
+],
+"屏幕上的胜率为什么是这样、刚才为什么动。数字是对我方胜率的影响，单位百分点。点一条船或一个占领点就一直盯着它，再点取消。右边勾掉就不算也不显示。": [
+"Why the WR on screen is what it is and why it just moved. Figures are points of our WR. Click a ship or a cap to keep tracking it, click again to stop. Untick at the right to turn it off entirely.",
+"画面の勝率がなぜこの値か、直前になぜ動いたか。数字は味方勝率への影響（ポイント）。艦や占領地点をクリックすると追跡、もう一度で解除。右のチェックを外すと計算も表示もしません。",
+"畫面上的勝率為什麼是這樣、剛才為什麼動。數字是對我方勝率的影響，單位百分點。點一艘船或一個佔領點就一直盯著它，再點取消。右邊勾掉就不算也不顯示。"
+],
+"最近一次明显变化拆开看：哪些推高，哪些拉低，加起来就是净变化。": [
+"The last clear change taken apart: what pushed it up, what pulled it down. Together they are the net change.",
+"直近の大きな変化の内訳：上げた要因と下げた要因。合計が変化量です。",
+"最近一次明顯變化拆開看：哪些推高，哪些拉低，加起來就是淨變化。"
+],
+"胜率现在靠什么撑着。50加上这些项就是屏幕上的胜率，约半分钟更新一次。": [
+"What the WR rests on now. 50 plus these is the WR on screen; updated about every half minute.",
+"今の勝率を支えている要素。50にこれらを足すと画面の勝率。約30秒ごとに更新。",
+"勝率現在靠什麼撐著。50加上這些項就是畫面上的勝率，約半分鐘更新一次。"
+],
+"已经过去的沉船和易手现在还剩多少影响。每条单独算，彼此重叠，不能相加。": [
+"How much past sinkings and cap flips still matter. Each is worked out alone and they overlap, so do not add them up.",
+"過去の沈没や占領変化が今も残す影響。個別に計算し重なりがあるため、合計はできません。",
+"已經過去的沉船和易手現在還剩多少影響。每條單獨算，彼此重疊，不能相加。"
+],
+"近5分钟的沉船、易手、开始占点、血量骤降和多船围打。收起时那三行里退下去的也在这里。": [
+"Sinkings, cap flips, new caps, sudden HP drops and focus fire of the last 5 minutes, including those gone from the three lines shown while Details is collapsed.",
+"直近5分の沈没、占領変化、占領開始、HP急減、集中砲火。折りたたみ時の3行から消えたものもここに残ります。",
+"近5分鐘的沉船、易手、開始佔點、血量驟降和多船圍打。收起時那三行裡退下去的也在這裡。"
+],
+"双方每个人的战绩各把胜率推高或拉低多少。打开时每半分钟算一次。": [
+"How far each player's record pushes the WR up or down. Worked out every half minute while open.",
+"各プレイヤーの戦績が勝率をどれだけ上下させているか。開いている間は30秒ごとに計算。",
+"雙方每個人的戰績各把勝率推高或拉低多少。打開時每半分鐘算一次。"
+],
+"开局阵容": [
+"Opening line-ups",
+"開幕の編成",
+"開局陣容"
+],
+"缺开局数据，拆不到船": [
+"Opening missed: not told by ship",
+"開幕データなし：艦別に分けられません",
+"缺開局資料，拆不到船"
+],
+"隐藏战绩估计": [
+"Hidden records, estimated",
+"非公開戦績の推定",
+"隱藏戰績估計"
+],
+"其余 {} 项": [
+"Other {} items",
+"残り{}項目",
+"其餘 {} 項"
+],
+"我的胜率贡献": [
+"My WR Impact",
+"自分の勝率貢献",
+"我的勝率貢獻"
+],
+"分房和胜率贡献按开局阵容基准算": [
+"MM and WR Impact are figured on the opening lineups",
+"マッチ運と勝率貢献は開幕の編成を基準に計算",
+"分房和勝率貢獻按開局陣容基準算"
+],
+"车队胜率贡献": [
+"Div WR Impact",
+"分隊の勝率貢献",
+"車隊勝率貢獻"
+],
+"双方前{}都打到了平时的八成半": [
+"Top {} on both sides all hit 85% of usual",
+"両軍の上位{}人は全員普段の85%以上",
+"雙方前{}都打到平時的八成半"
+],
+"我方前{}都打到了平时的八成半，{}": [
+"Our top {} all hit 85% of usual; {}",
+"味方上位{}人は全員普段の85%以上、{}",
+"我方前{}都打到平時的八成半，{}"
+],
+"我方前{}有{}人打到平时的八成半，{}": [
+"Of our top {}, {} hit 85% of usual; {}",
+"味方上位{}人は{}人が普段の85%以上、{}",
+"我方前{}有{}人打到平時的八成半，{}"
+],
+"我方前{}没人打到平时的八成半，{}": [
+"None of our top {} hit 85% of usual; {}",
+"味方上位{}人に普段の85%以上なし、{}",
+"我方前{}沒人打到平時的八成半，{}"
+],
+"敌方前{}都到了": [
+"enemy top {} all did",
+"敵上位{}人は全員到達",
+"敵方前{}都到了"
+],
+"敌方前{}有{}人做到": [
+"of the enemy top {}, {} did",
+"敵上位{}人は{}人到達",
+"敵方前{}有{}人做到"
+],
+"敌方前{}没人做到": [
+"none of the enemy top {} did",
+"敵上位{}人は到達なし",
+"敵方前{}沒人做到"
+],
+"你这把只打出了平时的 {:.0}%": [
+"You hit only {:.0}% of usual",
+"自分は普段の {:.0}% 止まり",
+"你這把只打出平時的 {:.0}%"
+],
+"我方{}这把只打出了平时的 {:.0}%": [
+"Our {} hit only {:.0}% of usual",
+"味方 {} は普段の {:.0}% 止まり",
+"我方{}這把只打出平時的 {:.0}%"
+],
+"对面{}这把只打出了平时的 {:.0}%": [
+"Enemy {} hit only {:.0}% of usual",
+"敵 {} は普段の {:.0}% 止まり",
+"對面{}這把只打出平時的 {:.0}%"
+],
+"作者回信": [
+"Author Replies",
+"開発者からの返信",
+"作者回信"
+],
+"作者回信 ›": [
+"Replies ›",
+"返信 ›",
+"作者回信 ›"
+],
+"你的反馈": [
+"Your feedback",
+"あなたのフィードバック",
+"你的意見"
+],
+"已修订": [
+"Updated",
+"更新済み",
+"已修訂"
+],
+"新": [
+"NEW",
+"新着",
+"新"
+],
+"暂时还没有作者回信": [
+"No replies from the author yet.",
+"まだ開発者からの返信はありません。",
+"暫時還沒有作者回信"
+],
+"收到作者的反馈回信，点开查看。": [
+"You have an unread reply to your feedback. Click to read.",
+"フィードバックへの返信が届いています。クリックして確認。",
+"收到作者的回饋回信，點開查看。"
+],
+"查看作者对历史反馈的回信。": [
+"View past replies from the author to your feedback.",
+"過去のフィードバックへの返信を表示します。",
+"查看作者對過去回饋的回信。"
 ]
 }

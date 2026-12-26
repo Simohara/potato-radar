@@ -1,5 +1,6 @@
 //! out the numbers, radar_core::live::LiveModel; what it tells is written to the log here).
 use anyhow::{bail, Context, Result};
+use crate::damage;
 use radar_core::plan_a::{self, personal, seat};
 use radar_core::seal::{self, ClosingStake, Origin, Stake, Stakes};
 use radar_core::{arena, battle, expected, fetch, live, win};
@@ -41,6 +42,9 @@ pub(crate) struct LiveFeed {
     research_events: Option<Vec<serde_json::Value>>,
     frames: usize,
     joint: Option<crate::joint::JointRunner>,
+    /// What everybody has dealt so far, for the window alone: random battles and operations of WG's client.
+    damage: Option<damage::live::Live>,
+    opening: crate::opening::Job,
     stake_buf: Vec<u8>,
 }
 
@@ -62,6 +66,7 @@ pub(crate) struct PlanFeed {
     mode: plan_a::Mode,
     session: seat::Session,
     personal: Option<(PathBuf, Option<i64>)>,
+    hidden: Option<bool>,
 }
 
 // One extra slot distinguishes an exactly full trace from a dropped event.
@@ -153,7 +158,7 @@ impl LiveFeed {
         let plan = plan.and_then(|(plans, session, personal)| {
             model.plan(plans.mode, personal.is_some()).then(|| {
                 model.plan_view(seat::plan_view(view, &session));
-                PlanFeed { mode: plans.mode, session, personal: personal.map(|d| (d, None)) }
+                PlanFeed { mode: plans.mode, session, personal: personal.map(|d| (d, None)), hidden: personal::source(view) }
             })
         });
         let mut dec = live::Decoder::new_shared(defs);
@@ -161,35 +166,82 @@ impl LiveFeed {
         let mut follower = live::Follower::new(dec);
         // a followed temp file has Lesta's numbers; bytes handed over come from `replay::read`, which has renumbered them
         follower.lesta = stream.is_some() && arena.client_version_from_xml.as_deref().is_some_and(live::lesta::is_client);
-        Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower, file, read: 0, buf: Vec::new(), plan, stakes, places, one_sided, research_events: None, frames: 0, joint: None, stake_buf: Vec::new() })
+        Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower, file, read: 0, buf: Vec::new(), plan, stakes, places, one_sided, research_events: None, frames: 0, joint: None, damage: None, opening: Default::default(), stake_buf: Vec::new() })
     }
 
-    pub(crate) fn enable_joint(&mut self, cfg: crate::joint::JointConfig) {
+    /// Before the first byte.
+    pub(crate) fn enable_joint(&mut self, cfg: crate::joint::JointConfig, arena: &arena::Arena) {
         self.follower.decoder.enable_research();
-        self.joint = Some(crate::joint::JointRunner::new(cfg));
+        // its tables know WG's ships and shells
+        self.damage = damage::live::Live::new(arena.match_group.as_deref(), damage::live::strategy_from_env()).filter(|_| !self.follower.lesta);
+        if self.damage.is_some() {
+            self.follower.decoder.enable_ledger();
+        }
+        self.joint = Some(crate::joint::JointRunner::new(cfg).of(arena));
     }
 
     pub(crate) fn advance_joint(&mut self, base_line: &serde_json::Value, catalog: &radar_core::ships::Catalog, capture: &crate::capture::Capture, view: &battle::BattleView) -> bool {
         let Some(runner) = &mut self.joint else { return false };
-        runner.on_frame(base_line, &self.follower.decoder, catalog, capture, view)
+        let mut changed = runner.on_frame(base_line, &self.follower.decoder, catalog, capture, view);
+        if let Some(plan) = &self.plan {
+            // the roster tells the divisions, every revision of the inputs may bring records
+            let inputs = capture.data["inputs"].as_array().map_or(0, Vec::len);
+            let key = (runner.lead().is_some(), inputs, self.divisions.values().filter(|d| **d).count(), base_line["live"]["stage"] == 0);
+            self.opening.step(&base_line["live"], &self.follower.decoder, key, || crate::opening::Ask {
+                mode: plan.mode,
+                view: seat::plan_view(&win::alike(view), &plan.session),
+                lead: runner.lead().cloned(),
+            });
+            changed |= runner.show_parts(self.opening.done.as_ref());
+        }
+        if let Some(live) = &mut self.damage {
+            live.tick(&mut self.follower.decoder, self.follower.clock.into(), runner.d19());
+        }
+        self.show_damage() | changed
+    }
+
+    /// Estimates that have come since the last look.
+    fn show_damage(&mut self) -> bool {
+        let answer = self.damage.as_mut().and_then(damage::live::Live::latest);
+        self.joint.as_mut().zip(answer).is_some_and(|(runner, answer)| runner.show_damage(answer, false))
+    }
+
+    /// Nothing new from the game this time round.
+    pub(crate) fn idle_joint(&mut self) -> bool {
+        self.joint.as_mut().is_some_and(crate::joint::JointRunner::idle) | self.show_damage()
+    }
+
+    /// 胜率解读 as the window has it (`Served::explain`), and what it has come to since.
+    pub(crate) fn explain(&mut self, level: u8) -> bool {
+        self.joint.as_mut().is_some_and(|j| j.explain(level))
     }
 
     pub(crate) fn finish_joint(&mut self) -> bool {
         let Some(runner) = &mut self.joint else { return false };
-        runner.finish()
+        let d19 = runner.d19().cloned();
+        let changed = runner.finish();
+        let dec = &mut self.follower.decoder;
+        let second = dec.ended().and_then(|e| e.1).unwrap_or(0) as i32;
+        let answer = self.damage.take().and_then(|live| live.finish(dec, self.follower.clock.into(), second, d19.as_ref()));
+        answer.is_some_and(|a| runner.show_damage(a, true)) | changed
     }
 
     pub(crate) fn abort_joint(&mut self, reason: &'static str) -> bool {
+        self.damage = None;
         let Some(runner) = &mut self.joint else { return false };
-        runner.abort(reason)
+        runner.drop_damage() | runner.abort(reason)
     }
 
     pub(crate) fn joint_display(&self) -> Option<&crate::joint::JointDisplay> {
         self.joint.as_ref().map(crate::joint::JointRunner::display)
     }
 
-    pub(crate) fn capture(&mut self) {
-        self.follower.decoder.enable_research();
+    pub(crate) fn capture(&mut self, shared: bool) {
+        if shared {
+            self.follower.decoder.enable_signals();
+        } else {
+            self.follower.decoder.enable_research();
+        }
         self.research_events = Some(Vec::new());
     }
 
@@ -257,7 +309,15 @@ impl LiveFeed {
         if let Err(e) = self.model.players(&self.players, &self.seats, &self.who) {
             eprintln!("{e:#}");
         }
-        if let Some(plan) = &self.plan {
+        if let Some(plan) = &mut self.plan {
+            let source = personal::source(view);
+            if plan.hidden != source {
+                plan.hidden = source;
+                if let Some((_, had)) = &mut plan.personal {
+                    *had = None;
+                    self.model.personal(None);
+                }
+            }
             self.model.plan_view(seat::plan_view(view, &plan.session));
         }
     }
@@ -321,13 +381,14 @@ impl LiveFeed {
     /// start may have finished after the battle began).
     fn adapters(&mut self) {
         let Some(plan) = &mut self.plan else { return };
+        let Some(hidden) = plan.hidden else { return };
         let Some((data, had)) = &mut plan.personal else { return };
         let dec = &self.follower.decoder;
         let me = self.players.iter().find(|p| p.1.me > 0.0).and_then(|p| p.0).or_else(|| dec.me().and_then(|p| p.account)).filter(|a| *a > 0);
         let sec = dec.running_second().map(|s| s as f64);
         let at_m5 = !self.model.m5_done() && sec.is_some_and(|s| s >= plan_a::M5_S);
         if let Some(me) = me.filter(|me| *had != Some(*me) || at_m5) {
-            self.model.personal(Some(personal::load(&personal::file(data, me), plan.mode.hyper())));
+            self.model.personal(Some(personal::load(&personal::for_source(data, me, hidden), plan.mode.hyper())));
             *had = Some(me);
         }
     }
@@ -449,6 +510,8 @@ impl LiveFeed {
 }
 
 #[cfg(test)]
+mod checkpoints;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::fetch::RawPlayer;
@@ -508,6 +571,7 @@ mod tests {
 
     #[test]
     fn one_sided_battle_skips_plan_a_and_live_predictions() {
+        if radar_model_sys::is_stub() { return; }
         assert!(plan_a::Mode::NoApi.available(), "setup: Plan A models not linked");
         let root = std::env::temp_dir().join(format!("potato-radar-feed-one-sided-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -604,7 +668,7 @@ mod tests {
             10,
         );
         let mut feed_1v1 = LiveFeed::open(&arena_1v1, &view_1v1, &models, None, &expected, make_plan()).unwrap();
-        feed_1v1.capture();
+        feed_1v1.capture(false);
         assert!(feed_1v1.plan.is_some(), "two-sided 1v1 battle must keep Plan A");
         let Poll::Line(line_1v1) = feed_1v1.push(&stream_1v1).unwrap() else { panic!("expected Poll::Line for 1v1") };
         assert!(line_1v1["live"]["p"].as_f64().is_some_and(f64::is_finite), "expected finite live.p for 1v1");
@@ -620,7 +684,7 @@ mod tests {
         assert_eq!(trace["model_events"][0]["before_frame"], 0);
         assert_eq!(trace["model_events"][0]["by_account"], serde_json::json!([[1,false],[2,false]]));
         for n in [MODEL_EVENTS, MODEL_EVENTS + 1] {
-            feed_1v1.capture();
+            feed_1v1.capture(false);
             feed_1v1.research_events = Some(vec![serde_json::json!({}); n]);
             let t = feed_1v1.take_trace(false).unwrap();
             assert_eq!(t["quality"]["truncated"], n > MODEL_EVENTS);
@@ -631,6 +695,7 @@ mod tests {
 
     #[test]
     fn disk_replacement_does_not_split_feed_and_battle_expected() {
+        if radar_model_sys::is_stub() { return; }
         let root = std::env::temp_dir().join(format!("potato-radar-feed-exp-snap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let _guard = TempDir(root.clone());

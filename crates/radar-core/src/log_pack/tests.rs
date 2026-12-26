@@ -598,3 +598,54 @@ fn benchmark_local_real_packs() {
         unpack_ms
     );
 }
+
+#[test]
+fn inspect_fast_and_extract_modes() {
+    let head = json!({
+        "battle": {
+            "map": "38_Canada",
+            "mode": "pvp",
+            "region": "ASIA",
+            "date_time": "21.12.2026 01:40:17",
+            "allies": [{"account": 2000000001i64, "ship": 1001i64, "is_self": true}],
+            "enemies": [{"account": 2000000002i64, "ship": 1002i64, "is_self": false}]
+        },
+        "seats": [{"account": 2000000001i64}],
+        "research": {
+            "battle_meta": {"arena_unique_id": "12345"},
+            "inputs": {"big": [1, 2, 3]},
+            "observations": {"ship_state": {"positions": [[1, 2, 3]]}}
+        }
+    });
+    let f1 = json!({"clock": 1.0, "live": {"sec": 60, "stage": 0, "my_team": 0, "p": 0.55, "own": {"with": 0.52, "without": 0.50}, "score": [300, 300]}});
+    let f2 = json!({"clock": 2.0, "live": {"sec": 300, "stage": 0, "my_team": 0, "p": 0.62, "own": {"with": 0.52, "without": 0.50}, "score": [500, 420]}});
+    let rl_str = json!({"battle_meta": {"arena_unique_id": "12345", "game_version_exe": "15,11,0"}, "results": {"result": "win", "result_source": "commonList", "winner_team": 0}}).to_string();
+    let f3 = json!({"clock": 3.0, "live": {"sec": 600, "stage": 0, "my_team": 0, "p": 0.91, "own": {"with": 0.52, "without": 0.50}, "score": [1000, 420]}});
+    let f4 = json!({"clock": 4.0, "live": {"sec": 600, "stage": 0, "my_team": 0, "p": 0.91, "own": {"with": 0.52, "without": 0.50}, "score": [1000, 420], "settled": true, "result": "win"}, "research_labels": rl_str});
+    let jsonl = format!("{head}\n{f1}\n{f2}\n{f3}\n{f4}\n");
+    let packed = pack(jsonl.as_bytes()).unwrap();
+
+    let fast = inspect_fast(&packed).unwrap();
+    assert_eq!(fast.summary.frames, 4);
+    assert_eq!(fast.summary.duration_sec, Some(600));
+    assert!(fast.summary.has_settled);
+    assert_eq!(fast.summary.native_result.as_deref(), Some("win"));
+    assert_eq!(fast.summary.arena_id.as_deref(), Some("12345"));
+    assert!((fast.summary.pre.unwrap() - 0.55).abs() < 1e-4);
+    assert!((fast.summary.p5.unwrap() - 0.62).abs() < 1e-4);
+    assert!((fast.summary.p10.unwrap() - 0.91).abs() < 1e-4);
+    assert_eq!(fast.summary.first_1000_sec, Some(600));
+    assert_eq!(fast.summary.first_1000_team, Some(0));
+
+    let head_only: Value = serde_json::from_slice(&extract_mode(&packed, ExtractMode::HeadOnly).unwrap()).unwrap();
+    assert!(head_only["research"].get("observations").is_none());
+    assert!(head_only["research"].get("inputs").is_none());
+    assert_eq!(head_only["research"]["battle_meta"]["arena_unique_id"], "12345");
+
+    let obs_only: Value = serde_json::from_slice(&extract_mode(&packed, ExtractMode::ObsOnly).unwrap()).unwrap();
+    assert!(obs_only["research"].get("observations").is_some());
+    assert_eq!(obs_only["research_labels"]["results"]["winner_team"], 0);
+
+    let full = extract_mode(&packed, ExtractMode::Full).unwrap();
+    assert_eq!(full, unpack(&packed).unwrap());
+}

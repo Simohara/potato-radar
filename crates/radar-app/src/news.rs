@@ -1,13 +1,13 @@
-//! first start of the version for the window after the update and deleted once that window is closed (AGENTS.md,
-//! 2026-12-18: "以后都做成小包吧，方便下载exe的人也能拉取到"). This exe's own notes name each picture with its SHA-256,
-//! so a picture is taken only as this build knows it, whichever line or zip it came over.
+//! first start of the version for the window after the update (2026-12-18: "以后都做成小包吧，方便下载exe的人也能拉取到")
+//! and kept for 更新日志 till the first start of the next version (2026-12-24: "下载的图也不是一次性的，下个版本更新的时候再
+//! 清掉那些图"). This exe's own notes name each picture with its SHA-256, so a picture is taken only as this build knows
+//! it, whichever line or zip it came over.
 use crate::changelog::Entry;
 use crate::update;
 use ring::digest;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::timeout;
 
 const MAX: u64 = 100 * 1024;
@@ -23,6 +23,11 @@ static TAKEN: Mutex<Vec<(String, &'static [u8], (u32, u32))>> = Mutex::new(Vec::
 pub fn picture(want: &str) -> Option<(u8, (u32, u32))> {
     let taken = TAKEN.lock().ok()?;
     taken.iter().position(|(sha, ..)| sha == want).map(|i| (i as u8, taken[i].2))
+}
+
+/// How many are taken in: notes laid out while there were fewer may lack one.
+pub fn taken() -> usize {
+    TAKEN.lock().map_or(0, |t| t.len())
 }
 
 /// The bytes of picture `i`; only numbers `picture` handed out are drawn.
@@ -66,7 +71,7 @@ fn take(want: &str, png: Vec<u8>) -> bool {
     true
 }
 
-/// Where the pictures wait between their download and the window: in the data folder, not beside the exe.
+/// Where the pictures are kept: in the data folder, not beside the exe.
 pub fn dir() -> PathBuf {
     radar_core::data::dir().join("news")
 }
@@ -84,26 +89,15 @@ fn wanted<'a>(entries: &[&'a Entry]) -> Vec<(&'a str, &'a str, &'a str)> {
 /// first line that hands over the right ones, written to `dir` too. Whether any were taken now. Blocks: for a thread
 /// of its own.
 pub fn fetch(entries: &[&Entry], dir: &Path) -> bool {
-    fetch_over(entries, dir, &update::lines(), &STOP)
+    fetch_over(entries, dir, &update::lines())
 }
 
-/// Set once the window is closed: a `fetch` still running asks no further line and writes nothing more.
-static STOP: AtomicBool = AtomicBool::new(false);
-
-/// The window is closed: the pictures are not wanted any more.
-pub fn stop() {
-    STOP.store(true, Ordering::Relaxed);
-}
-
-/// `fetch` over `lines`, until `stop` is set; with no lines, only what `dir` has (the renders take the pictures from
-/// the assets).
-pub(crate) fn fetch_over(entries: &[&Entry], dir: &Path, lines: &[String], stop: &AtomicBool) -> bool {
+/// `fetch` over `lines`; with no lines, only what `dir` has (an older release's in 更新日志; the renders take the
+/// pictures from the assets).
+pub(crate) fn fetch_over(entries: &[&Entry], dir: &Path, lines: &[String]) -> bool {
     let mut got = false;
     let mut missing: Vec<(&str, &str, &str)> = Vec::new();
     for (name, want, version) in wanted(entries) {
-        if stop.load(Ordering::Relaxed) {
-            return got;
-        }
         if picture(want).is_some() {
             continue;
         }
@@ -116,20 +110,17 @@ pub(crate) fn fetch_over(entries: &[&Entry], dir: &Path, lines: &[String], stop:
             missing.push((name, want, version));
         }
     }
+    if missing.is_empty() || lines.is_empty() {
+        return got;
+    }
     let Ok(client) = update::client() else { return got };
     let mut versions: Vec<&str> = missing.iter().map(|m| m.2).collect();
     versions.dedup();
     for version in versions {
-        if stop.load(Ordering::Relaxed) {
-            return got;
-        }
         let url =|line: &str| format!("{line}/releases/download/v{}/potato-radar-v{0}-news.zip", version.trim_start_matches('v'));
         let of_it: Vec<_> = missing.iter().filter(|m| m.2 == version).collect();
         let found = update::block(async {
             for line in lines {
-                if stop.load(Ordering::Relaxed) {
-                    return None;
-                }
                 let Ok(Ok(resp)) = timeout(update::wait(update::PACE.answer), client.get(url(line)).send()).await else { continue };
                 if !resp.status().is_success() {
                     continue;
@@ -146,12 +137,12 @@ pub(crate) fn fetch_over(entries: &[&Entry], dir: &Path, lines: &[String], stop:
         })
         .flatten();
         for (name, want, png) in found.into_iter().flatten() {
-            // a picture the window cannot draw is not kept, and none once the window is closed
-            if stop.load(Ordering::Relaxed) || size(&png).is_none() {
+            // a picture the window cannot draw is not kept
+            if size(&png).is_none() {
                 continue;
             }
-            // kept for the next start only as a convenience: a half-written file fails its hash there and is fetched
-            // again. Written as a new file, so never through a link someone left under the name (Gemini review 2)
+            // A half-written file fails its hash when it is next read and is fetched again. Written as a new file, so
+            // never through a link someone left under the name (Gemini review 2).
             let path = dir.join(name);
             if std::fs::create_dir_all(dir).is_ok() && radar_core::own::dir(dir) && radar_core::own::remove_file(&path).is_ok() {
                 let _ = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, &png));
@@ -162,15 +153,16 @@ pub(crate) fn fetch_over(entries: &[&Entry], dir: &Path, lines: &[String], stop:
     got
 }
 
-/// Deletes from `dir` the pictures any release of this build's notes names, and `dir` itself once it is empty: what
-/// `fetch` left, after the window is closed or when it will not open again. Nothing else in `dir` is touched, and
-/// nothing at all when `dir` is a link to another folder.
-pub fn clean(log: &[Entry], dir: &Path) {
+/// Deletes from `dir` the pictures any release of this build's notes names but those of the releases in `keep`, and
+/// `dir` itself once it is empty: what the version before left. Nothing else in `dir` is touched, and nothing at all
+/// when `dir` is a link to another folder.
+pub fn clean(log: &[Entry], keep: &[&Entry], dir: &Path) {
     if !radar_core::own::dir(dir) {
         return;
     }
+    let kept = wanted(keep);
     for (name, _) in log.iter().flat_map(|e| &e.items).flat_map(|i| i.imgs.iter().flatten()) {
-        if plain(name) {
+        if plain(name) && !kept.iter().any(|k| k.0 == name) {
             let _ = radar_core::own::remove_file(&dir.join(name));
         }
     }
@@ -239,22 +231,27 @@ mod tests {
         let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&elsewhere).output().unwrap();
         assert!(made.status.success(), "{made:?}");
         let log = changelog::parse("## 0.3.0 2026-12-20\n注意 a\n  img kept.png 00\n");
-        clean(&log, &link);
+        clean(&log, &[], &link);
         assert!(elsewhere.join("kept.png").exists());
         std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(&elsewhere).unwrap();
     }
 
-    /// The window closed before the fetch began: even a picture already in the folder is not taken in (Gemini review 3).
+    /// A new version's first start: the pictures of the releases it tells of stay, those of the version before go, and
+    /// a picture both name stays (user, 2026-12-24: "下个版本更新的时候再清掉那些图").
     #[test]
-    fn a_stopped_fetch_takes_in_nothing() {
-        let cached = png(14, 14, 5);
-        let log = changelog::parse(&format!("## 0.3.2 2026-12-22\n注意 a\n  img stopped.png {}\n", sha(&cached)));
-        let dir = scratch("stopped");
+    fn a_new_version_clears_only_the_pictures_of_the_ones_before() {
+        let log = changelog::parse(
+            "## 0.3.4 2026-12-24\n注意 a\n  img new.png 00\n  img-en both.png 00\n## 0.3.3 2026-12-23\n注意 b\n  img old.png 00\n改进 c\n  img both.png 00\n",
+        );
+        let dir = scratch("kept");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("stopped.png"), &cached).unwrap();
-        assert!(!fetch_over(&log.iter().collect::<Vec<_>>(), &dir, &[], &AtomicBool::new(true)));
-        assert_eq!(picture(&sha(&cached)), None);
+        for name in ["new.png", "both.png", "old.png", "mine.png"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        clean(&log, &[&log[0]], &dir);
+        let there = |name: &str| dir.join(name).exists();
+        assert!(there("new.png") && there("both.png") && there("mine.png") && !there("old.png"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -275,11 +272,11 @@ mod tests {
         std::fs::write(outside.join("target.txt"), "mine").unwrap();
         // a file symlink needs developer mode or admin; without it the case cannot be set up here
         if std::os::windows::fs::symlink_file(outside.join("target.txt"), dir.join("link-a.png")).is_ok() {
-            assert!(fetch_over(&entries, &dir, std::slice::from_ref(&line), &AtomicBool::new(false)));
+            assert!(fetch_over(&entries, &dir, std::slice::from_ref(&line)));
             assert_eq!(std::fs::read_to_string(outside.join("target.txt")).unwrap(), "mine");
             std::fs::remove_file(dir.join("link-a.png")).unwrap();
         } else {
-            assert!(fetch_over(&entries, &dir, std::slice::from_ref(&line), &AtomicBool::new(false)));
+            assert!(fetch_over(&entries, &dir, std::slice::from_ref(&line)));
             assert_eq!(std::fs::read(dir.join("link-a.png")).unwrap(), a);
             std::fs::remove_file(dir.join("link-a.png")).unwrap();
         }
@@ -288,9 +285,9 @@ mod tests {
         std::fs::remove_dir_all(&outside).unwrap();
     }
 
-    /// A zip as the release has it, served over a test line; the folder as the window leaves it.
+    /// A zip as the release has it, served over a test line; the folder as a version without pictures leaves it.
     #[test]
-    fn pictures_come_out_of_their_zip_and_go_once_seen() {
+    fn pictures_come_out_of_their_zip_and_go_when_cleaned() {
         let (a, b, a_en) = (png(10, 10, 7), png(20, 10, 8), png(30, 10, 9));
         let text = format!("## 0.3.0 2026-12-20\n注意 a\n  img fetch-a.png {}\n  img-en fetch-a-en.png {}\n改进 b\n  img fetch-b.png {}\n", sha(&a), sha(&a_en), sha(&b));
         let log = changelog::parse(&text);
@@ -300,24 +297,25 @@ mod tests {
         let (good, _) = crate::update::tests::serve(vec![("/releases/download/v0.3.0/potato-radar-v0.3.0-news.zip".into(), zip)]);
         let (wrong, _) = crate::update::tests::serve(vec![("/releases/download/v0.3.0/potato-radar-v0.3.0-news.zip".into(), bad)]);
         let dir = scratch("fetch");
-        // the window already closed: nothing asked, nothing written (Gemini review 2)
-        assert!(!fetch_over(&entries, &dir, std::slice::from_ref(&good), &AtomicBool::new(true)) && !dir.exists());
+        // no lines: only what the folder has, nothing written
+        assert!(!fetch_over(&entries, &dir, &[]) && !dir.exists());
         // a line with other pictures under the names is passed over for the next
-        assert!(fetch_over(&entries, &dir, &[wrong, good], &AtomicBool::new(false)));
+        assert!(fetch_over(&entries, &dir, &[wrong, good]));
         assert_eq!(picture(&sha(&a)).map(|p| p.1), Some((10, 10)));
         assert_eq!(picture(&sha(&b)).map(|p| p.1), Some((20, 10)));
-        // the English picture too, and an English window picks it; Japanese falls back to the Chinese one
+        // the English picture too, and an English window picks it; Traditional falls back to the Chinese one, Japanese has none
         assert_eq!(picture(&sha(&a_en)).map(|p| p.1), Some((30, 10)));
         assert_eq!(log[0].items[0].img(crate::lang::Lang::En).map(|p| p.0.as_str()), Some("fetch-a-en.png"));
-        assert_eq!(log[0].items[0].img(crate::lang::Lang::Ja).map(|p| p.0.as_str()), Some("fetch-a.png"));
+        assert_eq!(log[0].items[0].img(crate::lang::Lang::Tw).map(|p| p.0.as_str()), Some("fetch-a.png"));
+        assert_eq!(log[0].items[0].img(crate::lang::Lang::Ja), None);
         assert_eq!(std::fs::read(dir.join("fetch-b.png")).unwrap(), b);
         assert!(!dir.join("other.png").exists());
-        // seen: the pictures go, and the folder with them; something else in it keeps the folder
+        // the pictures go, and the folder with them; something else in it keeps the folder
         std::fs::write(dir.join("mine.txt"), "x").unwrap();
-        clean(&log, &dir);
+        clean(&log, &[], &dir);
         assert!(!dir.join("fetch-a.png").exists() && !dir.join("fetch-a-en.png").exists() && dir.join("mine.txt").exists());
         std::fs::remove_file(dir.join("mine.txt")).unwrap();
-        clean(&log, &dir);
+        clean(&log, &[], &dir);
         assert!(!dir.exists());
     }
 }

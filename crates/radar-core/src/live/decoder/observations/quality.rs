@@ -18,6 +18,8 @@ struct Channel {
     truncated_at_sec: Sec,
     #[serde(skip_serializing_if = "Option::is_none")]
     stopped: Option<(&'static str, Option<u32>, Sec)>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    counts: BTreeMap<&'static str, u32>,
 }
 
 #[derive(Default, Serialize)]
@@ -77,9 +79,23 @@ impl Channels {
         channels
     }
 
+    pub(super) fn support(&mut self, key: &'static str, supported: bool) {
+        self.0.entry(key).or_default().supported = Some(supported);
+    }
+
     pub(super) fn fail(&mut self, key: &'static str) {
         let n = &mut self.0.entry(key).or_default().errors;
         *n = n.saturating_add(1);
+    }
+
+    pub(super) fn count(&mut self, key: &'static str, what: &'static str) {
+        let n = self.0.entry(key).or_default().counts.entry(what).or_default();
+        *n = n.saturating_add(1);
+    }
+
+    pub(super) fn fail_as(&mut self, key: &'static str, why: &'static str) {
+        self.fail(key);
+        self.count(key, why);
     }
 
     pub(super) fn limit(&mut self, key: &'static str, reason: &'static str, clock: Option<u32>, sec: Sec) {
@@ -100,11 +116,12 @@ impl Channels {
     pub(super) fn allow(&mut self, key: &'static str, seq: u32, clock: u32, sec: Sec) -> bool {
         let reserve = match key {
             "boundaries" | "clock" | "deaths" | "health" | "visibility" | "max_health" => 0,
-            "zones" | "score" | "picks" | "pick_details" | "buffs" => 192,
+            "zones" | "score" | "picks" | "pick_details" | "buffs" | "setup_changes" => 192,
             "damage" | "own" => 384,
-            "damage_parts" | "consumables" | "shots" | "loading" => 1536,
-            "positions" | "attitude" => 4096,
-            "motion" | "conditions" | "guns" | "dot" | "aircraft" | "visibility_raw" | "depth" | "smoke" => 6656,
+            "damage_parts" | "consumables" | "shots" | "loading" | "stock" | "consumable_targets" | "special" => 1536,
+            "positions" | "attitude" | "minimap" => 4096,
+            "motion" | "conditions" | "guns" | "dot" | "aircraft" | "visibility_raw" | "depth" | "smoke" | "weapon" | "weapon_state" | "ammo"
+            | "air_targets" | "main_squadron" | "manual_aa" | "aimed_aa" => 6656,
             _ => 3072,
         };
         if seq < MAX_ROWS - reserve {
@@ -147,6 +164,10 @@ impl Trace {
             _ => "unassigned",
         };
         self.channels.fail(key);
+        let own = name().filter(|_| kind == 7 && self.reads_wg());
+        if let Some(own) = own.and_then(|n| if n == "crewModifiersCompactParams" { Some("skills") } else { super::combat::channel_of(n) }) {
+            self.channels.fail(own);
+        }
     }
 
     pub(in super::super) fn observe_clock(&mut self, kind: u32, clock: f64) {

@@ -127,6 +127,61 @@ pub fn registration(head: &Value, mode: &str, region: &str) -> Option<relay_prot
     Some(relay_proto::Register { battle: b.fingerprint, start: b.start, mode: mode.into(), region: region.into(), account, roster })
 }
 
+/// where and what the results say of each, with the public record each was entered with. None for any other battle, one
+/// not of 24 people, one with a bot, a draw, or a log without the model's inputs or the results.
+pub fn settled(log: &[u8]) -> Option<relay_proto::Settled> {
+    let head: Value = serde_json::from_slice(log.split(|b| *b == b'\n').next()?).ok()?;
+    if head["battle"]["mode"] != "pvp" {
+        return None;
+    }
+    let battle = battle_of(&head, utc_bias())?;
+    let region = crate::game::Region::parse(head["battle"]["region"].as_str()?)?;
+    let r = crate::research::read(log)?;
+    let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok()).filter(|n| *n > 0);
+    let by_account = |rows: &Value| -> HashMap<u64, Value> { rows.as_array().into_iter().flatten().filter_map(|p| Some((number(&p["account_id"])?, p.clone()))).collect() };
+    let (done, roster) = (by_account(&r["results"]["players"]), by_account(&r["roster"]));
+    // each player as he was first entered with, or as last mended before the first second was counted
+    let mut seats: HashMap<u64, &Value> = HashMap::new();
+    for row in r["inputs"].as_array()?.iter().filter(|x| x["applied_sec"].is_null()) {
+        seats.extend(row["seats"].as_array()?.iter().filter_map(|s| Some((s[0].as_u64()?, &s[1]))));
+    }
+    if seats.len() != 24 || done.len() != 24 {
+        return None;
+    }
+    let player = |s: &Value| {
+        let id = number(&s["account_id"])?;
+        let p = done.get(&id)?;
+        // 0 public, 1 hidden, 2 not known, 3 a bot
+        let rec = match s["status"].as_u64()? {
+            0 => s["overall"][0].as_f64().filter(|n| *n > 0.0).map(|n| relay_proto::RECORD.map(|k| if k == "logb" { Some(n.ln_1p()) } else { s[k].as_f64() })),
+            3 => return None,
+            _ => None,
+        };
+        Some(relay_proto::SettledSeat {
+            id,
+            team: p["team_id"].as_u64()?.try_into().ok()?,
+            ship: number(&s["ship_id"])?,
+            kind: s["kind"].as_str()?.into(),
+            tier: s["tier"].as_u64()?.try_into().ok()?,
+            div: roster.get(&id).and_then(|r| r["prebattle_id_start"].as_u64()).map_or(0, |d| d as u32),
+            xp: p["raw_exp"].as_f64()?,
+            dmg: p["damage"].as_u64().map(|d| d as u32),
+            kills: p["kills"].as_u64()?.try_into().ok()?,
+            alive: p["alive"].as_bool()?,
+            rec,
+        })
+    };
+    Some(relay_proto::Settled {
+        battle: battle.fingerprint,
+        start: battle.start,
+        region: region.code().into(),
+        arena: number(&r["battle_meta"]["arena_unique_id"])?,
+        at: r["results"]["start_utc"].as_u64()?,
+        won: r["results"]["winner_team"].as_u64()?.try_into().ok()?,
+        players: seats.into_values().map(player).collect::<Option<_>>()?,
+    })
+}
+
 /// Minutes to add to local time for UTC, as Windows has it now (daylight saving included).
 // shortcut: the bias of now, not of the battle's day; a battle uploaded across a daylight-saving change is an hour
 // off and kept as another battle, fine while uploads follow battles by minutes
@@ -366,6 +421,40 @@ pub fn find_replay(dirs: &[PathBuf], id: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settled_random_battle_is_told_with_the_records_it_was_entered_with() {
+        use serde_json::json;
+        let of = |f: &dyn Fn(u64) -> Value| (1..=24).map(f).collect::<Vec<_>>();
+        let named = |ids: std::ops::RangeInclusive<u64>| ids.map(|i| json!({"name": format!("p{i}"), "account_id": i.to_string(), "is_self": i == 1, "ship": {"id": "77"}})).collect::<Vec<_>>();
+        let seat = |i: u64, status: u64| json!([i - 1, {"account_id": i.to_string(), "ship_id": "77", "kind": "Cruiser", "tier": 10, "status": status, "overall": [99, 1500, 9.5], "wr": 55.5, "wr_raw": 56.0,
+            "dmg_ratio": 1.2, "frags_ratio": 1.1, "survival_rate": 40.0, "solo_wr": null, "band_wr": 54.0}]);
+        let mut head = json!({"battle": {"mode": "pvp", "region": "EU", "map": "m", "date_time": "20.12.2026 01:02:03", "allies": {"players": named(1..=12)}, "enemies": {"players": named(13..=24)}},
+            "research": {"battle_meta": {"schema_version": 1}, "quality": {}, "roster": of(&|i| json!({"account_id": i, "prebattle_id_start": if i < 3 { 9 } else { 0 }})),
+                // entered as not found, mended before the first second; what came later in the battle does not count
+                "inputs": [{"applied_sec": null, "seats": of(&|i| seat(i, if i == 2 { 1 } else if i == 3 { 2 } else { 0 }))}, {"applied_sec": null, "seats": [seat(3, 0)]}, {"applied_sec": 40, "seats": [seat(4, 1)]}]}});
+        let results = json!({"battle_meta": {"arena_unique_id": "4242"}, "results": {"result_source": "commonList", "winner_team": 1, "start_utc": 1_797_000_000u64,
+            "players": of(&|i| json!({"account_id": i, "team_id": u64::from(i > 12), "raw_exp": 1000.0 + i as f64, "damage": if i == 5 { Value::Null } else { json!(i * 1000) }, "kills": 1, "alive": i % 2 == 0}))}});
+        let log = |head: &Value, results: &Value| format!("{head}\n{}\n", json!({"live": {"settled": true}, "research_labels": results.to_string()})).into_bytes();
+        let s = settled(&log(&head, &results)).unwrap();
+        let told = registration(&head, "pvp", "eu").unwrap();
+        assert_eq!((&s.battle, s.start, &s.region, s.arena, s.at, s.won), (&told.battle, told.start, &told.region, 4242, 1_797_000_000, 1));
+        let by = |id: u64| s.players.iter().find(|p| p.id == id).unwrap();
+        assert_eq!((s.players.len(), by(1).div, by(3).div, by(13).team, by(5).dmg, by(6).dmg), (24, 9, 0, 1, None, Some(6000)));
+        assert_eq!(by(1).rec, Some([Some(55.5), Some(56.0), Some(1.2), Some(1.1), Some(40.0), Some(100f64.ln()), None, Some(54.0)]));
+        assert!(by(2).rec.is_none(), "hidden");
+        assert!(by(3).rec.is_some() && by(4).rec.is_some(), "as it was entered with");
+
+        let mut draw = results.clone();
+        draw["results"]["winner_team"] = json!(-1);
+        let unsettled = format!("{head}\n{{\"live\":{{\"sec\":900}}}}\n").into_bytes();
+        assert!(settled(&log(&head, &draw)).is_none() && settled(&unsettled).is_none());
+        head["research"]["inputs"][0]["seats"][9][1]["status"] = json!(3);
+        assert!(settled(&log(&head, &results)).is_none(), "a bot");
+        head["research"]["inputs"][0]["seats"][9][1]["status"] = json!(0);
+        head["battle"]["mode"] = json!("ranked");
+        assert!(settled(&log(&head, &results)).is_none());
+    }
 
     #[test]
     fn relay_limit_includes_the_seal() {

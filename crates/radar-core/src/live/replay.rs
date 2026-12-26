@@ -546,6 +546,7 @@ pub struct Follower {
     buf: Vec<u8>,
     /// Replay clock of the latest packet played.
     pub clock: f32,
+    /// The battle every `STEP` seconds of replay clock: what "lately" is measured by
     /// (`Decoder::samples`). Taken while the packets are played, so a stream read in one piece has them all.
     pub snaps: Vec<RawSnap>,
     next: f64,
@@ -557,6 +558,7 @@ pub struct Follower {
     pub lesta: bool,
 }
 
+/// Seconds of replay clock between two of `Follower::snaps`.
 const STEP: f64 = 10.0;
 pub const SIGHT: f64 = 5.0;
 
@@ -836,13 +838,13 @@ pub(crate) mod tests {
             }
             out
         };
-        let arena = br#"{"playerName":"gabale","vehicles":[]}"#;
-        let asia = make(&[arena, b"{}", b"2031646775.2257840335098075"]);
-        let eu = make(&[br#"{"playerName":"gabaleuro"}"#, b"{}", b"676290577.2672910269405981"]);
+        let arena = br#"{"playerName":"gasome","vehicles":[]}"#;
+        let asia = make(&[arena, b"{}", b"2000000910.2257840335098075"]);
+        let eu = make(&[br#"{"playerName":"gasomeeuro"}"#, b"{}", b"500000901.2672910269405981"]);
         let one_block = make(&[arena]);
         let bad_last = make(&[arena, b"not_an_id"]);
-        assert_eq!(header_account(&asia), Some(2_031_646_775));
-        assert_eq!(header_account(&eu), Some(676_290_577));
+        assert_eq!(header_account(&asia), Some(2_000_000_910));
+        assert_eq!(header_account(&eu), Some(500_000_901));
         assert_eq!(header_account(&one_block), None);
         assert_eq!(header_account(&bad_last), None);
 
@@ -852,9 +854,9 @@ pub(crate) mod tests {
         let p_one = dir.join("one.wowsreplay");
         std::fs::write(&p_asia, &asia).unwrap();
         std::fs::write(&p_one, &one_block).unwrap();
-        assert_eq!(header_info(&p_asia), Some((Some(2_031_646_775), Some("gabale".into()))));
-        assert_eq!(owner_account(&p_asia), Some(2_031_646_775));
-        assert_eq!(header_info(&p_one), Some((None, Some("gabale".into()))));
+        assert_eq!(header_info(&p_asia), Some((Some(2_000_000_910), Some("gasome".into()))));
+        assert_eq!(owner_account(&p_asia), Some(2_000_000_910));
+        assert_eq!(header_info(&p_one), Some((None, Some("gasome".into()))));
         assert_eq!(owner_account(&p_one), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -26,8 +26,8 @@ pub(crate) struct Served {
     pub(crate) frames: Vec<live::swings::Frame>,
     /// Bumps whenever `frames` changes in place; paired with `(generation, frames.len())` to cache serialized swings.
     pub(crate) frames_gen: u64,
-    /// Cached JSON array for `live::swings::swings(&frames)`.
-    pub(crate) swings_cache: Option<((u64, u64, usize), Arc<str>)>,
+    /// Cached JSON array of the swings on show (`http::cached_swings`).
+    pub(crate) swings_cache: Option<(crate::http::SwingsKey, Arc<str>)>,
     /// Set by POST /refresh until `one_battle` has seen it.
     pub(crate) refresh: bool,
     /// The battle on show is still looking players up and writing them to the cache: the replay import waits.
@@ -36,8 +36,10 @@ pub(crate) struct Served {
     pub(crate) region: Option<game::Region>,
     /// A guessed realm for which the opening roster never supplied enough voters.
     pub(crate) pending_vote: bool,
-    /// Display-only J04 + D19 state, isolated from `live`, `frames`, and battle logs.
+    /// Display-only state of the joint model (win chance, damage, sinking warning), isolated from `live`, `frames`, and battle logs.
     pub(crate) joint: crate::joint::JointDisplay,
+    /// 胜率解读: 0 off, 1 on, 2 with its details open. The window says it with POST /explain; it outlives the battle.
+    pub(crate) explain: u8,
 }
 
 /// POST /recent7's answer for one account: `{"recent": …, "ship_modes": …}`, or `{"error": …}`.
@@ -153,17 +155,58 @@ fn seven_days(
     .to_string()
 }
 
+static LAYOUT_LOCK: Mutex<()> = Mutex::new(());
+
+fn current_layout_etag(file: &Path) -> std::io::Result<String> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(http::layout_etag(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(http::LAYOUT_NONE_ETAG.to_string()),
+        Err(e) => Err(e),
+    }
+}
+
+fn etag_matches(expected: &str, current: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let s = s.trim();
+        let s = s.strip_prefix("W/").unwrap_or(s);
+        s.trim_matches('"')
+    }
+    let exp = norm(expected);
+    !exp.is_empty() && exp == norm(current)
+}
+
 /// POST /layout.json from the layout page: a JSON object goes to `layout.json` in `dir` whole (written aside, then put
-/// in place, so the window never reads half of it); `{"ok": true}` or `{"error": …}`.
-fn save_layout(dir: &Path, text: &str) -> String {
+/// in place, so the window never reads half of it); `{"ok": true, "etag": …}`, `{"conflict": true, "error": …, "etag": …}`,
+/// or `{"error": …}`.
+fn save_layout_if_match(dir: &Path, text: &str, expected: Option<&str>) -> String {
     if !serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object()) {
         return serde_json::json!({ "error": "不是布局" }).to_string();
     }
+    let _guard = LAYOUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let file = dir.join("layout.json");
+    if let Some(exp) = expected {
+        let cur = match current_layout_etag(&file) {
+            Ok(tag) => tag,
+            Err(e) => return serde_json::json!({ "error": e.to_string() }).to_string(),
+        };
+        if !etag_matches(exp, &cur) {
+            return serde_json::json!({
+                "error": "另一个页面刚保存过设置，请刷新后再保存",
+                "conflict": true,
+                "etag": cur,
+            })
+            .to_string();
+        }
+    }
     match std::fs::create_dir_all(dir).and_then(|()| radar_core::cache::replace(&file, text)) {
-        Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+        Ok(()) => serde_json::json!({ "ok": true, "etag": http::layout_etag(text.as_bytes()) }).to_string(),
         Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
     }
+}
+
+#[cfg(test)]
+fn save_layout(dir: &Path, text: &str) -> String {
+    save_layout_if_match(dir, text, None)
 }
 
 #[derive(Clone)]
@@ -179,9 +222,75 @@ struct FeedbackCtx {
     served: Arc<Mutex<Served>>,
     store: Arc<Recent>,
     relay: Arc<Mutex<Option<Arc<relay::Relay>>>>,
+    reply_kick: Arc<tokio::sync::Notify>,
     runtime: Option<tokio::runtime::Handle>,
     lock: Arc<Mutex<()>>,
     app_version: Option<String>,
+}
+
+const REPLY_POLL_SECS: u64 = 1800;
+
+fn feedback_replies_json(data: &Path) -> String {
+    let store = radar_core::feedback::load_replies(data);
+    let (replies, unread) = radar_core::feedback::replies_view(&store);
+    serde_json::json!({ "replies": replies, "unread": unread }).to_string()
+}
+
+fn mark_replies_read_json(data: &Path, body: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        id: String,
+        rev: u32,
+    }
+    #[derive(serde::Deserialize)]
+    struct Req {
+        items: Vec<Item>,
+    }
+    let req: Req = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return serde_json::json!({ "error": "请求格式不对" }).to_string(),
+    };
+    let pairs: Vec<(String, u32)> = req.items.into_iter().map(|i| (i.id, i.rev)).collect();
+    match radar_core::feedback::mark_replies_read(data, &pairs) {
+        Ok(store) => {
+            let (replies, unread) = radar_core::feedback::replies_view(&store);
+            serde_json::json!({ "replies": replies, "unread": unread }).to_string()
+        }
+        Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
+    }
+}
+
+/// Whether `data/relay-key.txt` is a plain file with a valid relay key (`<id>.<secret>`),
+/// matching `radar_core::relay`'s disk-key check so reply polling never triggers a 20-bit PoW registration.
+fn has_relay_key(data: &Path) -> bool {
+    relay::has_key_file(data)
+}
+
+async fn poll_feedback_replies_once(data: &Path, relay_slot: &Arc<Mutex<Option<Arc<relay::Relay>>>>) {
+    if !radar_core::feedback::has_sent_feedback(data) || !has_relay_key(data) {
+        return;
+    }
+    let r = {
+        let mut g = relay_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = g.as_ref() {
+            r.clone()
+        } else {
+            let built = match relay::Relay::new(data) {
+                Ok(r) => Arc::new(r),
+                Err(e) => {
+                    eprintln!("拉取作者回信不可用: {e:#}");
+                    return;
+                }
+            };
+            *g = Some(built.clone());
+            built
+        }
+    };
+    if let relay::RepliesFetch::Ok(items) = r.fetch_feedback_replies().await {
+        if let Err(e) = radar_core::feedback::merge_replies(data, items) {
+            eprintln!("保存作者回信失败: {e:#}");
+        }
+    }
 }
 
 fn fb_err(msg: &str, kind: &str, remaining: usize) -> String {
@@ -309,16 +418,27 @@ where
         Err(FeedbackError::Limit(msg)) => return fb_err(&msg, "limit", rem),
         Err(FeedbackError::Seal) => return fb_err("无法加密反馈", "seal", rem),
     };
+    let sent_note = feedback::normalize_text(raw_text).ok().map(|t| feedback::scrub_profile(&t, profile.as_deref()));
     match post_fn(text_seal, logs_seal) {
         relay::FeedbackSend::Created(id) => {
             let done_at = local_at_fn();
             let done_today = format!("{:04}-{:02}-{:02}", done_at[0], done_at[1], done_at[2]);
             let done_unix = now_unix_fn();
             let _ = feedback::record_sent(&ctx.data, &done_today, done_unix);
+            if let Some(note) = sent_note.as_deref() {
+                let _ = feedback::record_sent_note(&ctx.data, &id, note, &meta.sent_at_utc);
+            }
+            ctx.reply_kick.notify_one();
             let left = feedback::quota_remaining(&ctx.data, &done_today);
             serde_json::json!({ "id": id, "remaining": left }).to_string()
         }
-        relay::FeedbackSend::Existing(id) => serde_json::json!({ "id": id, "remaining": rem }).to_string(),
+        relay::FeedbackSend::Existing(id) => {
+            if let Some(note) = sent_note.as_deref() {
+                let _ = feedback::record_sent_note(&ctx.data, &id, note, &meta.sent_at_utc);
+            }
+            ctx.reply_kick.notify_one();
+            serde_json::json!({ "id": id, "remaining": rem }).to_string()
+        }
         relay::FeedbackSend::Quota => {
             let done_at = local_at_fn();
             let done_today = format!("{:04}-{:02}-{:02}", done_at[0], done_at[1], done_at[2]);
@@ -378,22 +498,19 @@ fn initial_region(game_dir: &Path, forced: Option<game::Region>, rows: &[Row]) -
 fn carry_region(current: game::Region, source: one_battle::RegionSource, used: game::Region) -> game::Region {
     if source == one_battle::RegionSource::Guessed { used } else { current }
 }
+/// `?account=all`: every account's battles together. No account has this id.
+const ALL: i64 = 0;
 fn split_account_query(path: &str) -> (&str, Option<i64>) {
     let Some((base, query)) = path.split_once('?') else { return (path, None) };
-    let account = query.split('&').find_map(|kv| kv.strip_prefix("account=")?.parse::<i64>().ok());
+    let account = query.split('&').find_map(|kv| match kv.strip_prefix("account=")? {
+        "all" => Some(ALL),
+        id => id.parse().ok(),
+    });
     (base, account)
 }
 
 fn write_local_key(data: &Path, key: &str) -> std::io::Result<()> {
     radar_core::cache::replace(&data.join(http::KEY_FILE), key)
-}
-
-fn remove_unread(unread: &Path) -> std::io::Result<bool> {
-    if radar_core::own::absent(unread) {
-        return Ok(false);
-    }
-    radar_core::own::remove_file(unread)?;
-    Ok(true)
 }
 
 /// `data`'s `live-log`, made when it can be: one that cannot (a dangling junction under the name) costs the battles
@@ -412,11 +529,13 @@ fn listen(port: u16) -> Result<(TcpListener, u16)> {
     Ok((listener, port))
 }
 
-pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, data: &Path, opts: fetch::Options, port: u16, personal: bool, use_relay: bool, beat: Option<String>, uploads: Vec<String>) -> Result<()> {
+pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, data: &Path, opts: fetch::Options, port: u16, personal: bool, shared: bool, use_relay: bool, ask_only: bool, beat: Option<String>, lang: Option<String>, uploads: Vec<String>, explain: bool) -> Result<()> {
+    let ask_only = cfg!(feature = "msix") || ask_only;
+    let uploads = if ask_only { Vec::new() } else { uploads };
     let preload = crate::preload::start();
     // seven-day stats are asked for one player at a time, when the user opens his row (POST /recent7), never for a roster
     let opts = fetch::Options { yuyuko: false, ..opts };
-    let state = Arc::new(Mutex::new(Served::default()));
+    let state = Arc::new(Mutex::new(Served { explain: explain.into(), ..Default::default() }));
     let desktop = std::env::var_os("RADAR_REPORT_PORT").is_some();
     if desktop {
         // The window holds the only input writer. A crash must also release this data folder.
@@ -429,14 +548,14 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     let (listener, port) = listen(port)?;
     // the shared stats cache
     let beat_version = beat.clone();
-    let relay = use_relay.then(|| relay::Relay::new(data).map_err(|e| eprintln!("共享缓存不可用: {e:#}")).ok()).flatten().map(Arc::new);
+    let relay = use_relay.then(|| relay::Relay::new(data).map_err(|e| eprintln!("共享缓存不可用: {e:#}")).ok()).flatten();
+    #[cfg(feature = "msix")]
+    let relay = relay.map(|r| if ask_only { r.ask_only() } else { r });
+    let relay = relay.map(Arc::new);
     let (log_dir, models, expected) = (make_log_dir(data)?, models_dir(data), data.join("expected.json"));
-    // for the app's window, which sends it with every POST (`http::key`)
+    // for the app's window, which sends it with every POST (`http::key`), and a scoped key for the browser layout page
     write_local_key(data, http::key()).context("写不了本机接口的密钥")?;
-    // a new install reads the battles played from now on; the older replays wait for 导入录像
-    if let Err(e) = store::start_unread(data, &local_now().replace(['-', ':'], "").replace('T', "_")) {
-        eprintln!("记不下从哪一局开始读: {e:#}");
-    }
+    radar_core::cache::replace(&data.join(http::LAYOUT_KEY_FILE), http::layout_key()).context("写不了布局页的密钥")?;
     // one table for both who add to it: the sync of finished replays and the settling of the battle just played
     let table = Arc::new(seen::Table::open(data.join(seen::FILE)));
     let store = Arc::new(Recent::open(Store::open(data.join("recent.jsonl")).with_seen(table.clone()).with_defs(models.join("defs"))));
@@ -446,9 +565,12 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     // 「导入录像」: the clicks, and how far the import is
     let (kick, kicked) = tokio::sync::mpsc::unbounded_channel();
     let importing = Arc::new(import::Status::default());
+    if let Err(e) = import::start(data, &local_now().replace(['-', ':'], "").replace('T', "_"), &store, &importing) {
+        eprintln!("记不下从哪一局开始读: {e:#}");
+    }
     let replays = vec![game_dir.join("replays"), data.join("model").join("replays")];
     // the personal correction learns from the replays already in the game folder now, and from each battle once it is settled
-    let learner = personal.then(|| learn::Learner::new(game_dir, data, models.clone()));
+    let learner = personal.then(|| learn::Learner::new(game_dir, data, models.clone()).with_history(store.clone()).sharing(shared));
     // what an import works with, for 录像回放 as well: set once the models are loaded
     let viewing: Arc<std::sync::OnceLock<Arc<import::Cfg>>> = Arc::default();
     // /history keeps the results it finds in a file that an imported backup and the replay import add to as well: one at a time
@@ -491,14 +613,27 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 }
             });
         }
-        let (unread, learns) = (data.join(store::UNREAD_BEFORE), learner.clone());
+        let (import_data, learns, held_by) = (data.to_path_buf(), learner.clone(), store.clone());
         let data = data.to_path_buf();
         let listing = listing.clone();
         let backup = Arc::new(Backup::new(data.clone(), store.clone(), listing.clone(), learner.clone()));
         let viewing = viewing.clone();
         let feedback_relay = Arc::new(Mutex::new(relay.clone()));
+        let reply_kick = Arc::new(tokio::sync::Notify::new());
         let feedback_lock = Arc::new(Mutex::new(()));
         let serve_rt = tokio::runtime::Handle::current();
+        {
+            let (poll_data, poll_relay, poll_kick) = (data.clone(), feedback_relay.clone(), reply_kick.clone());
+            tokio::spawn(async move {
+                loop {
+                    poll_feedback_replies_once(&poll_data, &poll_relay).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(REPLY_POLL_SECS)) => {}
+                        _ = poll_kick.notified() => {}
+                    }
+                }
+            });
+        }
         let fb_ctx = FeedbackCtx {
             data: data.clone(),
             game_dir: game_dir.to_path_buf(),
@@ -510,6 +645,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             served: state.clone(),
             store: store.clone(),
             relay: feedback_relay,
+            reply_kick,
             runtime: Some(serve_rt.clone()),
             lock: feedback_lock,
             app_version: beat_version,
@@ -523,6 +659,11 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             Arc::new(fetch::vortex_http()?),
         );
         let long = move |path: &str, body: &str| -> Option<http::Job> {
+            // the layout page's save: any JSON object, the window reads what it knows of it
+            if let Some(expected) = http::layout_post_if_match(path) {
+                let (dir, text, expected) = (layout.clone(), body.to_string(), expected.map(str::to_owned));
+                return Some(Box::new(move || save_layout_if_match(&dir, &text, expected.as_deref())));
+            }
             let import = match path {
                 // the body is the account id; the server is the battle's, or else the one its id belongs to
                 "/recent7" => {
@@ -542,14 +683,19 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                     let region = served.lock().unwrap().region.or_else(|| game::Region::from_account(id.trim().parse().ok()?))?;
                     return Some(Box::new(move || seven_days(&file, region, &body, cached, &expected, &vortex, &rt)));
                 }
+                // 胜率解读 off, on, or on with its details open: from the next line on, the battle goes on as it is
+                "/explain" => {
+                    let level = body.trim().parse().ok().filter(|l| *l <= 2)?;
+                    served.lock().unwrap().explain = level;
+                    return Some(Box::new(|| "{}".into()));
+                }
                 "/feedback" => {
                     let (ctx, body) = (fb_ctx.clone(), body.to_string());
                     return Some(Box::new(move || send_feedback(&ctx, &body)));
                 }
-                // the layout page's save: any JSON object, the window reads what it knows of it
-                http::LAYOUT => {
-                    let (dir, text) = (layout.clone(), body.to_string());
-                    return Some(Box::new(move || save_layout(&dir, &text)));
+                http::FEEDBACK_REPLIES_READ => {
+                    let (dir, body) = (fb_ctx.data.clone(), body.to_string());
+                    return Some(Box::new(move || mark_replies_read_json(&dir, &body)));
                 }
                 "/backup/export" => false,
                 "/backup/import" => true,
@@ -572,11 +718,18 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             if base == "/recent" {
                 return Some(recent(&store, &importing, &replays, &data, &local_now(), account).to_string());
             }
+            // how far the POST of the same name is, in percent
+            if base == "/replay-view" {
+                return Some(import::viewed().to_string());
+            }
+            if base == http::FEEDBACK_REPLIES {
+                return Some(feedback_replies_json(&data));
+            }
             match base.strip_prefix("/history")? {
                 "" => {
                     let _held = listing.lock().unwrap_or_else(|e| e.into_inner());
                     let mut items = history::list(&logs, &replays, &results, &defs);
-                    if let Some(sel) = account {
+                    if let Some(sel) = account.filter(|a| *a != ALL) {
                         let default_id = store
                             .rows()
                             .iter()
@@ -618,16 +771,14 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
             }
         };
         let import = move || {
-            // the older replays too, from now on: the import's sync and the personal correction read them
-            match remove_unread(&unread) {
-                Ok(true) => eprintln!("导入录像：以后旧录像也读"),
-                Ok(false) => {}
-                Err(e) => eprintln!("删不掉 {}: {e:#}", unread.display()),
+            // without its bound on disk an import would leave the older replays to the next ordinary sync
+            if import::go(&import_data, &clicked, &held_by).is_none() {
+                return;
             }
+            eprintln!("导入录像：早于 {} 的录像不读", store::unread_before(&import_data).unwrap_or_default());
             if let Some(l) = &learns {
                 l.kick();
             }
-            clicked.begin();
             _ = kick.send(());
         };
         std::thread::spawn(move || http::http(listener, &state, history, import, long));
@@ -687,14 +838,15 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     // the online count, at start and hourly while 匿名统计 is on; the region only with the shared cache's switch too
     let beats = beat.and_then(|version| Some((relay.clone().or_else(|| relay::Relay::new(data).map(Arc::new).map_err(|e| eprintln!("在线统计不可用: {e:#}")).ok())?, version)));
     if let Some((r, version)) = beats {
-        // shortcut: the region found at start; a game moved to another server is counted on the old one until a restart
+        // shortcut: the region and the language found at start; a game moved to another server, or a window switched to
+        // another language, is counted on the old one until a restart
         // a region guessed at start (`startup_region` / `initial_region`) is not counted as one
-        let region = (use_relay && region_known).then_some(region);
+        let region = (use_relay && !ask_only && region_known).then_some(region);
         tokio::spawn(async move {
             let mut every = tokio::time::interval(Duration::from_secs(3600));
             loop {
                 every.tick().await;
-                let _ = r.beat(region, &version).await;
+                let _ = r.beat(region, &version, lang.as_deref()).await;
             }
         });
     }
@@ -708,16 +860,12 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     match preload.await {
         Ok(true) => {
             if let Some(st) = crate::preload::stats() {
-                eprintln!("联合模型预热完成: LIB_ID={} joint_ready=true edition={} ({:.1} ms)", st.lib_id, crate::preload::edition(Some(st)), st.elapsed_ms);
+                eprintln!("联合模型预热完成: LIB_ID={} joint_ready=true ({:.1} ms)", st.lib_id, st.elapsed_ms);
             }
         }
         Ok(false) => {
             if let Some(st) = crate::preload::stats() {
-                if st.disabled {
-                    eprintln!("联合模型已通过 RADAR_JOINT=0 关闭: LIB_ID={} joint_ready=false edition=disabled，使用原模型", st.lib_id);
-                } else {
-                    eprintln!("联合模型不可用: LIB_ID={} joint_ready=false edition={}，回退原模型", st.lib_id, crate::preload::edition(Some(st)));
-                }
+                eprintln!("联合模型不可用: LIB_ID={} joint_ready=false，回退原模型", st.lib_id);
             }
         }
         Err(e) => eprintln!("联合模型预热任务异常 ({e})，回退原模型"),
@@ -725,16 +873,16 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
     let plans = Plans::load(opts.mode).map_err(|e| eprintln!("没有方案 A 模型，用原来的赛前模型: {e:#}")).ok();
     let blame = live::model::Blame::load();
     {
-        let cfg = Arc::new(import::Cfg { data: data.into(), models: models.clone(), region, opts, personal, replays, plans, blame, listing: listing.clone(), view_busy: Default::default() });
+        let cfg = Arc::new(import::Cfg { data: data.into(), models: models.clone(), region, opts, personal, replays, plans, blame, listing: listing.clone(), uploads: if relay.is_some() { uploads.clone() } else { Vec::new() }, view_busy: Default::default() });
         let _ = viewing.set(cfg.clone());
         // the personal correction's battles without seats get their players looked up: stats alone, whatever 设置 has on
         if let Some(l) = &learner {
-            let lookups = import::Cfg { data: data.into(), models: models.clone(), region, opts: fetch::Options { mode: radar_core::plan_a::Mode::NoApi, ..Default::default() }, personal: false, replays: vec![game_dir.join("replays")], plans: None, blame: None, listing, view_busy: Default::default() };
+            let lookups = import::Cfg { data: data.into(), models: models.clone(), region, opts: fetch::Options { mode: radar_core::plan_a::Mode::NoApi, ..Default::default() }, personal: false, replays: vec![game_dir.join("replays")], plans: None, blame: None, listing, uploads: Vec::new(), view_busy: Default::default() };
             tokio::spawn(import::seats_for_learning(Arc::new(lookups), store.clone(), state.clone(), importing.clone(), l.clone()));
         }
         tokio::spawn(import::run(cfg, store, state.clone(), importing, kicked, Arc::new(|file: &Path| live::replay::read(file)), Arc::new(import::fill), learner.clone()));
     }
-    let mut settle = Settle { settler: Settler::new(log_dir.clone(), game_dir.join("replays"), blame).with_due(expected).with_defs(models.join("defs")).with_seen(table).with_gate(recheck_done.clone()), current: String::new(), state: state.clone(), learner };
+    let mut settle = Settle { settler: Settler::new(log_dir.clone(), game_dir.join("replays"), blame).with_due(expected).with_defs(models.join("defs")).with_seen(table).with_gate(recheck_done.clone()).with_results(relay.clone().filter(|_| uploads.iter().any(|m| m == "pvp"))), current: String::new(), state: state.clone(), learner };
     loop {
         match queued.take().or_else(|| new_battle(game_dir, &mut seen)) {
             Some((file, arena)) => {
@@ -863,17 +1011,28 @@ pub(crate) struct Recent {
     ready: AtomicBool,
     /// The store's, read while a sync holds its lock.
     progress: Arc<Progress>,
+    /// The store's (`Store::held`), set while a sync holds its lock.
+    held: Arc<Mutex<Option<String>>>,
 }
 
 impl Recent {
     pub(crate) fn open(store: Store) -> Self {
         let seen = store.seen_table();
-        Self { rows: Mutex::new(store.rows().to_vec()), progress: store.progress(), store: Mutex::new(store), seen, ready: AtomicBool::new(false) }
+        Self { rows: Mutex::new(store.rows().to_vec()), progress: store.progress(), held: store.held(), store: Mutex::new(store), seen, ready: AtomicBool::new(false) }
+    }
+
+    /// Sets `Store::held`. Never waits for a sync: a click comes here on the thread that answers /battle and /live.
+    pub(crate) fn hold_from(&self, id: Option<String>) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = id;
     }
 
     /// Takes the finished replays without a row into `store` (this one's, locked), then into the copy.
     fn sync(&self, store: &mut Store, replays: &[PathBuf], logs: &Path) {
-        match store.sync(replays, logs) {
+        self.sync_since(store, replays, logs, None);
+    }
+
+    fn sync_since(&self, store: &mut Store, replays: &[PathBuf], logs: &Path, since: Option<&str>) {
+        match store.sync_since(replays, logs, since) {
             Ok(_) => {
                 let mut rows = self.rows.lock().unwrap();
                 // not only new rows: old ones read once more (开局预判) change in place
@@ -887,7 +1046,16 @@ impl Recent {
 
     /// `sync` now, after the one that may be running: the replay import needs every row before it looks for battles.
     pub(crate) fn sync_now(&self, replays: &[PathBuf], logs: &Path) {
-        self.sync(&mut self.store.lock().unwrap(), replays, logs);
+        self.sync_now_since(replays, logs, None);
+    }
+
+    /// `sync_now` bounded to replays at or after `since` (when `Some`).
+    pub(crate) fn sync_now_since(&self, replays: &[PathBuf], logs: &Path, since: Option<&str>) {
+        self.sync_since(&mut self.store.lock().unwrap(), replays, logs, since);
+    }
+
+    pub(crate) fn with_rows<T>(&self, f: impl FnOnce(&[Row]) -> T) -> T {
+        f(&self.rows.lock().unwrap())
     }
 
     /// The rows as of the last sync or merge.
@@ -920,8 +1088,9 @@ impl Recent {
 
 /// The body of /recent as of `now` (`2026-12-12T04:30:00`, local time): new replays first unless a sync is already
 /// running, then the random summary, per-mode `summaries` (`pvp`, `ranked`, `clan`), battles of all three modes with
-/// their mode and verdict, and the ships in them. Expected values and ships only from disk: no download here. When
-/// `rows` span multiple accounts, `account` selects one (defaulting to the account of the most recent battle).
+/// their mode and verdict, and the ships in them. Expected values and ships only from disk: no download here. Of the
+/// account last played; `account` asks for another one, or for `ALL` together (in time order through their ids). Legacy
+/// rows without an account belong to the one last played.
 fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
     let store = if recent.ready.load(Ordering::Acquire) { recent.store.try_lock().ok() } else { None };
     let syncing = store.is_none();
@@ -961,7 +1130,7 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
     let mut accounts: Vec<(i64, String, Option<game::Region>, String)> = by_acc.into_iter().map(|(id, (last, reg, name))| (id, last, reg, name)).collect();
     accounts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let default_id = accounts.first().map(|a| a.0);
-    let selected = account.filter(|id| accounts.iter().any(|a| a.0 == *id)).or(default_id);
+    let selected = if account == Some(ALL) { None } else { account.filter(|id| accounts.iter().any(|a| a.0 == *id)).or(default_id) };
     let rows: Vec<Row> = match selected {
         Some(sel) => all_rows.into_iter().filter(|r| r.account == Some(sel) || (r.account.is_none() && Some(sel) == default_id)).collect(),
         None => all_rows,
@@ -996,12 +1165,13 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
         .map(|r| {
             let mut v = serde_json::json!(summary::brief(r, verdicts.get(r.id.as_str()).copied().unwrap_or(""), &expected));
             v["mode"] = serde_json::json!(r.mode);
+            if let Some(m) = r.log.mistakes.filter(|_| r.mode == "clan") {
+                v["mistakes"] = serde_json::json!(m);
+            }
             (r.id.clone(), v)
         })
         .collect();
     // each row's ship in its realm's table, by the client version it was played on (an id can be two ships)
-    // shortcut: keyed by id, so one answer holding both realms' rows of a shared id shows one of them; split the map if
-    // the all-accounts view ever mixes realms in earnest
     let tables = [false, true].map(|lesta| ships::Catalog::load_for(Some(data.join("ships-extra.json")), lesta));
     let ships: serde_json::Map<String, serde_json::Value> = rows
         .iter()
@@ -1009,7 +1179,7 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
         .filter(|(r, catalog)| catalog.tier(&r.ship).is_some())
         .map(|(r, catalog)| {
             let s = catalog.get(&r.ship);
-            (r.ship.clone(), serde_json::json!({ "name": s.name, "tier": s.tier, "kind": s.kind, "nation": s.nation, "lesta": s.lesta }))
+            (r.ship_key().into_owned(), serde_json::json!({ "name": s.name, "tier": s.tier, "kind": s.kind, "nation": s.nation, "lesta": s.lesta }))
         })
         .collect();
     let (p, n) = (&recent.progress, Ordering::Relaxed);
@@ -1022,7 +1192,7 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
             serde_json::json!({ "id": id, "region": reg, "name": label })
         })
         .collect();
-    serde_json::json!({ "summary": summary, "summaries": summaries, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json(), "unread_before": store::unread_before(data) })
+    serde_json::json!({ "summary": summary, "summaries": summaries, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json(), "unread_before": store::unread_prompt(data) })
 }
 
 /// This moment in the machine's local time, as recent.jsonl stamps battles: `2026-12-12T04:30:00`.
@@ -1054,7 +1224,17 @@ impl Settle {
         let Some((id, line)) = self.settler.poll() else { return };
         eprintln!("{id}: 换成录像里的结算伤害");
         if let Some(l) = &self.learner {
-            l.kick();
+            l.settled();
+        }
+        if let Some(r) = self.settler.results.clone() {
+            let file = self.settler.log(&id);
+            tokio::spawn(async move {
+                let read = tokio::task::spawn_blocking(move || upload::settled(&std::fs::read(file).ok()?)).await;
+                if let Some(mut settled) = read.ok().flatten() {
+                    settled.players.iter_mut().for_each(|p| p.rec = None); // the server takes those from the packs only
+                    r.put_result(settled).await;
+                }
+            });
         }
         if id == self.current {
             let mut s = self.state.lock().unwrap();
@@ -1304,6 +1484,21 @@ mod tests {
         assert_eq!((first.as_deref(), again, still, second.as_deref()), (Some("18.12.2026 10:00:00"), false, false, Some("18.12.2026 10:20:00")));
     }
 
+    /// A click sets the import's start in memory on the HTTP thread, which must not stand still for a sync.
+    #[test]
+    fn holding_a_start_does_not_wait_for_a_sync() {
+        let recent = Arc::new(Recent::open(Store::open(std::env::temp_dir().join("potato-radar-no-such-recent.jsonl"))));
+        let syncing = recent.store.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = recent.clone();
+        std::thread::spawn(move || {
+            other.hold_from(Some("20261123_100000".into()));
+            _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10)).expect("waited for the sync");
+        assert_eq!(syncing.held().lock().unwrap().as_deref(), Some("20261123_100000"));
+    }
+
     /// /recent over a temp data folder holding `files`, after the startup sync, with the store's lock held or not.
     fn recent_in(name: &str, files: &[(&str, String)], held: bool) -> serde_json::Value {
         let data = std::env::temp_dir().join(format!("potato-radar-recent-{name}-{}", std::process::id()));
@@ -1320,7 +1515,7 @@ mod tests {
             store.progress.done.store(3, Ordering::Relaxed);
             store.progress.total.store(85, Ordering::Relaxed);
         }
-        let body = recent(&store, &import::Status::default(), &[data.join("no-replays")], &data, "2026-12-12T04:30:00", None);
+        let body = recent(&store, &import::Status::default(), &[data.join("no-replays")], &data, "2026-12-12T04:30:00", Some(ALL));
         std::fs::remove_dir_all(&data).unwrap();
         body
     }
@@ -1345,6 +1540,7 @@ mod tests {
 
     #[test]
     fn recent_adds_up_the_stored_rows() {
+        if radar_model_sys::is_stub() { return; }
         fn close(a: &serde_json::Value, b: &serde_json::Value) -> bool {
             use serde_json::Value;
             match (a, b) {
@@ -1453,6 +1649,35 @@ mod tests {
     }
 
     #[test]
+    fn recent_tells_the_mistakes_of_clan_battles_only() {
+        let (_, expected) = fixture_rows();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../radar-core/tests/fixtures/recent_rows.json")).unwrap();
+        let row = |id: &str, mode: &str, mistakes: serde_json::Value| {
+            let mut r = fixture["rows"][0].clone();
+            (r["id"], r["mode"], r["start"]) = (id.into(), mode.into(), "2026-12-11T23:00:00".into());
+            if !mistakes.is_null() {
+                r["mistakes"] = mistakes;
+            }
+            format!("{r}\n")
+        };
+        let made = serde_json::json!({ "torpedoes": 2, "focused": 0, "ap": 1 });
+        let none = serde_json::json!({ "torpedoes": 0, "focused": 0, "ap": 0 });
+        let rows = [
+            row("20261211_230000", "clan", made.clone()),
+            row("20261211_231000", "clan", none.clone()),
+            row("20261211_232000", "clan", serde_json::Value::Null),
+            row("20261211_233000", "pvp", made.clone()),
+            row("20261211_234000", "ranked", made.clone()),
+        ];
+        let got = recent_in("mistakes", &[("recent.jsonl", rows.concat()), ("expected.json", expected)], false);
+        let of = |id: &str| got["battles"][id].get("mistakes").cloned();
+        // the three counts and nothing else; not known is left out, as an older backend leaves it
+        assert_eq!((of("20261211_230000"), of("20261211_231000"), of("20261211_232000")), (Some(made), Some(none), None));
+        assert!(got["battles"]["20261211_232000"].is_object() && of("20261211_233000").is_none() && of("20261211_234000").is_none());
+        assert!(!got["summary"].to_string().contains("mistakes") && !got["summaries"].to_string().contains("mistakes"));
+    }
+
+    #[test]
     fn recent_without_rows_is_empty() {
         let got = recent_in("empty", &[], false);
         assert_eq!(got["battles"], serde_json::json!({}));
@@ -1530,7 +1755,7 @@ mod tests {
         let mut rows: Vec<Row> = rows_text.lines().take(3).map(|l| serde_json::from_str(l).unwrap()).collect();
         (rows[0].id, rows[0].region, rows[0].account) = ("20261201_100000".into(), Some(game::Region::Na), None);
         // no region: its account tells it
-        (rows[1].id, rows[1].region, rows[1].account) = ("20261210_100000".into(), None, Some(676_290_577));
+        (rows[1].id, rows[1].region, rows[1].account) = ("20261210_100000".into(), None, Some(500_000_901));
         // the newest tells nothing (a row merged from an older backup): passed over
         (rows[2].id, rows[2].region, rows[2].account) = ("20261215_100000".into(), None, None);
 
@@ -1562,18 +1787,18 @@ mod tests {
     }
 
     #[test]
-    fn recent_separates_accounts_and_defaults_to_latest() {
+    fn recent_is_of_the_account_last_played_unless_asked_for_another_or_all() {
         let data = std::env::temp_dir().join(format!("potato-radar-multi-acct-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         let (rows_text, expected) = fixture_rows();
         let mut rows: Vec<Row> = rows_text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        // First 2 rows -> EU (676290577, older), rest -> ASIA (2031646775, newer)
+        // First 2 rows -> EU (500000901, older), rest -> ASIA (2000000910, newer)
         for (i, r) in rows.iter_mut().enumerate() {
             if i < 2 {
-                (r.account, r.region, r.name) = (Some(676_290_577), Some(game::Region::Eu), Some("gabaleuro".into()));
+                (r.account, r.region, r.name) = (Some(500_000_901), Some(game::Region::Eu), Some("gasomeeuro".into()));
             } else {
-                (r.account, r.region, r.name) = (Some(2_031_646_775), Some(game::Region::Asia), Some("gabale".into()));
+                (r.account, r.region, r.name) = (Some(2_000_000_910), Some(game::Region::Asia), Some("gasome".into()));
             }
         }
         let text: String = rows.iter().map(|r| format!("{}\n", serde_json::to_string(r).unwrap())).collect();
@@ -1582,18 +1807,56 @@ mod tests {
         let store = Recent::open(Store::open(data.join("recent.jsonl")));
         store.ready.store(true, Ordering::Release);
 
-        let default_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", None);
-        assert_eq!(default_ans["account"], 2_031_646_775);
-        assert_eq!(default_ans["accounts"].as_array().unwrap().len(), 2);
-        assert_eq!(default_ans["accounts"][0]["id"], 2_031_646_775);
-        assert_eq!(default_ans["accounts"][1]["id"], 676_290_577);
-        assert_eq!(default_ans["battles"].as_object().unwrap().len(), 65);
+        let all_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(ALL));
+        assert_eq!(all_ans["account"], serde_json::Value::Null, "of no one account");
+        assert_eq!(all_ans["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(all_ans["accounts"][0]["id"], 2_000_000_910);
+        assert_eq!(all_ans["accounts"][1]["id"], 500_000_901);
+        assert_eq!(all_ans["battles"].as_object().unwrap().len(), 67, "2 older EU battles and 65 ASIA battles");
+        assert!(all_ans["battles"].as_object().unwrap().contains_key(&rows[0].id), "EU rows are in the merged answer too");
+        assert!(all_ans["battles"].as_object().unwrap().contains_key(&rows[64].id), "ASIA rows are in the merged answer");
 
-        let eu_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(676_290_577));
-        assert_eq!(eu_ans["account"], 676_290_577);
+        // the account last played, unasked, and when the one asked for is not in the records
+        for account in [None, Some(2_000_000_910), Some(1)] {
+            let ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", account);
+            assert_eq!((&ans["account"], ans["battles"].as_object().unwrap().len()), (&2_000_000_910.into(), 65), "{account:?}");
+        }
+
+        let eu_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(500_000_901));
+        assert_eq!(eu_ans["account"], 500_000_901);
         assert_eq!(eu_ans["battles"].as_object().unwrap().len(), 2);
-        assert_eq!(split_account_query("/recent?account=676290577"), ("/recent", Some(676_290_577)));
+        assert_eq!(split_account_query("/recent?account=500000901"), ("/recent", Some(500_000_901)));
+        assert_eq!(split_account_query("/recent?account=all"), ("/recent", Some(ALL)));
+        assert_eq!(split_account_query("/recent"), ("/recent", None));
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// 全部账号 of a player of both realms: an id both have is two ships (3340711376: WG's Rodina Golden, tier 10,
+    /// Lesta's Nesokrushimy, tier 11), each with its own name and its own line, in 长期画像 too.
+    #[test]
+    fn recent_keeps_the_ships_of_the_two_realms_apart() {
+        let (rows_text, expected) = fixture_rows();
+        let base: serde_json::Value = serde_json::from_str(rows_text.lines().next().unwrap()).unwrap();
+        let rows: String = (0..6)
+            .map(|i| {
+                let lesta = i % 2 == 1;
+                let mut r = base.clone();
+                (r["id"], r["start"]) = (format!("20261211_20{i}000").into(), format!("2026-12-11T20:{i}0:00").into());
+                (r["ship"], r["mode"], r["win"], r["draw"], r["without"]) = ("3340711376".into(), "pvp".into(), true.into(), false.into(), 0.4.into());
+                (r["version"], r["account"], r["region"]) = if lesta { ("26.12".into(), 1_234_567.into(), "RU".into()) } else { ("15.11".into(), 2_000_000_910.into(), "ASIA".into()) };
+                format!("{r}\n")
+            })
+            .collect();
+        let got = recent_in("realms", &[("recent.jsonl", rows), ("expected.json", expected)], false);
+        assert_eq!((got["account"].is_null(), got["accounts"].as_array().unwrap().len()), (true, 2));
+        let ship = |key: &str| (got["ships"][key]["name"].as_str().unwrap().to_string(), got["ships"][key]["tier"].as_u64().unwrap(), got["ships"][key]["lesta"].as_bool().unwrap());
+        assert_eq!(ship("3340711376"), ("Rodina Golden".into(), 10, false));
+        assert_eq!(ship("3340711376L"), ("Nesokrushimy".into(), 11, true));
+        assert_eq!((&got["battles"]["20261211_200000"]["ship"], &got["battles"]["20261211_201000"]["ship"]), (&"3340711376".into(), &"3340711376L".into()));
+        let mut lines: Vec<(&str, u64)> = got["summary"]["periods"]["7d"]["ships"].as_array().unwrap().iter().map(|s| (s["ship"].as_str().unwrap(), s["battles"].as_u64().unwrap())).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [("3340711376", 3), ("3340711376L", 3)]);
+        assert_eq!(got["portrait"]["turned"], serde_json::json!([["3340711376", 3, 3], ["3340711376L", 3, 3]]));
     }
 
     #[test]
@@ -1610,7 +1873,7 @@ mod tests {
         // Mark the first row's id as having a bot seat in seen.jsonl
         std::fs::write(
             data.join(seen::FILE),
-            format!("{{\"id\":\"{}\",\"win\":true,\"p\":[[-1000001,1,1,100,1000,1,600],[2007854337,1,1,200,2000,1,600]]}}\n", bot_row.id),
+            format!("{{\"id\":\"{}\",\"win\":true,\"p\":[[-1000001,1,1,100,1000,1,600],[2000000901,1,1,200,2000,1,600]]}}\n", bot_row.id),
         )
         .unwrap();
         let table = Arc::new(seen::Table::open(data.join(seen::FILE)));
@@ -1642,6 +1905,7 @@ mod tests {
             served: Arc::default(),
             store: Arc::new(Recent::open(Store::open(data.join("recent.jsonl")))),
             relay: Arc::default(),
+            reply_kick: Arc::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
             lock: Arc::default(),
             app_version: Some("0.1.13".into()),
@@ -1725,11 +1989,11 @@ mod tests {
         ctx.served.lock().unwrap().battle = Some(
             serde_json::json!({
                 "region": "eu",
-                "allies": { "players": [{ "is_self": true, "account_id": "676290577", "name": "LivePlayer" }] }
+                "allies": { "players": [{ "is_self": true, "account_id": "500000901", "name": "LivePlayer" }] }
             })
             .to_string(),
         );
-        assert_eq!(own_identity(&ctx), (Some(676_290_577), Some(game::Region::Eu), Some("LivePlayer".into())));
+        assert_eq!(own_identity(&ctx), (Some(500_000_901), Some(game::Region::Eu), Some("LivePlayer".into())));
 
         // 6. On-demand Relay construction when started without --relay (ctx.relay == None)
         let dir2 = std::env::temp_dir().join(format!("potato-radar-fb-ondemand-{}", std::process::id()));
@@ -1940,6 +2204,7 @@ mod tests {
             plans: None,
             blame: None,
             listing: Arc::default(),
+            uploads: Vec::new(),
             view_busy: Default::default(),
         }));
         let mut refresher = Some(refresh::Refresher::new(&dir, &logs, vec!["pvp".into()]));
@@ -2107,6 +2372,64 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn save_layout_rejects_stale_etag_and_preserves_earlier_save() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-layout-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("layout.json");
+
+        // Both tabs load before layout.json exists -> both see "none"
+        let base0 = current_layout_etag(&file).unwrap();
+        assert_eq!(base0, http::LAYOUT_NONE_ETAG);
+
+        // Tab A creates layout.json first
+        let a0 = r#"{"ape":true,"group":true,"mini":["Target1"]}"#;
+        let r_a0: serde_json::Value = serde_json::from_str(&save_layout_if_match(&dir, a0, Some(&base0))).unwrap();
+        assert_eq!(r_a0["ok"], true);
+        let etag1 = r_a0["etag"].as_str().unwrap().to_string();
+        assert_eq!(etag1, current_layout_etag(&file).unwrap());
+
+        // Tab B still carries "none" -> rejected without overwriting Tab A
+        let r_b0: serde_json::Value = serde_json::from_str(&save_layout_if_match(&dir, r#"{"ape":false}"#, Some(&base0))).unwrap();
+        assert_eq!(r_b0["conflict"], true);
+        assert!(r_b0["error"].is_string());
+        assert_eq!(r_b0["etag"], etag1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), a0);
+
+        // Both tabs now hold etag1; Tab A changes roster and saves -> etag2
+        let a1 = r#"{"ape":false,"group":false,"mini":["Target1"]}"#;
+        let r_a1: serde_json::Value = serde_json::from_str(&save_layout_if_match(&dir, a1, Some(&etag1))).unwrap();
+        assert_eq!(r_a1["ok"], true);
+        let etag2 = r_a1["etag"].as_str().unwrap().to_string();
+        assert_ne!(etag2, etag1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), a1);
+
+        // Tab B edits mini panel with stale etag1 -> rejected, disk still keeps Tab A's roster edit
+        let b_stale = r#"{"ape":true,"group":true,"mini":["Sink"]}"#;
+        let r_b1: serde_json::Value = serde_json::from_str(&save_layout_if_match(&dir, b_stale, Some(&etag1))).unwrap();
+        assert_eq!(r_b1["conflict"], true);
+        assert!(r_b1["error"].is_string());
+        assert_eq!(r_b1["etag"], etag2);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), a1);
+
+        // Tab B reloads (gets etag2), applies its mini change on top of A's state, and saves -> succeeds
+        let reloaded = current_layout_etag(&file).unwrap();
+        assert_eq!(reloaded, etag2);
+        let b_merged = r#"{"ape":false,"group":false,"mini":["Sink"]}"#;
+        let r_b2: serde_json::Value = serde_json::from_str(&save_layout_if_match(&dir, b_merged, Some(&reloaded))).unwrap();
+        assert_eq!(r_b2["ok"], true);
+        let etag3 = r_b2["etag"].as_str().unwrap().to_string();
+        assert_ne!(etag3, etag2);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), b_merged);
+
+        // Legacy caller without expected ETag still saves unconditionally
+        let r_legacy: serde_json::Value = serde_json::from_str(&save_layout(&dir, r#"{"ape":true}"#)).unwrap();
+        assert_eq!(r_legacy["ok"], true);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"ape":true}"#);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_dangling_junction_at_live_log_does_not_stop_serve() {
@@ -2134,14 +2457,20 @@ mod tests {
         std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
         std::fs::write(dir.join("elsewhere").join("keep.txt"), "keep").unwrap();
         let unread = dir.join("unread-before.txt");
-        let absent = remove_unread(&unread).unwrap();
-        std::fs::write(&unread, "x").unwrap();
-        let plain = remove_unread(&unread).unwrap() && radar_core::own::absent(&unread);
+        store::move_unread_earlier(&dir, "20261123_100000").unwrap();
+        let written = store::unread_before(&dir).as_deref() == Some("20261123_100000") && store::unread_prompt(&dir).is_none();
+        std::fs::write(&unread, "20261223_100000").unwrap();
+        let plain = store::move_unread_earlier(&dir, "20261123_100000").is_ok()
+            && store::unread_before(&dir).as_deref() == Some("20261123_100000")
+            && store::unread_prompt(&dir).is_none();
+        std::fs::remove_file(&unread).unwrap();
         radar_core::own::junction(&unread, &dir.join("elsewhere")).unwrap();
-        let linked = remove_unread(&unread).is_err() && !radar_core::own::absent(&unread) && dir.join("elsewhere").join("keep.txt").is_file();
+        let linked = store::move_unread_earlier(&dir, "20261123_100000").is_err()
+            && !radar_core::own::absent(&unread)
+            && dir.join("elsewhere").join("keep.txt").is_file();
         let _ = std::fs::remove_dir(&unread);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(!absent && plain && linked);
+        assert!(written && plain && linked);
     }
 
     #[test]
@@ -2264,5 +2593,465 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(accepts.load(Ordering::Relaxed), 1, "seven_days must reuse pooled connection on serve runtime; seen={:?}", *seen.lock().unwrap());
+    }
+
+    #[test]
+    fn feedback_replies_json_and_mark_read_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-fb-replies-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "F20261226-0123abcd";
+        radar_core::feedback::record_sent_note(&dir, id, "原消息", "2026-12-26T01:00:00Z").unwrap();
+        radar_core::feedback::merge_replies(
+            &dir,
+            vec![radar_core::feedback::AuthorReply {
+                id: id.into(),
+                rev: 1,
+                text: "已收到".into(),
+                replied_at_utc: "2026-12-26T02:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+        let before: serde_json::Value = serde_json::from_str(&feedback_replies_json(&dir)).unwrap();
+        assert_eq!(before["unread"], 1);
+        assert_eq!(before["replies"][0]["orig_text"], "原消息");
+
+        let body = serde_json::json!({ "items": [{ "id": id, "rev": 1 }] }).to_string();
+        let after: serde_json::Value = serde_json::from_str(&mark_replies_read_json(&dir, &body)).unwrap();
+        assert_eq!(after["unread"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feedback_replies_http_end_to_end_read_and_mark_read() {
+        use std::io::{Read, Write};
+
+        let dir = std::env::temp_dir().join(format!("potato-radar-fb-replies-http-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let id = "F20261226-0123abcd";
+        radar_core::feedback::record_sent_note(&dir, id, "原消息", "2026-12-26T01:00:00Z").unwrap();
+        radar_core::feedback::merge_replies(
+            &dir,
+            vec![radar_core::feedback::AuthorReply {
+                id: id.into(),
+                rev: 1,
+                text: "已收到".into(),
+                replied_at_utc: "2026-12-26T02:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let hist_dir = dir.clone();
+        let post_dir = dir.clone();
+        std::thread::spawn(move || {
+            http::http(
+                listener,
+                &Mutex::new(Served::default()),
+                move |path| {
+                    let (base, _) = split_account_query(path);
+                    (base == http::FEEDBACK_REPLIES).then(|| feedback_replies_json(&hist_dir))
+                },
+                || (),
+                move |path, body| -> Option<http::Job> {
+                    if path == http::FEEDBACK_REPLIES_READ {
+                        let (dir, body) = (post_dir.clone(), body.to_string());
+                        return Some(Box::new(move || mark_replies_read_json(&dir, &body)));
+                    }
+                    None
+                },
+            )
+        });
+
+        let exchange = |req: String| -> (String, String) {
+            let mut conn = std::net::TcpStream::connect(at).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            conn.write_all(req.as_bytes()).unwrap();
+            let mut reply = String::new();
+            conn.read_to_string(&mut reply).unwrap();
+            let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((reply.as_str(), ""));
+            (head.to_string(), body.to_string())
+        };
+
+        // 1. GET /feedback/replies -> 200 OK, unread == 1, orig_text intact
+        let (h_get1, b_get1) = exchange(format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", http::FEEDBACK_REPLIES, at.port()));
+        assert!(h_get1.starts_with("HTTP/1.1 200 OK"), "{h_get1}");
+        assert!(h_get1.contains("Content-Type: application/json"), "{h_get1}");
+        let before: serde_json::Value = serde_json::from_str(&b_get1).unwrap();
+        assert_eq!(before["unread"], 1);
+        assert_eq!(before["replies"][0]["id"], id);
+        assert_eq!(before["replies"][0]["orig_text"], "原消息");
+        assert_eq!(before["replies"][0]["text"], "已收到");
+        assert_eq!(before["replies"][0]["unread"], true);
+
+        // 2. Unauthenticated POST /feedback/replies/read -> 403 Forbidden
+        let read_body = serde_json::json!({ "items": [{ "id": id, "rev": 1 }] }).to_string();
+        for bad_headers in [
+            String::new(),
+            "Origin: https://evil.example\r\n".to_string(),
+            "Origin: http://tauri.localhost\r\n".to_string(),
+            format!("Origin: http://tauri.localhost\r\n{}: wrong-key\r\n", http::KEY_HEADER),
+        ] {
+            let (h_forbid, _) = exchange(format!(
+                "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{bad_headers}Content-Length: {}\r\n\r\n{read_body}",
+                http::FEEDBACK_REPLIES_READ,
+                at.port(),
+                read_body.len(),
+            ));
+            assert!(h_forbid.starts_with("HTTP/1.1 403 Forbidden"), "headers={bad_headers:?}, reply={h_forbid}");
+        }
+
+        // 3. Authenticated POST /feedback/replies/read -> 200 OK, unread == 0
+        let (h_post, b_post) = exchange(format!(
+            "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nOrigin: http://tauri.localhost\r\n{}: {}\r\nContent-Length: {}\r\n\r\n{read_body}",
+            http::FEEDBACK_REPLIES_READ,
+            at.port(),
+            http::KEY_HEADER,
+            http::key(),
+            read_body.len(),
+        ));
+        assert!(h_post.starts_with("HTTP/1.1 200 OK"), "{h_post}");
+        assert!(h_post.contains("Content-Type: application/json"), "{h_post}");
+        let marked: serde_json::Value = serde_json::from_str(&b_post).unwrap();
+        assert_eq!(marked["unread"], 0);
+        assert_eq!(marked["replies"][0]["unread"], false);
+
+        // 4. Re-fetch GET /feedback/replies -> persisted unread == 0
+        let (h_get2, b_get2) = exchange(format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", http::FEEDBACK_REPLIES, at.port()));
+        assert!(h_get2.starts_with("HTTP/1.1 200 OK"), "{h_get2}");
+        let after: serde_json::Value = serde_json::from_str(&b_get2).unwrap();
+        assert_eq!(after["unread"], 0);
+        assert_eq!(after["replies"][0]["orig_text"], "原消息");
+        assert_eq!(after["replies"][0]["unread"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_feedback_replies_skips_without_valid_relay_key() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Completely empty data dir (no sent feedback, no relay-key.txt) + empty relay_slot.
+        let empty_dir = std::env::temp_dir().join(format!("potato-radar-poll-replies-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_slot = Arc::new(Mutex::new(None));
+        poll_feedback_replies_once(&empty_dir, &empty_slot).await;
+        assert!(empty_slot.lock().unwrap().is_none(), "empty data dir must not populate relay_slot");
+        assert!(!empty_dir.join("relay-key.txt").exists(), "empty data dir must not create relay-key.txt");
+        let _ = std::fs::remove_dir_all(&empty_dir);
+
+        // 2. Sent feedback exists, relay_slot is None, but relay-key.txt is absent, blank, malformed, or not a plain file.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                hits_srv.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("potato-radar-poll-replies-nokey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        radar_core::feedback::record_sent_note(&dir, "F20261226-0123abcd", "测试反馈", "2026-12-26T01:00:00Z").unwrap();
+        assert!(radar_core::feedback::has_sent_feedback(&dir));
+        std::fs::write(
+            dir.join(relay::PLACE_FILE),
+            serde_json::json!({ "urls": [format!("https://{addr}")], "ca": "", "issued": 1, "public": true }).to_string(),
+        )
+        .unwrap();
+
+        let key_path = dir.join("relay-key.txt");
+        let relay_slot = Arc::new(Mutex::new(None));
+
+        // 2a. Missing relay-key.txt.
+        poll_feedback_replies_once(&dir, &relay_slot).await;
+        assert!(relay_slot.lock().unwrap().is_none(), "missing relay-key.txt must not populate relay_slot");
+        assert!(!key_path.exists(), "missing relay-key.txt must not be created");
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "missing relay-key.txt must not contact relay");
+
+        // 2b. Empty, whitespace-only, malformed, or oversized (>256B) relay-key.txt.
+        let too_long = format!("1.{}", "a".repeat(128));
+        let oversized_padded = format!("1.secret\n{}", " ".repeat(300));
+        let oversized_junk = "a".repeat(4096);
+        let bad_cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("whitespace", b"   \r\n\t "),
+            ("no-dot", b"not-a-key\n"),
+            ("empty-secret", b"1.\n"),
+            ("empty-id", b".secret\n"),
+            ("dot-only", b".\n"),
+            ("inner-space", b"1.sec ret\n"),
+            ("non-utf8", &[0xff, 0xfe]),
+            ("too-long", too_long.as_bytes()),
+            ("oversized-padded", oversized_padded.as_bytes()),
+            ("oversized-junk", oversized_junk.as_bytes()),
+        ];
+        for &(tag, content) in bad_cases {
+            std::fs::write(&key_path, content).unwrap();
+            poll_feedback_replies_once(&dir, &relay_slot).await;
+            assert!(relay_slot.lock().unwrap().is_none(), "{tag}: must not populate relay_slot");
+            assert_eq!(hits.load(Ordering::Relaxed), 0, "{tag}: must not contact relay");
+            assert_eq!(std::fs::read(&key_path).unwrap().as_slice(), content, "{tag}: must not overwrite relay-key.txt");
+        }
+        std::fs::remove_file(&key_path).unwrap();
+
+        // 2c. Non-plain file (directory / Windows junction) rejected by own::file.
+        std::fs::create_dir(&key_path).unwrap();
+        poll_feedback_replies_once(&dir, &relay_slot).await;
+        assert!(relay_slot.lock().unwrap().is_none(), "directory relay-key.txt must not populate relay_slot");
+        assert_eq!(hits.load(Ordering::Relaxed), 0, "directory relay-key.txt must not contact relay");
+        std::fs::remove_dir(&key_path).unwrap();
+
+        #[cfg(windows)]
+        {
+            let target = dir.join("outside");
+            std::fs::create_dir(&target).unwrap();
+            radar_core::own::junction(&key_path, &target).unwrap();
+            poll_feedback_replies_once(&dir, &relay_slot).await;
+            assert!(relay_slot.lock().unwrap().is_none(), "junction relay-key.txt must not populate relay_slot");
+            assert_eq!(hits.load(Ordering::Relaxed), 0, "junction relay-key.txt must not contact relay");
+            let _ = std::fs::remove_dir(&key_path);
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. Even when relay_slot already holds Some(Relay), missing/blank relay-key.txt must skip instead of running PoW registration.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hits2_srv = hits2.clone();
+        let srv2 = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener2.accept().await {
+                hits2_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(at + 4);
+                        }
+                        match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let Some(end) = head_end else { return };
+                    let head = String::from_utf8_lossy(&buf[..end]);
+                    let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                    let body = match path {
+                        "/v1/challenge" => r#"{"seed":"test","bits":0}"#,
+                        "/v1/hello" => r#"{"key":"9.registered"}"#,
+                        _ => r#"{"replies":[]}"#,
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir2 = std::env::temp_dir().join(format!("potato-radar-poll-replies-slot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        radar_core::feedback::record_sent_note(&dir2, "F20261226-0123abcd", "测试反馈", "2026-12-26T01:00:00Z").unwrap();
+        assert!(radar_core::feedback::has_sent_feedback(&dir2));
+        std::fs::write(
+            dir2.join(relay::PLACE_FILE),
+            serde_json::json!({ "urls": [format!("http://{addr2}")], "ca": "", "issued": 1, "public": false }).to_string(),
+        )
+        .unwrap();
+        let prebuilt = Arc::new(relay::Relay::new_plain_for_test(&dir2).unwrap());
+        let slot_with_relay = Arc::new(Mutex::new(Some(prebuilt)));
+
+        poll_feedback_replies_once(&dir2, &slot_with_relay).await;
+        assert_eq!(hits2.load(Ordering::Relaxed), 0, "pre-populated relay_slot without key file must not register");
+        assert!(!dir2.join("relay-key.txt").exists(), "pre-populated relay_slot must not generate relay-key.txt");
+
+        std::fs::write(dir2.join("relay-key.txt"), "   \n").unwrap();
+        poll_feedback_replies_once(&dir2, &slot_with_relay).await;
+        assert_eq!(hits2.load(Ordering::Relaxed), 0, "pre-populated relay_slot with blank key file must not register");
+        assert_eq!(std::fs::read_to_string(dir2.join("relay-key.txt")).unwrap(), "   \n");
+
+        drop(slot_with_relay);
+        srv2.abort();
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn poll_feedback_replies_fetches_when_valid_relay_key_exists() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let seen_conn = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(at + 4);
+                        }
+                        match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let Some(end) = head_end else { return };
+                    let head = String::from_utf8_lossy(&buf[..end]);
+                    let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+                    let auth = head
+                        .lines()
+                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.trim().to_string()));
+                    seen_conn.lock().unwrap().push((path, auth));
+                    let body = r#"{"replies":[{"id":"F20261226-0123abcd","rev":1,"text":"已收到","replied_at_utc":"2026-12-26T02:00:00Z"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("potato-radar-poll-replies-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "F20261226-0123abcd";
+        radar_core::feedback::record_sent_note(&dir, id, "原消息", "2026-12-26T01:00:00Z").unwrap();
+        std::fs::write(
+            dir.join(relay::PLACE_FILE),
+            serde_json::json!({ "urls": [format!("http://{addr}")], "ca": "", "issued": 1, "public": false }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("relay-key.txt"), "1.secret\n").unwrap();
+
+        let relay_slot = Arc::new(Mutex::new(Some(Arc::new(relay::Relay::new_plain_for_test(&dir).unwrap()))));
+        poll_feedback_replies_once(&dir, &relay_slot).await;
+
+        let got: serde_json::Value = serde_json::from_str(&feedback_replies_json(&dir)).unwrap();
+        assert_eq!(got["unread"], 1);
+        assert_eq!(got["replies"][0]["id"], id);
+        assert_eq!(got["replies"][0]["orig_text"], "原消息");
+        assert_eq!(got["replies"][0]["text"], "已收到");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("/v1/feedback/replies".to_string(), Some("Bearer 1.secret".to_string()))],
+        );
+
+        drop(relay_slot);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_feedback_replies_401_forgets_stale_key_without_pow_registration() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let replies_hits = Arc::new(AtomicUsize::new(0));
+        let challenge_hits = Arc::new(AtomicUsize::new(0));
+        let hello_hits = Arc::new(AtomicUsize::new(0));
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+        let replies_srv = replies_hits.clone();
+        let challenge_srv = challenge_hits.clone();
+        let hello_srv = hello_hits.clone();
+        let auth_srv = seen_auth.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let replies_conn = replies_srv.clone();
+                let challenge_conn = challenge_srv.clone();
+                let hello_conn = hello_srv.clone();
+                let auth_conn = auth_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(at + 4);
+                        }
+                        match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let Some(end) = head_end else { return };
+                    let head = String::from_utf8_lossy(&buf[..end]);
+                    let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                    let auth = head
+                        .lines()
+                        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.trim().to_string()));
+                    let (status, body) = match path {
+                        "/v1/feedback/replies" => {
+                            replies_conn.fetch_add(1, Ordering::Relaxed);
+                            auth_conn.lock().unwrap().push(auth);
+                            ("401 Unauthorized", "")
+                        }
+                        "/v1/challenge" => {
+                            challenge_conn.fetch_add(1, Ordering::Relaxed);
+                            ("200 OK", r#"{"seed":"0.abc","bits":0}"#)
+                        }
+                        "/v1/hello" => {
+                            hello_conn.fetch_add(1, Ordering::Relaxed);
+                            ("200 OK", r#"{"key":"2.fresh"}"#)
+                        }
+                        _ => ("404 Not Found", ""),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("potato-radar-poll-replies-401-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        radar_core::feedback::record_sent_note(&dir, "F20261226-0123abcd", "原消息", "2026-12-26T01:00:00Z").unwrap();
+        std::fs::write(
+            dir.join(relay::PLACE_FILE),
+            serde_json::json!({ "urls": [format!("http://{addr}")], "ca": "", "issued": 1, "public": false }).to_string(),
+        )
+        .unwrap();
+        let key_path = dir.join("relay-key.txt");
+        std::fs::write(&key_path, "1.stale\n").unwrap();
+
+        let relay_slot = Arc::new(Mutex::new(Some(Arc::new(relay::Relay::new_plain_for_test(&dir).unwrap()))));
+        poll_feedback_replies_once(&dir, &relay_slot).await;
+
+        assert_eq!(replies_hits.load(Ordering::Relaxed), 1, "must request /v1/feedback/replies once");
+        assert_eq!(challenge_hits.load(Ordering::Relaxed), 0, "401 must never trigger /v1/challenge");
+        assert_eq!(hello_hits.load(Ordering::Relaxed), 0, "401 must never trigger /v1/hello");
+        assert_eq!(*seen_auth.lock().unwrap(), vec![Some("Bearer 1.stale".to_string())]);
+        assert!(!key_path.exists(), "401 must forget stale relay-key.txt and write no replacement");
+
+        // Subsequent poll sees no key file and makes zero network requests.
+        poll_feedback_replies_once(&dir, &relay_slot).await;
+        assert_eq!(replies_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(challenge_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(hello_hits.load(Ordering::Relaxed), 0);
+        assert!(!key_path.exists());
+
+        drop(relay_slot);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

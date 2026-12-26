@@ -2,7 +2,258 @@
 # 「## 版本 日期」开一版；每条一行，先写「- 」，类别由 python tools/release.py notes 判定后换上；
 # 下面缩进两格写 tw / en / ja 三种译文。冒号前是粗体；**加粗**，==标类别色==。
 # 「  - 」开一个子项，译文缩进四格；「  img 名字.png」配图（放 assets/news，哈希由 notes 填上），
-# 「  img-tw / img-en / img-ja 名字.png」是那种语言自己的图，没有就用简中的。图名不跨版本重用。
+# 「  img-tw / img-en / img-ja 名字.png」是那种语言自己的图，繁中没有就用简中的，英日没有就不显示。图名不跨版本重用。
+## 0.1.18 2026-12-26
+新功能 **两项新成就**：WG 随机战和排位战新增「以下克上」和「白当班长」
+  tw **兩項新成就**：WG 隨機戰與排名戰新增「以下克上」與「白當班長」
+  en **Two new awards** — Giant Killer and Wasted Top are now available in WG Random and Ranked Battles.
+  ja **新しい賞が 2 つ登場**　WG 版のランダム戦とランク戦に「格上食い」と「トップ失格」を追加しました。
+改进 **壮丁与班长评价**：新增「以下克上、越级吃肉、班长炸鱼、壮丁尽力、白当班长、壮丁坐牢」六种评价
+  tw **壯丁與班長評價**：新增「以下克上、越級吃肉、班長炸魚、壯丁盡力、白當班長、壯丁坐牢」六種評價
+  en **Tier-aware reviews** — Six new verdicts take tier differences and performance into account. Lower-tier ships under focus fire are reassessed after battle.
+  ja **格下・格上艦の評価**　Tier 差と活躍に応じて 6 種類の評価を追加しました。集中砲火を受けた格下艦は戦闘後に再評価します。
+新功能 **越级 MVP**：低等级舰船在跨级对局中表现出色并获得 MVP 时，会显示专属标记
+  tw **越級 MVP**：低階艦艇在跨階對戰中表現出色並獲選 MVP 時，會顯示專屬標記
+  en **Underdog MVP** — Lower-tier ships that excel against higher tiers and earn MVP can receive a special badge.
+  ja **格上戦 MVP**　格上相手に活躍して MVP を獲得した格下艦に、専用マークが付きます。
+新功能 **跨级分房**：船名旁用「班、壮、拉」标明分房情况，每日摘要列出大壮丁和大班长的场次
+  tw **跨階分房**：艦名旁以「班、壯、拉」標明分房情況，每日摘要列出大壯丁和大班長的場次
+  en **Tier spread** — Marks by ship names identify tier gaps. Daily summaries count battles at the top and bottom of the spread.
+  ja **マッチングの Tier 差**　艦名の横にマークを表示し、トップ・ボトムでの戦闘数を日別にまとめます。
+改进 **集火判定**：判定大壮丁是否因集火过早沉没时，计入未造成伤害的命中，并考虑潜在伤害
+  tw **集火判定**：評估大壯丁是否因集火過早沉沒時，計入未造成傷害的命中，並考慮潛在傷害
+  en **Focus fire** — Reviews of early losses in bottom-tier ships now consider potential damage and hits that dealt no damage.
+  ja **集中砲火の判定**　格下艦の早期撃沈を評価する際、ダメージのない被弾と潜在ダメージも考慮します。
+新功能 **莱服领奖台**：随机战和排位战结束后，可在「重点」页查看双方 MVP 和三个奖项
+  tw **萊服頒獎台**：隨機戰與排名戰結束後，可在「重點」頁查看雙方 MVP 和三個獎項
+  en **Lesta podium** — After a Random or Ranked Battle, see both teams’ MVPs and three awards on the highlights page.
+  ja **Lesta 版の表彰台**　ランダム戦とランク戦の終了後、ハイライトで両チームの MVP と 3 種類の賞を確認できます。
+  img podium-lesta.png 24b669efee8a91809b8b122fc374657fa7c461fc6d12efa8120a13ca87f54973
+改进 **阵容排序**：同舰种、同等级的舰船按游戏内顺序排列。分舰队分组后，单独出战的舰船仍按此顺序排列（感谢 zfxsquare）
+  tw **陣容排序**：同艦種、同階級的艦艇依遊戲內順序排列。分艦隊分組後，單獨出戰的艦艇仍依此順序排列（感謝 zfxsquare）
+  en **Roster order** — Ships of the same type and tier follow the in-game order. Solo ships keep that order when divisions are grouped. Thanks to zfxsquare.
+  ja **艦艇の表示順**　同じ艦種・Tier の艦艇をゲーム内と同じ順番で表示します。分艦隊をまとめても、ソロ艦の順序は変わりません（zfxsquare さんに感謝）。
+改进 **胜率解读**：展开详情时自动收起摘要，关闭详情后恢复显示
+  tw **勝率解讀**：展開詳情時自動收合摘要，關閉詳情後恢復顯示
+  en **Win chance** — Opening the details hides the summary. Close the details to see the summary again.
+  ja **勝率の解説**　詳細を開くと概要が隠れ、閉じると再び表示されます。
+新功能 **掉线与重连**：随机战开局一分钟后，实时胜率会考虑仍在场的舰船掉线和重连。解读和回放也会标出这些变化
+  tw **斷線與重連**：隨機戰開戰一分鐘後，即時勝率會考慮仍在場的艦艇斷線和重連。解讀與重播也會標出這些變化
+  en **Disconnects** — After the first minute in Random Battles, live win chance accounts for disconnects and returns of ships still afloat. Explanations and replays mark both events.
+  ja **切断と再接続**　ランダム戦の開始 1 分後から、生存艦の切断と復帰をリアルタイム勝率に反映し、解説とリプレイにも表示します。
+改进 **组队分房**：评估分房优劣时，按同舰船的平均水平衡量分舰队所占的位置
+  tw **組隊分房**：評估分房優劣時，依同艦艇的平均水準衡量分艦隊所占的位置
+  en **Division matchmaking** — The matchup estimate now uses average performance on the same ships for your division’s slots.
+  ja **分艦隊のマッチング**　マッチングの有利・不利を測る際、自分の分艦隊を同じ艦艇の平均的な分艦隊として扱います。
+改进 **伤害目标**：以同船场均伤害为下限，降低点亮伤害的折算比例。开局分房不差、胜率降到 30% 以下时，改看等效伤害和局势差距
+  tw **傷害目標**：以同艦場均傷害為下限，降低偵察傷害的折算比例。開局分房不差、勝率跌至 30% 以下時，改看等效傷害與局勢差距
+  en **Damage goal** — Goals start at the ship’s average damage and give less weight to spotting. Below 30% in an even or favorable matchup, the panel shows equivalent damage and the gap between teams.
+  ja **ダメージ目標**　同艦の平均ダメージを下限とし、観測ダメージの比重を下げました。互角以上の組み合わせで勝率が 30% を下回ると、換算ダメージと両軍の差を表示します。
+改进 **个人修正**：单人和组队分别处理，避免重复计算。默认按账号区分，可在设置中开启「共享个人修正」。备份也会保留所需的开局记录
+  tw **個人修正**：單人和組隊分開處理，避免重複計算。預設依帳號區分，可在設定開啟「共享個人修正」。備份也會保留所需的開局紀錄
+  en **Personal adjustment** — Solo and division adjustments are handled separately without double counting. Accounts stay separate unless you enable sharing in Settings. Backups include the opening records needed for this.
+  ja **個人補正**　ソロと分艦隊を分け、二重計上を防ぎます。アカウントごとの補正は設定で共有できます。必要な開幕時の記録もバックアップに含めます。
+新功能 **多账号切换**：默认打开最近使用的账号。选择「全部账号」可按时间合并查看，下次打开时保留此选择
+  tw **多帳號切換**：預設開啟最近使用的帳號。選擇「全部帳號」可依時間合併查看，下次開啟時保留此選擇
+  en **Account switcher** — Start with the last account played or choose All accounts for a combined timeline. The app remembers that choice.
+  ja **アカウント切り替え**　初期表示は最後にプレイしたアカウントです。全アカウントの時系列表示を選ぶと、次回もその設定を使います。
+新功能 **作者回信**：收到回复时，点击顶部信封阅读。已读回信可在「帮助」中重新查看
+  tw **作者回信**：收到回覆時，點選頂部信封閱讀。已讀回信可在「說明」中重新查看
+  en **Feedback replies** — Click the envelope at the top to read a reply. Past replies remain available in Help.
+  ja **フィードバックへの返信**　上部の封筒から新着の返信を読めます。既読の返信はヘルプから再確認できます。
+改进 **OBS 采集**：可在 OBS 的「窗口采集」中单独选择小窗
+  tw **OBS 擷取**：可在 OBS 的「視窗擷取」中單獨選擇小視窗
+  en **OBS capture** — The mini window now appears separately in the Window Capture list.
+  ja **OBS 連携**　OBS のウィンドウキャプチャ一覧からミニウィンドウを個別に選べます。
+修复 **赛后复盘**：结算完成后再次刷新复盘，修正部分命中、生存信息和奖项显示
+  tw **戰後回顧**：結算完成後再次更新回顧，修正部分命中、存活資訊和獎項顯示
+  en **Battle review** — Reviews refresh after results arrive to correct missing hit, survival and award information.
+  ja **戦闘後の振り返り**　結果確定後に再読み込みし、命中・生存情報や一部の表彰の表示を修正しました。
+修复 **显示与操作**：小规模对局按实际人数判断排名，修复小窗点击偶尔失效的问题
+  tw **顯示與操作**：小規模對戰依實際人數判斷排名，修正小視窗點擊偶爾失效的問題
+  en **Display and controls** — Rank descriptions reflect the actual team size. Fixed missed clicks in Mini.
+  ja **表示と操作**　実際のチーム人数に応じて順位を評価し、ミニ表示でのクリックの取りこぼしを修正しました。
+改进 **舰船资料**：更新 WG 和莱服舰船资料及舰船强度表
+  tw **艦艇資料**：更新 WG 和萊服艦艇資料及艦艇強度表
+  en **Ship data** — Refreshed the WG and Lesta ship tables and ship strength data.
+  ja **艦艇データ**　WG 版と Lesta 版の艦艇データおよび艦艇の強さの一覧を更新しました。
+新功能 **常见问题**：帮助页补充 9 条问答，包括如何放大副屏文字、移动和缩放小窗
+  tw **常見問題**：說明頁新增 9 個問答，包括如何放大副螢幕文字、移動和縮放小視窗
+  en **Help** — Nine new answers cover topics including text size on a second monitor and how to move or resize Mini.
+  ja **ヘルプ**　サブモニターでの文字の拡大やミニウィンドウの移動・サイズ調整など、9 件の質問と回答を追加しました。
+修复 **小窗锁定**：战斗中隐藏鼠标指针时，开火不再误触锁图标
+  tw **小視窗鎖定**：戰鬥中隱藏滑鼠游標時，開火不再誤觸鎖定圖示
+  en **Mini lock** — Firing while the game hides the pointer no longer triggers the padlock.
+  ja **ミニ表示のロック**　ゲーム中にカーソルが非表示のとき、射撃してもロックアイコンが反応しなくなりました。
+修复 **重复启动**：再次打开程序时，新窗口会接替使用同一数据目录的旧窗口
+  tw **重複啟動**：再次開啟程式時，新視窗會接替使用同一資料夾的舊視窗
+  en **Relaunching** — Opening the app again replaces the previous window using the same data folder.
+  ja **再起動**　同じデータフォルダーを使うアプリをもう一度開くと、新しいウィンドウに切り替わります。
+修复 **界面设置**：同时打开多个设置页时，保存前会检查其他页面是否已修改布局
+  tw **介面設定**：同時開啟多個設定頁時，儲存前會檢查其他頁面是否已修改版面
+  en **Layout settings** — Saving now checks for changes made in another tab.
+  ja **画面設定**　保存する前に、別のタブでレイアウトが変更されていないか確認します。
+## 0.1.17 2026-12-24
+注意 **圣诞快乐**：星光引航，平安归港，祝各位舰长圣诞快乐
+  tw **聖誕快樂**：星光引航，平安歸港，祝各位艦長聖誕快樂
+  en **Merry Christmas**: fair seas and a safe return to port to every captain
+  ja **メリークリスマス**：艦長のみなさん、楽しいクリスマスをお過ごしください
+  img christmas.png dd857f28d370fbab9f63cab4c744e0d4e6ee1a4dae82403ef82b6792dd6edacb
+  img-tw christmas-tw.png 3c690ac40d74217a08860b40607f0038be6fc980ca15d7cf2923529b1627451d
+  img-en christmas-en.png 6f125693bb136fc7665046101f2e5282b2d8a088ab5cb1b33caafffc8a9a23c4
+  img-ja christmas-ja.png 55b4c4c6ffc9546715488bf62d9ca34f70860592e2b4d7955c530148991b8098
+注意 **小窗独立出来了**：小窗和大窗是 ==两个窗口==，各开各的；小窗能拖能拉，位置和大小都会记住（感谢 Murasame1151）
+  tw **小窗獨立出來了**：小窗和大窗是 ==兩個視窗==，各開各的；小窗能拖能拉，位置和大小都會記住（感謝 Murasame1151）
+  en **Mini is now a window of its own**: it and the main window are ==two separate windows==; drag or resize Mini and it remembers both (thanks to Murasame1151)
+  ja **簡易表示が独立したウィンドウに**：メイン画面とは ==別々のウィンドウ== になりました。移動もサイズ変更もでき、位置と大きさを記憶します（Murasame1151 さんに感謝）
+  img mini-window.png cd5c9319deb8add3662f3242873be02245484070fbed70e9af0edfce8e7c2efa
+  img-tw mini-window-tw.png 3533e766c2780f9fe10a2181811931c9e134c69c06545c632154f29a2e8a8d30
+  img-en mini-window-en.png 39fcf8f9f40cc9e7334449a681df23ebc8ab4eaa4e53593f21a39fe7257dafa6
+  img-ja mini-window-ja.png 6a94a3ea97895a1577ceb4566994ff85ccfd022ef68c126319a519915b3b18d6
+  - 原来的「展开/收起浮窗」快捷键现在是 ==呼出/收起大窗==，大窗盖在游戏上、不抢键盘；双击小窗空白处也行
+    tw 原來的「展開/收起浮窗」快捷鍵現在是 ==呼出/收起大窗==，大窗蓋在遊戲上、不搶鍵盤；雙擊小窗空白處也行
+    en The old Toggle overlay key is now ==Show/Hide Main Window==, which lays it over the game without taking the keyboard; double-clicking an empty spot on Mini does the same
+    ja 従来の「オーバーレイ切替」キーは ==メイン画面の表示切替== に変わりました。ゲームの上に表示してもキー入力は奪いません。簡易表示の空いた所のダブルクリックでも同じです
+  - 锁只管小窗，锁上后鼠标直接点到游戏，大窗不受影响
+    tw 鎖只管小窗，鎖上後滑鼠直接點到遊戲，大窗不受影響
+    en The lock is for Mini only and lets clicks through to the game; the main window is not affected
+    ja ロックは簡易表示だけに効き、クリックはそのままゲームに届きます。メイン画面には影響しません
+  - 单个字母、数字等打字用的键不能再单独设成快捷键，要配 Ctrl、Alt 或 Win；==以前这样设过的会被清掉，请重新设==
+    tw 單個字母、數字等打字用的鍵不能再單獨設成快捷鍵，要配 Ctrl、Alt 或 Win；==以前這樣設過的會被清掉，請重新設==
+    en Typing keys such as a bare letter or digit now need Ctrl, Alt or Win; ==one bound that way before is cleared, so set it again==
+    ja 文字や数字などの入力用キーは単独では設定できず、Ctrl・Alt・Win との組み合わせが必要。==以前の単独設定は解除されるので、設定し直してください==
+新功能 **胜率解读**：重点页最上面一栏，用两三行告诉你胜率 ==刚才为什么变==：谁掉血、谁沉了、哪个点易手，各值几个点；点「详情」看现在这个胜率由什么构成，不想看就取消勾选（只限 12 对 12 随机战）
+  tw **勝率解讀**：重點頁最上面一欄，用兩三行告訴你勝率 ==剛才為什麼變==：誰掉血、誰沉了、哪個點易手，各值幾個點；點「詳情」看現在這個勝率由什麼構成，不想看就取消勾選（只限 12 對 12 隨機戰）
+  en **WR Breakdown**: at the top of Focus, two or three lines tell ==why the win chance just moved==: who lost HP, who sank, which cap changed hands, and what each was worth. Details shows what the current number is made of; untick it to hide it (12v12 Random only)
+  ja **勝率の内訳**：注目ページの一番上に、勝率が ==今なぜ動いたか== を 2〜3 行で表示。誰が削られ、誰が沈み、どの拠点が動いたかと、それぞれ何ポイント分かがわかります。「詳細」で今の勝率の内訳も見られ、チェックを外せば隠せます（12 対 12 ランダム戦のみ）
+  img chance-why.png 3b58b81fa8baa6dfd4a5e604314b0e1f9fcb47a3c5f88244d88206578b80e39b
+  img-tw chance-why-tw.png 081f768838ca10b422d23e1afa40d71c08db6d0f315225a2d452ddc8a4ef2492
+  img-en chance-why-en.png 28a18239838166360feea2829cf798e92a28df0811672d163e67f791b7095209
+  img-ja chance-why-ja.png 5df03fd308910a6895925be31af22f699691666b977c1580d694797bd0647273
+新功能 **沉没风险**：开打 1 分半后，提示 ==未来 2 分钟内== 沉没可能超过一半的船，我方最多两条、敌方最多一条；小窗里单独一行，65% 以上才报一艘，先报我方（目前只限亚服 12 对 12 随机战）
+  tw **沉沒風險**：開打 1 分半後，提示 ==未來 2 分鐘內== 沉沒可能超過一半的船，我方最多兩條、敵方最多一條；小窗裡單獨一行，65% 以上才報一艘，先報我方（目前只限亞服 12 對 12 隨機戰）
+  en **Sinking Risk**: from 1:30 on, names the ships more likely than not to sink ==within 2 minutes==, up to two of yours and one enemy; Mini has a row of its own for one ship at 65% or more, yours first (ASIA 12v12 Random only for now)
+  ja **撃沈注意**：開始 1 分 30 秒以降、==2 分以内== に沈む可能性が半分を超える艦を表示。味方は最大 2 隻、敵は最大 1 隻。簡易表示では専用の行に 65% 以上の艦を 1 隻、味方優先で表示（現在は ASIA の 12 対 12 ランダム戦のみ）
+新功能 **局势易变**：开打 2 分钟后，左栏写着 ==未来 1 分钟== 胜率大起大落的可能有多高，高了会黄色闪烁；小窗里也有，平稳时不显示（只限随机战）
+  tw **局勢易變**：開打 2 分鐘後，左欄寫著 ==未來 1 分鐘== 勝率大起大落的可能有多高，高了會黃色閃爍；小窗裡也有，平穩時不顯示（只限隨機戰）
+  en **Volatility**: from 2:00 on, the left column tells how likely the win chance is to swing hard ==within the next minute==, blinking yellow when high; in Mini too, hidden while the battle is steady (Random only)
+  ja **形勢変動**：開始 2 分以降、==今後 1 分== に勝率が大きく動く可能性を左欄に表示。高いと黄色く点滅します。簡易表示にも対応し、落ち着いているときは出ません（ランダム戦のみ）
+新功能 **战后重点页换新**：打完先看 ==双方 MVP==，再看你这局比平时高还是低；==领奖台==给打得出彩的人发奖，勋章、锦旗两种样式可换，不想看就关掉「显示」（军团战不变）
+  tw **戰後重點頁換新**：打完先看 ==雙方 MVP==，再看你這局比平時高還是低；==領獎臺==給打得出彩的人發獎，勳章、錦旗兩種樣式可換，不想看就關掉「顯示」（軍團戰不變）
+  en **New after-battle Focus page**: opens with ==the MVP of each side==, then how you did against your usual in that ship (Clan Battles keep the old page)
+  ja **戦闘後の注目ページを刷新**：まず ==両軍の MVP==、続いてその艦での普段の成績との比較を表示（クラン戦は従来どおり）
+新功能 **开局胜率拆解**：重点页前 2 分钟告诉你开局胜率 ==高在哪、低在哪==：按舰种列出加减几个点，再点出敌方最强和我方最弱
+  tw **開局勝率拆解**：重點頁前 2 分鐘告訴你開局勝率 ==高在哪、低在哪==：按艦種列出加減幾個點，再點出敵方最強和我方最弱
+  en **Opening WR breakdown**: for the first 2 minutes Focus shows ==what pushes your opening win rate up or down==, class by class, plus their best and your weakest players
+  ja **開幕勝率の内訳**：開始 2 分間、注目ページで開幕勝率が ==なぜ高いか・低いか== を艦種ごとの増減で表示。敵の最強と味方の最弱もわかります
+新功能 **阵容底色改看个人实力**：随机战名字底下的颜色和实力标签改按 ==账号 + 本船战绩== 综合评定，本船打得越多越看本船，100 场到位
+  tw **陣容底色改看個人實力**：隨機戰名字底下的顏色和實力標籤改按 ==帳號 + 本船戰績== 綜合評定，本船打得越多越看本船，100 場到位
+  en **Roster colors now show personal strength**: in Random, the color under a name and the strength tags are rated on ==account + this-ship record==, the ship counting more with every battle in it, up to 100
+  ja **編成の背景色を個人の実力に変更**：ランダム戦の名前の背景色と実力タグを ==アカウント＋本艦の戦績== で総合評価。本艦の戦闘数が多いほど本艦の成績を重視（100 戦で上限）
+  img strength-color.png 8cc3c7af3f495c883faa7de82322682874a5a4682f6ef4b3e330435fe95901b2
+  img-tw strength-color-tw.png 865beaa1940977603142fb7516a81ae13c9d4a36e0e6e5e242524d65da7d2dc7
+  img-en strength-color-en.png dbd25bf9b4fde0ca6f1f77eedd9032e0c826accf01f8bd1143e32aa8836d8b7c
+  img-ja strength-color-ja.png ce35c712ce533e4c55cbab83e8c92578c975889c843c1ee36547c319784316c7
+  - 标签跟着底色走：深紫 ==神佬==，紫 ==大佬==，红 ==团队短板==；账号不到 300 场的不标
+    tw 標籤跟著底色走：深紫 ==頂尖紫表==，紫 ==紫表==，紅 ==團隊短板==；帳號不到 300 場的不標
+    en Tags follow the color: deep purple ==Super Unicum==, purple ==Unicum==, red ==Weak Link==; accounts under 300 battles get none
+    ja タグは色に対応：濃い紫 ==スパユニ==、紫 ==ユニカム==、赤 ==チームの穴==。300 戦未満のアカウントには付きません
+  - 指针停在名字的底色上，会显示他的 ==实力分==；底色也更深更亮，已沉的船变淡
+    tw 游標停在名字的底色上，會顯示他的 ==實力分==；底色也更深更亮，已沉的船變淡
+    en Hover the color to see that player's ==strength score==; colors are deeper and brighter, and sunk ships fade
+    ja 背景色にカーソルを合わせると ==実力スコア== を表示。色はより濃く明るくなり、沈没艦は薄く表示
+新功能 **右键快速贴标签**：阵容里右键一个人，弹出排在最前的 5 个标签，点一下贴上或取下；小本本新增「标签」页，可以拖动排序（感谢 wufe8）
+  tw **右鍵快速貼標籤**：陣容裡右鍵一個人，彈出排在最前的 5 個標籤，點一下貼上或取下；小本本新增「標籤」頁，可以拖動排序（感謝 wufe8）
+  en **Tag players with a right click**: right-click a player in the roster for your top 5 tags and click one to put it on or take it off; Notes has a new Tags page where you drag them into order (thanks to wufe8)
+  ja **右クリックですばやくタグ付け**：編成でプレイヤーを右クリックすると上から 5 個のタグが出て、クリックで付け外しできます。メモ帳に「タグ」ページを追加、ドラッグで並べ替えられます（wufe8 さんに感謝）
+新功能 **小窗不透明度**：在阵容页的 **界面设置** 里调，背景先淡，文字和数字始终看得清
+  tw **小窗不透明度**：在陣容頁的 **介面設定** 裡調，背景先淡，文字和數字始終看得清
+  en **Mini opacity**: set it in **Display settings** from Roster; the background fades first and the text and numbers stay readable
+  ja **簡易表示の不透明度**：編成ページの **表示設定** で調整。背景から先に薄くなり、文字と数字は読みやすいままです
+新功能 **小本本支持导入海猴雷达名单**：选它的 WatchList.json，正面、负面、外挂三类各自对到你的标签（感谢 Murasame1151）
+  tw **小本本支援匯入海猴雷達名單**：選它的 WatchList.json，正面、負面、外掛三類各自對到你的標籤（感謝 Murasame1151）
+  en **Import ApeRadar's watch list into Notes**: pick its WatchList.json and map Positive, Negative and Cheater to your own tags (thanks to Murasame1151)
+  ja **ApeRadar のリストをメモ帳に取り込み**：WatchList.json を選び、Positive・Negative・Cheater をそれぞれ自分のタグに割り当て（Murasame1151 さんに感謝）
+新功能 **导出诊断日志**：遇到问题时可在 **设置** 里一键导出，日志只留在你电脑上，不会自动上传（感谢 Tsurumi2778）
+  tw **匯出診斷日誌**：遇到問題時可在 **設定** 裡一鍵匯出，日誌只留在你電腦上，不會自動上傳（感謝 Tsurumi2778）
+  en **Export a diagnostic log**: save one from **Settings** when something goes wrong; it stays on your PC and is never uploaded by itself (thanks to Tsurumi2778)
+  ja **診断ログの書き出し**：不具合があったとき **設定** から保存できます。ログは PC 内にだけ残り、自動送信はしません（Tsurumi2778 さんに感謝）
+新功能 **更新日志随时回看**：左栏底部多了 ==更新日志==，每一版改了什么都能翻；旁边的 **致舰长** 是作者写给大家的一封信
+  tw **更新日誌隨時回看**：左欄底部多了 ==更新日誌==，每一版改了什麼都能翻；旁邊的 **致艦長** 是作者寫給大家的一封信（簡體）
+  en **Release notes to look back at**: a ==Release notes== link at the foot of the left column opens the notes of every version
+  ja **更新履歴をいつでも確認**：左欄の下に ==更新履歴== を表示。これまでの全バージョンの変更点を見返せます
+改进 **换上新一代胜率与伤害模型**：随机战的 ==实时胜率== 和 ==伤害估算== 都由新模型来算，大数字、走势曲线和伤害目标统一看同一个胜率
+  tw **換上新一代勝率與傷害模型**：隨機戰的 ==即時勝率== 和 ==傷害估算== 都由新模型來算，大數字、走勢曲線和傷害目標統一看同一個勝率
+  en **New generation of win rate and damage models**: ==live win rate== and ==damage estimates== in Random come from the new models, and the big number, the curve and the damage goal all follow the same win rate
+  ja **勝率・ダメージモデルを新世代に**：ランダム戦の ==リアルタイム勝率== と ==ダメージ推定== を新モデルで計算。大きな数字・推移グラフ・ダメージ目標はすべて同じ勝率に基づきます
+  - 更新了随机模型，排位准确率些许提升
+    tw 更新了隨機戰模型，排名戰準確率些許提升
+    en Updated the Random model; accuracy in Ranked is slightly better
+    ja ランダム戦のモデルを更新し、ランク戦の精度も少し向上
+  - **录像回放（实验）** 也换上新模型，沉没风险、局势易变都能逐秒回看；12 月 20 日以前的对局，胜率仍由旧模型来算
+    tw **重播回放（實驗）** 也換上新模型，沉沒風險、局勢易變都能逐秒回看；12 月 20 日以前的對局，勝率仍由舊模型來算
+    en **Replay Playback (Beta)** uses the new models too, with Sinking Risk and Volatility at any second; for battles before December 20 the win rate still comes from the older model
+    ja **リプレイ再生（実験）** も新モデルに対応し、撃沈注意と形勢変動を秒単位で見返せます。12 月 20 日より前の対戦の勝率は旧モデルのままです
+  - 旧的胜率模型不再附带，**设置** 里的「新版胜率模型」开关随之取消
+    tw 舊的勝率模型不再附帶，**設定** 裡的「新版勝率模型」開關隨之取消
+    en The older live model is no longer included, so the New win-rate model switch is gone from **Settings**
+    ja 旧モデルの同梱を終了したため、**設定** の「新版勝率モデル」スイッチもなくなりました
+改进 **劣势来自哪里**：胜率低于 30% 时，左栏列出 ==沉船、比分、占点== 差在哪，以及队友输出是平时的几成
+  tw **劣勢來自哪裡**：勝率低於 30% 時，左欄列出 ==沉船、比分、佔點== 差在哪，以及隊友輸出是平時的幾成
+  en **Where you are behind**: below 30% win rate the left column lists the gap in ==ships, points and caps==, and how your allies' damage compares with their usual
+  ja **劣勢の理由**：勝率 30% 未満のとき、左欄に ==沈没数・ポイント・占領== の差と、味方の与ダメが普段の何割かを表示
+改进 **小窗伤害目标**：直接写 ==至少要打多少==，是个人的还是车队的，已经打了几成；左栏去掉「2分连沉风险」那一行
+  tw **小窗傷害目標**：直接寫 ==至少要打多少==，是個人的還是車隊的，已經打了幾成；左欄去掉「2分連沉風險」那一行
+  en **Damage goal in Mini**: now shows ==the whole goal==, whether it is yours or your division's, and how much of it is done; the double-sink risk line is gone from the left column
+  ja **簡易表示のダメージ目標**：==必要な総量== と、個人か分隊か、達成率を表示。左欄の「2隻沈没リスク」の行はなくしました
+改进 **阵容左右对称**：敌方的场次、胜率、场均和我方 ==镜像排列==，两边同一项离中线一样远
+  tw **陣容左右對稱**：敵方的場次、勝率、場均和我方 ==鏡像排列==，兩邊同一項離中線一樣遠
+  en **Mirrored roster**: the enemy's battles, win rate and damage columns now ==mirror yours==, the same figure equally far from the center line on both sides
+  ja **編成を左右対称に**：敵の戦闘数・勝率・与ダメの列を味方と ==鏡写し== に配置。同じ項目が中央線から同じ距離に並びます
+改进 **历史和战绩**：军团战历史多一列 ==执行==，写你吃雷、被集火、吃 AP 各几次；分房烂、自己也没打出来的输局单独标成 ==毫无体验==，不再和逛街局混在一起；打完后沉船的伤害色块恢复颜色
+  tw **歷史和戰績**：軍團戰歷史多一列 ==執行==，寫你吃雷、被集火、吃 AP 各幾次；分房爛、自己也沒打出來的敗場單獨標成 ==毫無體驗==，不再和觀光局混在一起；打完後沉船的傷害色塊恢復顏色
+  en **History and Recent**: Clan Battle history gains a ==Slips== column counting torpedoes eaten, times focused and heavy AP taken; a poor game in a battle with awful matchmaking is now ==No Chance==, apart from Sightseeing; sunk ships get their damage color back once the battle is over
+  ja **戦歴と戦績**：クラン戦の戦歴に ==ミス== 列を追加（被雷・集中砲火・AP 被弾の回数）。マッチ運が最悪で自分も振るわなかった敗戦は ==完封負け== とし、「お散歩」と区別。沈没艦の与ダメの色は戦闘終了後に元へ戻ります
+改进 **评价和标签换了说法**：「胜券在握」改叫 ==优势在我==，「躺赢局」改叫 ==暴毙躺赢==，「大佬平均」就叫 ==大佬==，左栏的「纸面分量」改叫 ==胜率贡献==，另有十来个一起改；怎么判的没变
+  tw **評價和標籤換了說法**：「勝券在握」改叫 ==優勢在我==，「躺贏局」改叫 ==蒸發躺贏==，「紫表水準」就叫 ==紫表==，左欄的「紙面分量」改叫 ==勝率貢獻==，另有十來個一起改；怎麼判的沒變
+  en **Some labels reworded**: Solid Win is now ==Got the W==, No Output is ==Low Output== and Paper Weight is ==WR Impact==; how they are decided has not changed
+  ja **一部のラベルを言い換え**：「快勝」は ==白星==、「空振り」は ==火力不足==、「紙上ウェイト」は ==勝率貢献== に。判定の基準は変わりません
+改进 **匿名统计** 多带一项界面语言；不想发可在 **设置** 里关掉
+  tw **匿名統計** 多帶一項介面語言；不想發可在 **設定** 裡關掉
+  en **Anonymous count** now also sends the display language; you can turn it off in **Settings**
+  ja **匿名統計** に表示言語を追加しました。**設定** でオフにできます
+改进 **指针停上去就看懂怎么算的**：左栏的分房优劣、胜率、胜率贡献，按 ==当前这一局== 列出每一项数字
+  tw **游標停上去就看懂怎麼算的**：左欄的分房優劣、勝率、勝率貢獻，按 ==當前這一局== 列出每一項數字
+  en **Hover to see how it adds up**: MM Balance, win rate and WR Impact in the left column now list the numbers behind them for ==this battle==
+  ja **カーソルを合わせると計算の中身がわかる**：左欄のマッチ運・勝率・勝率貢献について、==今の試合== の数字を項目ごとに表示
+修复 **实时胜率**：修复新版模型把开局倒计时当成整局时长、按错误规则估算的 bug
+  tw **即時勝率**：修復新版模型把開局倒數當成整局時長、按錯誤規則估算的 bug
+  en **Live win rate**: fixed the new model taking the pre-battle countdown for the battle's length and estimating under the wrong rules
+  ja **リアルタイム勝率**：新モデルが開始前カウントダウンを試合時間と取り違え、誤ったルールで推定していた不具合を修正
+修复 **伤害目标**：和屏幕上的胜率对齐，胜率在档位边上抖动时不再来回跳；进度按你的准确伤害算，打到视野外的目标也算进去，车队队友按阵容页显示的伤害算
+  tw **傷害目標**：和畫面上的勝率對齊，勝率在檔位邊上抖動時不再來回跳；進度按你的準確傷害算，打到視野外的目標也算進去，車隊隊友按陣容頁顯示的傷害算
+  en **Damage goal**: follows the win rate on screen and no longer flips back and forth near a threshold; progress now counts your exact damage, hits on unspotted ships included, and your division mates' damage as shown on the Roster page
+  ja **ダメージ目標**：画面の勝率と一致させ、しきい値付近で目標が行き来しないように修正。進捗は自分の正確なダメージ（視界外の艦への命中も含む）で計算し、分隊員は編成ページに表示されるダメージで計算します
+修复 **复盘**：游戏删掉旧录像后，精彩瞬间仍能从留底里读出；同时发生的瞬间不再每次换人
+  tw **復盤**：遊戲刪掉舊錄影後，精彩瞬間仍能從留底裡讀出；同時發生的瞬間不再每次換人
+  en **Battle review**: highlights are still read from the saved log after the game deletes the replay, and tied moments no longer change between openings
+  ja **振り返り**：ゲームが古いリプレイを削除した後も保存ログから見どころを表示。同時に起きた場面の人物が開くたびに変わらないように修正
+修复 **检查更新**：个别线路还停在旧版时，不再误报「已是最新」
+  tw **檢查更新**：個別線路還停在舊版時，不再誤報「已是最新」
+  en **Update check**: a mirror still on an old release no longer makes it report up to date
+  ja **更新の確認**：一部のミラーが古い版のままでも「最新です」と誤表示しないように修正
+修复 **更新说明窗口**：内容多时滚动不再卡顿
+  tw **更新說明視窗**：內容多時捲動不再卡頓
+  en **Release notes window**: long notes no longer stutter while you scroll
+  ja **更新内容のウィンドウ**：内容が長いときにスクロールがかくつかないように修正
+修复 **导入录像**：只导入最近 30 天，更早的录像不会在之后又自己冒出来
+  tw **匯入重播**：只匯入最近 30 天，更早的重播不會在之後又自己冒出來
+  en **Import Replays**: only the last 30 days come in, and older replays no longer turn up by themselves later
+  ja **リプレイ取込**：直近 30 日分だけを取り込み、それより古いリプレイが後から勝手に増えないように修正
+修复 **小本本**：名单文件读不出来时，等着导入的好友分组不再被清空
+  tw **小本本**：名單檔案讀不出來時，等著匯入的好友分組不再被清空
+  en **Notes**: a list file that cannot be read no longer clears the friend groups waiting to be imported
+  ja **メモ帳**：リストファイルを読めなかったとき、取り込み待ちのフレンドグループが消えないように修正
 ## 0.1.16 2026-12-21
 注意 **主播模式已修复**：现已兼容 ==阿斯兰 mod（主播福音）==，直接对齐游戏内 Player_000 编号，不再闪 Player_??? 或串缓存
   tw **主播模式已修復**：現已相容 ==阿斯蘭 mod（主播福音）==，直接對齊遊戲內 Player_000 編號，不再閃 Player_??? 或串快取

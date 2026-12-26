@@ -25,6 +25,9 @@ pub struct Arena {
     /// "15,11,0,13699633": selects the entity definitions for live decoding.
     #[serde(default)]
     pub client_version_from_xml: Option<String>,
+    /// 1200 all the same). Any JSON, so that an odd one does not cost the whole roster.
+    #[serde(default)]
+    pub duration: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

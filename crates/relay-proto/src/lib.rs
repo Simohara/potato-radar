@@ -95,6 +95,10 @@ pub const URGENT_WAIT_SECS: u64 = 20;
 /// `POST /v1/lookup`: what one battle needs. Ids not asked for get no answer.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Lookup {
+    /// Local seat from the live roster. Omitted for non-battle lookups and ambiguous identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "recording_seat")]
+    pub pov: Option<RecordingSeat>,
     /// One of `REGIONS`.
     pub region: String,
     /// Stats: account and ships.
@@ -111,6 +115,9 @@ pub struct Lookup {
     /// lookups. 0 (a client from before): one in `Answer::task`, done between battles.
     #[serde(default)]
     pub most_tasks: u8,
+    /// How many players this client pulls in full for the cache (with `help`), once its own battle's lookups are done
+    #[serde(default)]
+    pub most_pulls: u8,
     /// Answer as NDJSON: a `Received` line at once, then the `Answer` line. Off (a client from before): one JSON.
     #[serde(default)]
     pub stream: bool,
@@ -173,8 +180,26 @@ impl<T> Hit<T> {
     }
 }
 
+/// Only the class of the current ship. The actual ship, local results and history stay on the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShipClass {
+    Bb,
+    Ca,
+    Cv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingSeat {
+    pub id: u64,
+    pub class: ShipClass,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Answer {
+    /// Restricted to the recording player's own hidden account. Never a roster-wide list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_prior: Option<u16>,
     pub accounts: Vec<Hit<Stats>>,
     /// `clan_id` None = in no clan.
     pub clans_of: Vec<Hit<PlayerClan>>,
@@ -186,6 +211,9 @@ pub struct Answer {
     /// Up to `Lookup::most_tasks` accounts to look up and report now (`task` stays None then).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<Task>,
+    /// Up to `Lookup::most_pulls` players of nobody's battle to fetch in full and upload with `ticket`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pulls: Vec<u64>,
     /// For the ids of `Lookup::recent` the cache has two snapshots of.
     #[serde(default)]
     pub recent: Vec<Recents>,
@@ -205,6 +233,19 @@ pub struct Answer {
     /// Region byte of the lookup that produced this answer (client-side only, never sent on the wire).
     #[serde(skip)]
     pub region: Option<u8>,
+}
+
+impl Answer {
+    /// Apply the same scope at both ends, even if the other side is on an older version. The record's age does not matter:
+    /// a battle asks once, and the client uses the estimate only while the account's row in the lineup is a hidden one.
+    pub fn scope_self_prior(&mut self, region: &str, requested: &[u64], pov: Option<RecordingSeat>) {
+        self.self_prior = self.self_prior.filter(|pr| {
+            (1..=3000).contains(pr) && pov.is_some_and(|seat| {
+                wg_realm(seat.id) == Some(region) && requested.contains(&seat.id)
+                    && self.accounts.iter().any(|h| h.id == seat.id && h.trusted && h.data.account.hidden)
+            })
+        });
+    }
 }
 
 pub const YUYUKO_DAYS: usize = 10;
@@ -334,6 +375,9 @@ pub struct Beat {
     /// The app's version (`0.1.12`), to see who has not updated; none from the builds before it.
     #[serde(default)]
     pub version: Option<String>,
+    /// The window's language (`zh`, `tw`, `en`, `ja`); none from the builds before it.
+    #[serde(default)]
+    pub lang: Option<String>,
     /// How the calls to this server went since the last beat taken, one entry a kind; none from the builds before it.
     #[serde(default)]
     pub calls: Vec<CallTally>,
@@ -390,6 +434,74 @@ pub struct Register {
     /// Everyone's (account, ship id); 0 where unknown.
     pub roster: Vec<(u64, u64)>,
 }
+
+/// `Register` as sent by a client that reads the answer (`Registered`): with the accounts whose stats are hidden. One
+/// from before sends none and is answered 204 as ever.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Starting {
+    #[serde(flatten)]
+    pub register: Register,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<Vec<u64>>,
+}
+
+/// What `POST /v1/battle` answers a client that sent `hidden`, when there is something to say (else 204).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Registered {
+    /// For each of the roster, in its order: what he adds to his own side's win chance beyond what the models know of
+    /// him, in steps of `BIAS_STEP` log odds, `BIAS_MOST` at most either way (four bits). 0 for the one who asks.
+    pub bias: Vec<i8>,
+}
+
+pub const BIAS_STEP: f64 = 0.04;
+pub const BIAS_MOST: i8 = 7;
+
+impl Registered {
+    /// `bias` in log odds, for a roster of `n`: None when it is not of that many.
+    pub fn each(&self, n: usize) -> Option<Vec<f64>> {
+        (self.bias.len() == n).then(|| self.bias.iter().map(|b| f64::from((*b).clamp(-BIAS_MOST, BIAS_MOST)) * BIAS_STEP).collect())
+    }
+}
+
+/// known already, 404 not registered by this key, 400 not a battle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settled {
+    /// As in `Register`.
+    pub battle: String,
+    pub start: u64,
+    pub region: String,
+    /// The game's own number of the battle, the same for everyone in it.
+    pub arena: u64,
+    /// When it started by the game's clock, unix seconds.
+    pub at: u64,
+    /// The team that won, 0 or 1.
+    pub won: u8,
+    pub players: Vec<SettledSeat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettledSeat {
+    pub id: u64,
+    pub team: u8,
+    pub ship: u64,
+    /// The ship's class as the game names it (`Cruiser`), and its tier.
+    pub kind: String,
+    pub tier: u8,
+    /// The division's number in this battle, 0 for none.
+    pub div: u32,
+    /// Base experience.
+    pub xp: f64,
+    /// None where the results do not say (Lesta, everyone but the recorder).
+    pub dmg: Option<u32>,
+    pub kills: u8,
+    pub alive: bool,
+    /// The public record the battle was entered with, in the order of `RECORD`; None when hidden or not known, and always
+    /// from a client: only what comes out of the sealed packs is taken.
+    pub rec: Option<[Option<f64>; 8]>,
+}
+
+/// `SettledSeat::rec`: the names these have in the battle log's model inputs; `logb` is ln(1 + battles).
+pub const RECORD: [&str; 8] = ["wr", "wr_raw", "dmg_ratio", "frags_ratio", "survival_rate", "logb", "solo_wr", "band_wr"];
 
 /// `POST /v1/hello`: the nonce that solves the challenge; the answer is the client's key, `Authorization: Bearer <key>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -502,6 +614,53 @@ mod tests {
         assert!(pow_ok("abc", n, 12) && !pow_ok("abd", n, 30));
         // two installs of the same hour find different nonces
         assert_ne!(n, pow_solve("abc", 12));
+    }
+
+    #[test]
+    fn what_is_said_of_each_is_of_the_whole_roster_and_bounded() {
+        let r: Registered = serde_json::from_str(r#"{"bias":[0,3,-7,100]}"#).unwrap();
+        assert_eq!(r.each(4), Some(vec![0.0, 0.12, -0.28, 0.28]));
+        assert_eq!(r.each(24), None, "not whose they are");
+    }
+
+    #[test]
+    fn hidden_prior_requires_the_requested_trusted_account_and_region() {
+        let id = 900_000_001;
+        let mut data = Stats::default();
+        data.account.hidden = true;
+        let mut a = Answer {
+            accounts: vec![Hit { id, age: 0, trusted: false, data }],
+            self_prior: Some(2400),
+            ..Default::default()
+        };
+        let seat = |id| RecordingSeat { id, class: ShipClass::Bb };
+        let scoped = |a: &Answer, region, ids: &[u64]| {
+            let mut result = a.clone();
+            result.scope_self_prior(region, ids, Some(seat(id)));
+            usize::from(result.self_prior.is_some())
+        };
+        assert_eq!(scoped(&a, "eu", &[id]), 0);
+        a.accounts[0].trusted = true;
+        assert_eq!(scoped(&a, "na", &[id]), 0);
+        assert_eq!(scoped(&a, "eu", &[id + 1]), 0);
+        assert_eq!(scoped(&a, "eu", &[id]), 1);
+        // the first battle after a break: the record is from the last session (T-20261226-03)
+        a.accounts[0].age = 30 * 24 * 3600;
+        assert_eq!(scoped(&a, "eu", &[id]), 1);
+        a.accounts[0].data.account.hidden = false;
+        assert_eq!(scoped(&a, "eu", &[id]), 0);
+        a.accounts[0].data.account.hidden = true;
+        for pov in [None, Some(id + 1), Some(0)] {
+            let mut response = a.clone();
+            response.scope_self_prior("eu", &[id, id + 1], pov.map(seat));
+            assert!(serde_json::to_value(&response).unwrap().get("self_prior").is_none());
+        }
+        assert_eq!(serde_json::to_value(&a).unwrap()["self_prior"], 2400);
+        a.self_prior = Some(3001);
+        a.scope_self_prior("eu", &[id], Some(seat(id)));
+        let old = serde_json::to_value(&a).unwrap();
+        assert!(old.get("self_prior").is_none());
+        assert!(serde_json::from_value::<Answer>(old).unwrap().self_prior.is_none());
     }
 
     #[test]

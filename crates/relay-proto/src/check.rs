@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn ships_grew_bounds_increases_by_account_and_ship_battles() {
-        // 2008511299 shape: anchor has 475 battles in ships while account says 500; client adds a 25-battle ship with 0 played
+        // 2000000960 shape: anchor has 475 battles in ships while account says 500; client adds a 25-battle ship with 0 played
         let anchor_ships = Ships::from([("1001".into(), Combat { battles: 475, wins: 266, damage: 24_018_087, frags: 419, survived: 189 })]);
         let mut forged = anchor_ships.clone();
         forged.insert("9999999".into(), Combat { battles: 25, wins: 14, damage: 981_913, frags: 31, survived: 11 });

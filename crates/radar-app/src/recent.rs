@@ -12,6 +12,7 @@ mod tests;
 mod tips;
 mod verdicts;
 use crate::battle::{int, lean, map_name, mmss, pct};
+pub use radar_core::recent::{BlameSpared, TierRole, TierRoom};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 pub use format::*;
@@ -83,9 +84,12 @@ pub struct Answer {
     /// Per-mode summaries keyed by `"pvp"`, `"ranked"`, `"clan"`; omitted by older backends.
     pub summaries: BTreeMap<String, Summary>,
     pub battles: BTreeMap<String, Brief>,
+    /// By the ship as a row names it: its id, with an `L` after it for a Lesta battle's (`Row::ship_key`).
     pub ships: HashMap<String, ShipInfo>,
     pub portrait: crate::review::Portrait,
+    /// Every account with battles, the newest battle's account first.
     pub accounts: Vec<Account>,
+    /// The account selected as a filter; None shows every account's battles merged in time order.
     pub account: Option<i64>,
     /// Local time, `2026-12-12T04:30:00`.
     pub now: String,
@@ -116,6 +120,8 @@ pub struct ImportLast {
     pub filled: u32,
     pub skipped: u32,
     pub left: u32,
+    /// It never ran: the server could not write its start to the data folder.
+    pub refused: bool,
 }
 
 #[derive(Deserialize, Clone, Copy, Default, Debug)]
@@ -239,6 +245,10 @@ pub struct Brief {
     pub xp: Option<f64>,
     pub xpw: f64,
     pub dr: Option<f64>,
+    pub room: Option<TierRoom>,
+    pub spared: Option<BlameSpared>,
+    /// 执行 of a clan battle, in `Answer::battles` only; `None` = not known, or an older `/recent`.
+    pub mistakes: Option<radar_core::recent::Mistakes>,
 }
 
 impl Brief {
@@ -273,7 +283,8 @@ pub fn brief_ship_name(b: &Brief, ships: &HashMap<String, ShipInfo>, zh: bool) -
     name_of(&b.ship, b.own_ship.as_ref().or_else(|| ships.get(&b.ship)), zh)
 }
 
-fn name_of(id: &str, info: Option<&ShipInfo>, zh: bool) -> String {
+fn name_of(key: &str, info: Option<&ShipInfo>, zh: bool) -> String {
+    let id = key.trim_end_matches('L'); // `Row::ship_key` of a Lesta battle
     let en = info.map(|s| s.name.as_str()).filter(|n| !n.is_empty());
     crate::battle::local_ship_name_for(id, zh, info.is_some_and(|s| s.lesta)).or(en).unwrap_or(id).to_string()
 }
@@ -286,4 +297,34 @@ pub fn tier(t: u8) -> &'static str {
 /// A ship row's tip title: `VIII 俾斯麦41`.
 pub fn ship_title(t: u8, name: &str) -> String {
     if tier(t).is_empty() { name.to_string() } else { format!("{} {name}", tier(t)) }
+}
+
+/// Matchmaking tier label for a battle (`全 X 房`, `VIII–X 房 · 大壮丁`, etc.).
+pub fn room_label(r: TierRoom) -> String {
+    if r.my == 0 || r.top == 0 || r.min == 0 {
+        return String::new();
+    }
+    if r.top == r.min {
+        return format!("全 {} 房", tier(r.top));
+    }
+    let span = format!("{}–{} 房", tier(r.min), tier(r.top));
+    let role = match r.role() {
+        TierRole::Pulled => " · 拉壮丁",
+        TierRole::BigBottom => " · 大壮丁",
+        TierRole::SmallBottom => " · 小壮丁",
+        TierRole::BigTop => " · 大班长",
+        TierRole::SmallTop => " · 小班长",
+        TierRole::Same => "",
+    };
+    format!("{span}{role}")
+}
+
+/// Compact badge `(text, bg_hex, fg_hex)` for notable cross-tier battles in the battle list.
+pub fn room_badge(r: TierRoom) -> Option<(&'static str, u32, u32)> {
+    match r.role() {
+        TierRole::Pulled => Some(("拉", 0xf7e6e6, LOSS_RED)),
+        TierRole::BigBottom => Some(("壮", 0xfff0e0, 0xc85d00)),
+        TierRole::BigTop => Some(("班", 0xe2f3f7, 0x1a7f96)),
+        TierRole::SmallBottom | TierRole::SmallTop | TierRole::Same => None,
+    }
 }

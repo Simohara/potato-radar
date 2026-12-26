@@ -5,6 +5,7 @@ edition = "2021"
 
 [features]
 test-util = []
+msix = []
 
 [[example]]
 name = "archive_static"
@@ -34,6 +35,7 @@ relay-proto = { path = "../relay-proto" }
 ring = "0.17"
 
 [dev-dependencies]
+# tests that compare floats bit for bit: serde_json's default parser can be one ULP off
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 # fetch.rs: the waits of a lookup on a paused clock
 tokio = { workspace = true, features = ["test-util"] }

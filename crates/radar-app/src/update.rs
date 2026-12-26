@@ -12,8 +12,12 @@ use tokio::time::timeout;
 
 /// exe as another version than the exe believes it is, which every client would fetch again at each start.
 const STAMP: &str = concat!("potato-radar-version=", env!("RADAR_VERSION"), ";");
+#[cfg(feature = "msix")]
+const EDITION_STAMP: &str = "potato-radar-edition=msix;";
 /// The running version: the crate's, unless a test build is told otherwise (build.rs).
 pub fn running() -> &'static str {
+    #[cfg(feature = "msix")]
+    let _ = std::hint::black_box(EDITION_STAMP);
     // through a black box, so that the mark is in the exe whole
     let stamp = std::hint::black_box(STAMP);
     &stamp[21..stamp.len() - 1]
@@ -276,11 +280,32 @@ pub(crate) async fn capped(mut resp: reqwest::Response, cap: u64) -> Option<Vec<
     Some(all)
 }
 
-/// Asks every line at once for `latest.json`. Once one hands over a release that `key` signed, the others have
-/// `pace.grace` more (none, if that was GitHub itself, the first line), and the newest release heard is taken: a
-/// mirror cannot hold the user back by replaying an older one. Returns it and the lines in the order to download
-/// from: those that told of it, fastest first; the other lines that answered; then the rest as listed.
-async fn ask(client: &reqwest::Client, lines: &[String], key: &[u8], pace: Pace) -> Result<(Vec<usize>, Release), &'static str> {
+/// Whether a signed release `found` meets the bar to start `pace.grace` or break early:
+/// - when the server hinted `want` (and it is newer than `running`), only `found >= want` qualifies;
+/// - otherwise (startup / manual check), any release strictly newer than `running` qualifies.
+///
+/// Stale mirrors replaying `found <= running` (or older than `want`) are still recorded as fallback candidates,
+/// never allowed to cut off slower lines that have the real newer release.
+fn satisfies_target(found: &str, running: &str, want: Option<&str>) -> bool {
+    match want.filter(|w| newer(w, running)) {
+        Some(w) => !newer(w, found),
+        None => newer(found, running),
+    }
+}
+
+/// Asks every line at once for `latest.json`. Once one hands over a signed release that meets `satisfies_target`
+/// (`> running`, and `>= want` when hinted), the others have `pace.grace` more (none, if that was GitHub itself,
+/// the first line), and the newest signed release heard is taken: a fast stale mirror cannot cut off a slower line
+/// carrying the real newer release. Returns it and the lines in the order to download from: those that told of it,
+/// fastest first; the other lines that answered; then the rest as listed.
+async fn ask(
+    client: &reqwest::Client,
+    lines: &[String],
+    key: &[u8],
+    pace: Pace,
+    running: &str,
+    want: Option<&str>,
+) -> Result<(Vec<usize>, Release), &'static str> {
     let mut set = tokio::task::JoinSet::new();
     for (i, line) in lines.iter().enumerate() {
         let (client, url, key) = (client.clone(), format!("{line}/releases/latest/download/latest.json"), key.to_vec());
@@ -300,12 +325,12 @@ async fn ask(client: &reqwest::Client, lines: &[String], key: &[u8], pace: Pace)
             Some(Err(_)) => continue,
             None => break,
         };
-        let good = matches!(h, Heard::Good(_));
+        let enough = matches!(&h, Heard::Good(r) if satisfies_target(&r.version, running, want));
         heard.push((i, h));
-        if good && i == 0 {
+        if enough && i == 0 {
             break;
         }
-        if good && until.is_none() {
+        if enough && until.is_none() {
             until = Some(tokio::time::Instant::now() + wait(pace.grace));
         }
     }
@@ -407,11 +432,12 @@ pub(crate) fn client() -> Result<reqwest::Client, &'static str> {
     reqwest::Client::builder().user_agent("potato-radar").build().map_err(|_| DOWN)
 }
 
-/// The newest release and the lines to fetch it from, if it is newer than this program. Blocks: for a thread of its
-/// own.
-pub fn check() -> Result<Option<(Vec<usize>, Release)>, &'static str> {
+/// The newest release and the lines to fetch it from, if it is newer than this program. When `want` names a version
+/// hinted by the shared cache, mirrors replaying an older release do not cut short slower lines that already carry it.
+/// Blocks: for a thread of its own.
+pub fn check(want: Option<&str>) -> Result<Option<(Vec<usize>, Release)>, &'static str> {
     let (client, key) = (client()?, unhex::<32>(KEY).ok_or(FORGED)?);
-    let (order, r) = block(ask(&client, &lines(), &key, PACE)).ok_or(DOWN)??;
+    let (order, r) = block(ask(&client, &lines(), &key, PACE, running(), want)).ok_or(DOWN)??;
     Ok(newer(&r.version, running()).then_some((order, r)))
 }
 
@@ -1028,11 +1054,11 @@ pub(crate) mod tests {
         let to = dir.join("radar-app.new");
         block(async {
             // the line that hands over a signed release: not the dead one, not the two that changed it; it goes first
-            let (order, r) = ask(&client, &lines(&["dead", "missing", "forged", "bent", "good"]), &public, pace).await.unwrap();
+            let (order, r) = ask(&client, &lines(&["dead", "missing", "forged", "bent", "good"]), &public, pace, "0.1.0", None).await.unwrap();
             assert_eq!((order[0], r.version.as_str(), r.notes[0].as_str()), (4, "0.2.0", "更快了"));
-            assert_eq!(ask(&client, &lines(&["dead"]), &public, pace).await, Err(DOWN));
-            assert_eq!(ask(&client, &lines(&["dead", "missing"]), &public, pace).await, Err(ABSENT));
-            assert_eq!(ask(&client, &lines(&["missing", "forged", "bent"]), &public, pace).await, Err(FORGED));
+            assert_eq!(ask(&client, &lines(&["dead"]), &public, pace, "0.1.0", None).await, Err(DOWN));
+            assert_eq!(ask(&client, &lines(&["dead", "missing"]), &public, pace, "0.1.0", None).await, Err(ABSENT));
+            assert_eq!(ask(&client, &lines(&["missing", "forged", "bent"]), &public, pace, "0.1.0", None).await, Err(FORGED));
             let seen = std::cell::Cell::new(0);
             let get = |names: &[&str], first: usize| {
                 let lines = lines(names);
@@ -1080,30 +1106,63 @@ pub(crate) mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let pace = Pace { answer: 2.0, probe: 0.2, slow: 1e6, stall: 2.0, grace: 1.0 };
         block(async {
-            // GitHub down; the stale and the forged answer at once, the good one 300 ms later, one more too late
+            // GitHub down; the stale (0.1.5 == running) and forged answer at once, the good one (0.2.0) 300 ms later,
+            // one more too late: stale does not start grace, good starts the 1 s grace at 0.3 s
             let start = Instant::now();
-            let (order, r) = ask(&client, &lines(&["dead", "stale", "forged", "late", "never"]), &public, pace).await.unwrap();
+            let (order, r) = ask(&client, &lines(&["dead", "stale", "forged", "late", "never"]), &public, pace, "0.1.5", None).await.unwrap();
             let took = start.elapsed().as_secs_f64();
             assert_eq!((r.version.as_str(), r.notes[0].as_str()), ("0.2.0", "新的"));
             // download from the line that told of it, then the others that answered (in the order they did), then the
             // rest as listed
             assert!(order[0] == 3 && [[1, 2], [2, 1]].contains(&[order[1], order[2]]) && order[3..] == [0, 4], "{order:?}");
-            // the grace after the first signed answer, not the 2 s a line has
-            assert!((0.9..1.8).contains(&took), "{took}");
+            // the grace after the first newer signed answer, not the 2 s a line has
+            assert!((1.0..1.9).contains(&took), "{took}");
             // two lines with it: the faster first
-            let (order, _) = ask(&client, &lines(&["late", "good", "stale"]), &public, pace).await.unwrap();
+            let (order, _) = ask(&client, &lines(&["late", "good", "stale"]), &public, pace, "0.1.5", None).await.unwrap();
             assert_eq!(order, [1, 0, 2]);
             // GitHub itself has it: nobody is waited for
             let start = Instant::now();
-            let (order, r) = ask(&client, &lines(&["good", "never", "stale"]), &public, pace).await.unwrap();
+            let (order, r) = ask(&client, &lines(&["good", "never", "stale"]), &public, pace, "0.1.5", None).await.unwrap();
             assert!(r.version == "0.2.0" && order[0] == 0 && start.elapsed().as_secs_f64() < 0.8, "{:?}", start.elapsed());
             // only stale ones: that is what there is, and it is not newer than what runs
-            let (_, r) = ask(&client, &lines(&["dead", "stale"]), &public, pace).await.unwrap();
+            let (_, r) = ask(&client, &lines(&["dead", "stale"]), &public, pace, "0.2.0", None).await.unwrap();
             assert!(r.version == "0.1.5" && !newer(&r.version, "0.2.0"));
             // nobody answering in time: given up after the 2 s a line has, all lines at once
             let start = Instant::now();
-            assert_eq!(ask(&client, &lines(&["never", "never", "never"]), &public, pace).await, Err(DOWN));
+            assert_eq!(ask(&client, &lines(&["never", "never", "never"]), &public, pace, "0.1.5", None).await, Err(DOWN));
             assert!(start.elapsed().as_secs_f64() < 2.8);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn stale_mirror_or_github_does_not_cut_off_slower_newer_release_or_hint_target() {
+        let (key, exe) = (pair(1), b"the new program".to_vec());
+        let public = key.public_key().as_ref().to_vec();
+        let meta = "/releases/latest/download/latest.json";
+        // `serve` delays `/late/...` by 300 ms; set grace = 0.08 s (< 300 ms) so any premature grace trigger from a
+        // fast stale/intermediate line would deterministically miss `/late`.
+        let (at, _) = serve(vec![
+            (format!("/stale{meta}"), latest(&key, "0.1.15", &exe, &["旧缓存"]).into_bytes()),
+            (format!("/mid{meta}"), latest(&key, "0.1.15", &exe, &["中间版"]).into_bytes()),
+            (format!("/late{meta}"), latest(&key, "0.1.16", &exe, &["新版"]).into_bytes()),
+        ]);
+        let lines = |names: &[&str]| names.iter().map(|n| if *n == "dead" { "http://127.0.0.1:9".to_owned() } else { format!("{at}/{n}") }).collect::<Vec<_>>();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let pace = Pace { answer: 1.5, probe: 0.2, slow: 1e6, stall: 1.5, grace: 0.08 };
+        block(async {
+            // 1. Startup/manual check on 0.1.15: fast stale mirror (0.1.15) + dead lines must NOT cut off slower 0.1.16.
+            let (order, r) = ask(&client, &lines(&["dead", "stale", "dead", "late"]), &public, pace, "0.1.15", None).await.unwrap();
+            assert_eq!(r.version, "0.1.16");
+            assert_eq!(order[0], 3, "fastest line with 0.1.16 must be first: {order:?}");
+
+            // 2. Even GitHub itself (index 0) returning stale 0.1.15 must NOT break early before a mirror returns 0.1.16.
+            let (_, r) = ask(&client, &lines(&["stale", "late"]), &public, pace, "0.1.15", None).await.unwrap();
+            assert_eq!(r.version, "0.1.16");
+
+            // 3. Running 0.1.14 with server hint 0.1.16: fast intermediate 0.1.15 must NOT cut off slower 0.1.16.
+            let (_, r) = ask(&client, &lines(&["dead", "mid", "late"]), &public, pace, "0.1.14", Some("0.1.16")).await.unwrap();
+            assert_eq!(r.version, "0.1.16");
         })
         .unwrap();
     }
@@ -1185,12 +1244,12 @@ pub(crate) mod tests {
         let to = dir.join("app.zip");
         block(async {
             let lines = vec![format!("{at}/a"), format!("{at}/b")];
-            let (order, r) = ask(&client, &lines, &public, pace).await.unwrap();
+            let (order, r) = ask(&client, &lines, &public, pace, "0.1.0", None).await.unwrap();
             // the first line hands over a zip that is off by a bit: the second's is taken
             assert_eq!(download(&client, &lines, &order, &r, &to, pace, &|_| {}).await, Ok(()));
             assert_eq!(std::fs::read(&to).unwrap(), zip);
             let lines = vec![format!("{at}/old")];
-            let (order, r) = ask(&client, &lines, &public, pace).await.unwrap();
+            let (order, r) = ask(&client, &lines, &public, pace, "0.1.0", None).await.unwrap();
             assert_eq!(download(&client, &lines, &order, &r, &to, pace, &|_| {}).await, Ok(()));
             assert_eq!(std::fs::read(&to).unwrap(), exe);
         })
@@ -1239,7 +1298,7 @@ pub(crate) mod tests {
         println!("{good} of {} lines handed the zip over", lines().len());
         assert!(good > 0);
         let _ = std::fs::remove_file(&to);
-        println!("newest release: {:?}", check().map(|found| found.map(|f| f.1.version)));
+        println!("newest release: {:?}", check(None).map(|found| found.map(|f| f.1.version)));
     }
 
     /// The running program the swap test replaces: this test binary, started again to do only this.
@@ -1456,7 +1515,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let pace = Pace { answer: 30.0, probe: 100.0, slow: 0.0, stall: 30.0, grace: 0.3 };
         let lines = vec![format!("{at}/hold")];
-        let (order, r) = block(ask(&client, &lines, &public, pace)).unwrap().unwrap();
+        let (order, r) = block(ask(&client, &lines, &public, pace, "0.1.0", None)).unwrap().unwrap();
         let dir = scratch("two-takers");
         let (exe, old) = (dir.join("app.exe"), dir.join("app.old"));
         std::fs::write(&exe, b"the program").unwrap();

@@ -12,7 +12,7 @@ pub use evidence::{DeepRefresh, Evidence};
 pub(crate) use evidence::CacheHint;
 pub use full::{fetch_clan_infos, fetch_full_inputs, FullFetch, FULL_TRIES};
 pub use parse::{parse_clan_info, parse_combat, parse_deep, parse_iso_unix, parse_vortex_clan, parse_wg_clan_account, parse_wg_ships};
-pub use progressive::{fetch_opening, fetch_progressive};
+pub use progressive::{fetch_opening, fetch_progressive, pull_for_cache};
 pub use requests::{clan_info, YUYUKO_URL};
 
 use crate::api::{ApiConfig, Http};

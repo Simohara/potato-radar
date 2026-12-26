@@ -9,10 +9,7 @@ pub trait Wire: Sized {
     fn take(r: &mut &[u8]) -> Option<Self>;
 }
 
-pub fn to_bytes<T: Wire + ?Sized>(v: &T) -> Vec<u8>
-where
-    T: Wire,
-{
+pub fn to_bytes<T: Wire>(v: &T) -> Vec<u8> {
     let mut w = Vec::new();
     v.put(&mut w);
     w

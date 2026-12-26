@@ -28,11 +28,31 @@ pub struct Learner {
     again: Arc<AtomicBool>,
     /// Replays already settled in this process (taken, taken before, or not a random battle): not decrypted again.
     looked: Arc<Mutex<HashSet<String>>>,
+    pub(crate) history: Option<Arc<crate::serve::Recent>>,
+    /// 共享个人修正: the battles of every account here count (`radar_core::recorder`).
+    pub(crate) shared: bool,
+    sync_pending: Arc<AtomicBool>,
 }
 
 impl Learner {
     pub fn new(game_dir: &Path, data: &Path, models: PathBuf) -> Self {
-        Self { game_dir: game_dir.into(), data: data.into(), models, running: Arc::default(), again: Arc::default(), looked: Arc::default() }
+        Self { game_dir: game_dir.into(), data: data.into(), models, running: Arc::default(), again: Arc::default(), looked: Arc::default(), history: None, shared: false, sync_pending: Arc::default() }
+    }
+
+    pub(crate) fn with_history(mut self, rows: Arc<crate::serve::Recent>) -> Self {
+        self.history = Some(rows);
+        self
+    }
+
+    pub(crate) fn sharing(mut self, on: bool) -> Self {
+        self.shared = on;
+        self
+    }
+
+    /// Refresh the durable results even if the user never opens the stats page.
+    pub(crate) fn settled(&self) {
+        self.sync_pending.store(true, Ordering::SeqCst);
+        self.kick();
     }
 
     /// Starts a run, or has the one under way look again once it is done (a battle settled meanwhile).
@@ -55,6 +75,11 @@ impl Learner {
             loop {
                 let mut done = Done(Some(me.running.clone()));
                 while me.again.swap(false, Ordering::SeqCst) {
+                    if me.sync_pending.swap(false, Ordering::SeqCst) {
+                        if let Some(rows) = &me.history {
+                            rows.sync_now(&[me.game_dir.join("replays"), me.data.join("model/replays")], &me.data.join("live-log"));
+                        }
+                    }
                     let mut looked = me.looked.lock().unwrap_or_else(|e| e.into_inner());
                     match learn(&me.game_dir, &me.data, &me.models, &mut looked) {
                         Ok(0) => {}
@@ -87,9 +112,7 @@ impl Learner {
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the models had the user's own stats (or knew his profile hidden, as they would again) in the battle of
-/// its correction, to be added later to a model that does know him. Until 2026-12-17 the players were looked up in
-/// the cache at learning time instead, empty on a new install (2026-12-16: a 65% player's 开局预判 read 70% where
-/// the model said 46%; this machine's 80 battles learned +0.67 with an empty cache, +0.12 with the full one).
+/// `seats`. A battle teaches only then: what is learned against a model that did not know him is not his correction
 pub(crate) fn own_known(seats: &PlanView) -> bool {
     seats.players.iter().any(|p| p.is_self && p.status <= 1)
 }
@@ -109,10 +132,9 @@ pub fn learn(game_dir: &Path, data: &Path, models: &Path, looked: &mut HashSet<S
     let hyper = Mode::NoApi.hyper();
     let mut files = Vec::new();
     store::replays(&game_dir.join("replays"), &mut files);
-    let before = store::unread_before(data);
-    files.retain(|f| f.file_name().and_then(|n| n.to_str()).and_then(store::replay_id).is_some_and(|id| store::read_now(id, before.as_deref())));
+    store::replays(&data.join("model/replays"), &mut files);
     // what every player on this machine has taken or passed over already: those replays are not decrypted again
-    let mut mine: HashMap<i64, Personal> = HashMap::new();
+    let mut mine: HashMap<(i64, bool), Personal> = HashMap::new();
     for entry in std::fs::read_dir(data).into_iter().flatten().flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
@@ -120,7 +142,7 @@ pub fn learn(game_dir: &Path, data: &Path, models: &Path, looked: &mut HashSet<S
         let Some(name) = entry.file_name().into_string().ok() else { continue };
         let Some(account) = personal::account_of(&name).and_then(|a| i64::try_from(a).ok()) else { continue };
         // one that is there but cannot be read now stops the run: going on would write a fresh one over it
-        mine.insert(account, personal::read(&entry.path(), hyper)?);
+        mine.insert((account, name.starts_with("personal-hidden-")), personal::read(&entry.path(), hyper)?);
     }
     let known = |id: &str| looked.contains(id) || mine.values().any(|m| m.pre.seen.iter().any(|s| s == id));
     let mut files: Vec<(String, PathBuf)> = files.into_iter().filter_map(|f| Some((store::replay_id(f.file_name()?.to_str()?)?.to_string(), f))).filter(|(id, _)| !known(id)).collect();
@@ -129,10 +151,18 @@ pub fn learn(game_dir: &Path, data: &Path, models: &Path, looked: &mut HashSet<S
     if files.is_empty() {
         return Ok(0);
     }
-    // only the first line of each log is read here, so a folder of replays without one costs nothing each time
-    let all = files.len();
-    let files: Vec<(String, PathBuf, PlanView)> = files.into_iter().filter_map(|(id, f)| Some((seat::logged(data, &id)?, id, f))).map(|(s, id, f)| (id, f, s)).collect();
-    let waiting = all - files.len();
+    // only the first line of each log is read here, so a folder of replays without one costs nothing each time. A battle
+    // from before `unread_before` with seats was recorded here: it is learned again after a new build of the win module
+    let before = store::unread_before(data);
+    let mut waiting = 0;
+    let files: Vec<(String, PathBuf, PlanView)> = files
+        .into_iter()
+        .filter_map(|(id, f)| {
+            let seats = seat::logged(data, &id);
+            waiting += usize::from(seats.is_none() && store::read_now(&id, before.as_deref()));
+            Some((id, f, seats?))
+        })
+        .collect();
     if WAITING.swap(waiting, Ordering::Relaxed) != waiting && waiting > 0 {
         eprintln!("个人修正：{waiting} 份录像还没有开局战绩，先不学（最近 30 天的随机战后台会去查，查到就学；其余的不学）");
     }
@@ -154,7 +184,8 @@ pub fn learn(game_dir: &Path, data: &Path, models: &Path, looked: &mut HashSet<S
 
 /// One replay: Some(true) taken, Some(false) nothing to take (not a random battle, stale without results, or taken before), None unfinished.
 #[allow(clippy::too_many_arguments)]
-fn one(hyper: personal::Hyper, file: &Path, id: &str, models: &Path, catalog: &ships::Catalog, seats: PlanView, data: &Path, mine: &mut HashMap<i64, Personal>) -> Result<Option<bool>> {
+fn one(hyper: personal::Hyper, file: &Path, id: &str, models: &Path, catalog: &ships::Catalog, seats: PlanView, data: &Path, mine: &mut HashMap<(i64, bool), Personal>) -> Result<Option<bool>> {
+    let hidden = seats.players.iter().any(|p| p.is_self && p.status == 1);
     let (arena_json, stream) = replay::read(file)?;
     let Some(results) = replay::results(&stream) else {
         let stale = file
@@ -165,28 +196,28 @@ fn one(hyper: personal::Hyper, file: &Path, id: &str, models: &Path, catalog: &s
             .is_some_and(|age| age >= STALE);
         if !arena::human_random_json(&arena_json) || stale {
             if let Some(account) = replay::owner_account(file) {
-                let file_of = personal::file(data, account);
-                if let std::collections::hash_map::Entry::Vacant(e) = mine.entry(account) {
+                let file_of = personal::for_source(data, account, hidden);
+                if let std::collections::hash_map::Entry::Vacant(e) = mine.entry((account, hidden)) {
                     e.insert(personal::read(&file_of, hyper)?);
                 }
-                if mine[&account].pre.seen.iter().any(|s| s == id) {
+                if mine[&(account, hidden)].pre.seen.iter().any(|s| s == id) {
                     return Ok(Some(false));
                 }
-                let mut me = mine[&account].clone();
+                let mut me = mine[&(account, hidden)].clone();
                 me.pre.pass(id);
                 personal::save(&me, &file_of)?;
-                mine.insert(account, me);
+                mine.insert((account, hidden), me);
                 return Ok(Some(false));
             }
         }
         return Ok(None);
     };
     let account = owner(&results).context("结算里没有本人")?;
-    let file_of = personal::file(data, account);
-    if let std::collections::hash_map::Entry::Vacant(e) = mine.entry(account) {
+    let file_of = personal::for_source(data, account, hidden);
+    if let std::collections::hash_map::Entry::Vacant(e) = mine.entry((account, hidden)) {
         e.insert(personal::read(&file_of, hyper)?);
     }
-    let kept = &mine[&account];
+    let kept = &mine[&(account, hidden)];
     if kept.pre.seen.iter().any(|s| s == id) {
         return Ok(Some(false));
     }
@@ -194,7 +225,7 @@ fn one(hyper: personal::Hyper, file: &Path, id: &str, models: &Path, catalog: &s
     let mut me = kept.clone();
     let took = teach_battle(&arena_json, &stream, &results, id, account, models, catalog, seats, &mut me)?;
     personal::save(&me, &file_of)?;
-    mine.insert(account, me);
+    mine.insert((account, hidden), me);
     Ok(Some(took))
 }
 
@@ -265,7 +296,7 @@ fn teach_battle(arena_json: &serde_json::Value, stream: &[u8], results: &serde_j
     Ok(took)
 }
 
-pub(crate) fn rebuild_personal(account: i64, seen_ids: &[String], replay_dirs: &[PathBuf], data: &Path, models: &Path) -> Result<Personal> {
+pub(crate) fn rebuild_personal(account: i64, hidden: bool, seen_ids: &[String], replay_dirs: &[PathBuf], data: &Path, models: &Path) -> Result<Personal> {
     if !Mode::NoApi.available() {
         bail!("没有方案 A 模型");
     }
@@ -290,6 +321,9 @@ pub(crate) fn rebuild_personal(account: i64, seen_ids: &[String], replay_dirs: &
                     continue;
                 }
                 let seats = seat::logged(data, &id).with_context(|| format!("{id}: 找不到开局战绩（seats），无法精确重算"))?;
+                if owner(&res) != Some(account) || seats.players.iter().any(|p| p.is_self && p.status == 1) != hidden {
+                    bail!("个人修正的账号或战绩来源不一致");
+                }
                 teach_battle(&arena_json, &stream, &res, &id, account, models, &catalog, seats, &mut me)?;
             }
             None => {
@@ -328,12 +362,13 @@ pub(crate) fn recheck_personal(data: &Path, replay_dirs: &[PathBuf], models: &Pa
         }
         let kept: Vec<String> = p.pre.seen.iter().filter(|id| !is_dropped(id.as_str())).cloned().collect();
         let passed: Vec<String> = p.pre.seen.iter().chain(&p.m5.seen).filter(|id| is_dropped(id.as_str())).cloned().collect();
-        match rebuild_personal(account, &kept, replay_dirs, data, models) {
+        let hidden = path.file_name().and_then(|n| n.to_str()).is_some_and(|s| s.starts_with("personal-hidden-"));
+        match rebuild_personal(account, hidden, &kept, replay_dirs, data, models) {
             Ok(mut rebuilt) => {
                 for id in &passed {
                     rebuilt.pre.pass(id);
                 }
-                let backup = data.join(format!("personal-{account}.json.before-modes"));
+                let backup = path.with_extension("json.before-modes");
                 if radar_core::own::absent(&backup) {
                     if let Err(e) = radar_core::cache::replace(&backup, &bytes) {
                         eprintln!("个人修正({account})备份失败，保留原文件: {e}");
@@ -389,8 +424,7 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(&data).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with("personal-")).collect();
         for f in &files {
             let me: Personal = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
-            let offset = me.pre.s0 / (me.pre.h0 + me.pre.hyper.lam0);
-            eprintln!("{}: 赛前学了 {} 局（s0 {:.3}，h0 {:.3}，整体偏移 {offset:+.3}，蒙着眼 {}），第 5 分钟 {} 局；个人 300 秒伤害 {:?}", f.display(), me.pre.n_battles, me.pre.s0, me.pre.h0, personal::blind(&me.pre), me.m5.n_battles, me.m5.usual_w);
+            eprintln!("{}: 赛前学了 {} 局（蒙着眼 {}），第 5 分钟 {} 局", f.display(), me.pre.n_battles, personal::blind(&me.pre), me.m5.n_battles);
         }
         std::fs::remove_dir_all(&data).unwrap();
         eprintln!("学了 {taken} 局，{secs:.1}s；再跑 {again}，新进程 {fresh}");
@@ -409,6 +443,7 @@ mod tests {
 
     #[test]
     fn a_battle_teaches_only_from_what_its_log_says_the_models_were_given() {
+        if radar_model_sys::is_stub() { return; }
         let root = std::env::temp_dir().join(format!("potato-radar-learn-waits-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (game, data, models) = (root.join("game"), root.join("data"), root.join("models"));
@@ -433,6 +468,12 @@ mod tests {
         learn(&game, &data, &models, &mut looked).unwrap();
         assert!(looked.contains("20261215_000001"));
         assert!(personal::read(&file, Mode::NoApi.hyper()).unwrap().pre.seen.iter().any(|s| s == "20261215_000001"));
+        // an import's bound later than it: a battle of ours is still learned again (a new build of the win module)
+        radar_core::recent::store::move_unread_earlier(&data, "20261216_000000").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        learn(&game, &data, &models, &mut HashSet::new()).unwrap();
+        assert!(personal::read(&file, Mode::NoApi.hyper()).unwrap().pre.seen.iter().any(|s| s == "20261215_000001"));
+        std::fs::remove_file(data.join(store::UNREAD_BEFORE)).unwrap();
         // what the battle's own log says goes first
         logs(&data, "20261215_000001", UNKNOWN);
         assert_eq!(seat::logged(&data, "20261215_000001").unwrap().players.len(), 2);
@@ -462,7 +503,31 @@ mod tests {
     }
 
     #[test]
+    fn hidden_adapter_and_public_adapter_use_separate_files_including_archived_replays() {
+        if radar_model_sys::is_stub() { return; }
+        let root = std::env::temp_dir().join(format!("radar-source-{}", std::process::id()));
+        let (game,data) = (root.join("game"),root.join("data"));
+        let archive = data.join("model/replays");
+        std::fs::create_dir_all(&archive).unwrap();
+        let bytes = include_bytes!("../tests/fixtures/bot_padded_random.wowsreplay");
+        for (id, status) in [("20220101_010000",1),("20240101_010000",0)] {
+            logs(&data,id,&KNOWN.replace(r#""status":0"#,&format!(r#""status":{status}"#)));
+            std::fs::write(archive.join(format!("{id}_bot.wowsreplay")),bytes).unwrap();
+        }
+        learn(&game,&data,&root,&mut HashSet::new()).unwrap();
+        for (hidden,id) in [(true,"20220101_010000"),(false,"20240101_010000")] {
+            let path = personal::for_source(&data,2900000001,hidden);
+            assert_eq!(personal::account_of(path.file_name().unwrap().to_str().unwrap()),Some(2900000001));
+            let kept = personal::read(&path, Mode::NoApi.hyper()).unwrap();
+            assert_eq!(kept.pre.seen.iter().collect::<Vec<_>>(),vec![id]);
+            assert_eq!(kept.pre.n_battles,0);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn bot_padded_random_battle_is_skipped_and_remembered() {
+        if radar_model_sys::is_stub() { return; }
         let bytes = include_bytes!("../tests/fixtures/bot_padded_random.wowsreplay");
         let (taken, fresh, me) = run_learn_on_fixture("bots", "20261215_000001_bot.wowsreplay", bytes);
         assert_eq!((taken, fresh), (0, 0));
@@ -472,6 +537,7 @@ mod tests {
 
     #[test]
     fn non_finite_logit_is_not_learned_and_not_reopened() {
+        if radar_model_sys::is_stub() { return; }
         let bytes = include_bytes!("../tests/fixtures/one_sided_random.wowsreplay");
         let (taken, fresh, me) = run_learn_on_fixture("nan", "20261215_000002_onesided.wowsreplay", bytes);
         assert_eq!((taken, fresh), (0, 0));
@@ -482,6 +548,7 @@ mod tests {
 
     #[test]
     fn unfinished_non_random_or_stale_replays_are_passed_and_not_reopened() {
+        if radar_model_sys::is_stub() { return; }
         let make_unfinished = |arena_json: &[u8]| {
             // Blowfish-ECB encrypted zlib stream of empty payload (replay::results returns None).
             const EMPTY_STREAM: [u8; 8] = [0x77, 0x73, 0x6a, 0xe7, 0x42, 0xfc, 0xe1, 0x50];
@@ -541,6 +608,7 @@ mod tests {
 
     #[test]
     fn recheck_personal_rebuilds_or_keeps_original_on_missing_replay() {
+        if radar_model_sys::is_stub() { return; }
         let root = std::env::temp_dir().join(format!("potato-radar-learn-recheck-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (replays, data, models) = (root.join("replays"), root.join("data"), root.join("models"));
@@ -655,6 +723,7 @@ mod tests {
 
     #[test]
     fn audit_h01_2_recheck_personal_drops_pass1_battle_from_seen() {
+        if radar_model_sys::is_stub() { return; }
         let root = std::env::temp_dir().join(format!("potato-radar-audit-h01-2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (replays, data, models) = (root.join("replays"), root.join("data"), root.join("models"));
@@ -688,6 +757,7 @@ mod tests {
 
     #[test]
     fn audit_h01_3_recheck_personal_skips_missing_replay_for_passed_non_random() {
+        if radar_model_sys::is_stub() { return; }
         let root = std::env::temp_dir().join(format!("potato-radar-audit-h01-3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (replays, data, models) = (root.join("replays"), root.join("data"), root.join("models"));
@@ -721,6 +791,7 @@ mod tests {
 
     #[test]
     fn recheck_and_learn_ignore_non_canonical_personal_files() {
+        if radar_model_sys::is_stub() { return; }
         let root = std::env::temp_dir().join(format!("potato-radar-learn-canon-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (game, replays, data, models) = (root.join("game"), root.join("replays"), root.join("data"), root.join("models"));
@@ -762,6 +833,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn recheck_personal_skips_dangling_junction_backup() {
+        if radar_model_sys::is_stub() { return; }
         let root = std::env::temp_dir().join(format!("potato-radar-learn-junc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (replays, data, models, gone) = (root.join("replays"), root.join("data"), root.join("models"), root.join("gone"));

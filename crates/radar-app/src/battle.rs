@@ -1,5 +1,6 @@
 //! What the server sends, and what the page makes of it, in Rust: ported from the web UI's types, analysis and
 //! format files (the web UI was removed on 2026-12-15; it is in Git history).
+use crate::joint::{DamageFinal, DamageLive, Volatility};
 use crate::lang::Lang;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -175,23 +176,6 @@ pub struct Flags {
     pub afk_bot: bool,
 }
 
-/// What the local table saw of an account before this battle (radar-core's `seen::Seen`).
-#[derive(Deserialize, Clone)]
-pub struct Seen {
-    pub n: u32,
-    /// Mean place by base experience in his team, 0 to 1: small is good.
-    pub pct: f64,
-    #[serde(default)]
-    pub pr: Option<SeenPr>,
-}
-
-#[derive(Deserialize, Clone)]
-pub struct SeenPr {
-    pub estimate: f64,
-    pub low: f64,
-    pub high: f64,
-}
-
 #[derive(Deserialize, Clone)]
 pub struct Player {
     #[serde(default)]
@@ -207,15 +191,49 @@ pub struct Player {
     pub overall: Option<Overall>,
     pub ship_stats: Option<ShipStats>,
     pub score: Option<f64>,
-    pub flags: Flags,
+    /// A hidden profile this computer has something on.
     #[serde(default)]
-    pub seen: Option<Seen>,
+    pub estimate: Option<Guess>,
+    /// 个人实力, random battles only; none in a log from before it (never made up from `score`).
+    #[serde(default)]
+    pub p13: Option<radar_core::p13::Card>,
+    pub flags: Flags,
     /// Ranked battles only: solo and ranked numbers (`radar_core::fetch::ranked`).
     #[serde(default)]
     pub ranked: Option<Ranked>,
     /// On-demand per-ship division modes (fetched on row click via POST /recent7).
     #[serde(default)]
     pub ship_modes: Option<ShipModes>,
+}
+
+/// The PR estimated of a hidden profile, in the class he sails now (radar-core `battle::Guess`).
+#[derive(Deserialize, Clone, Copy)]
+pub struct Guess {
+    pub pr: f64,
+    /// Its 80 % band; none for the user himself.
+    pub band: Option<(f64, f64)>,
+    pub games: u32,
+}
+
+impl Guess {
+    /// To tens: the band is hundreds wide.
+    fn tens(v: f64) -> String {
+        int(Some((v / 10.0).round() * 10.0))
+    }
+    /// Where a score would stand.
+    pub fn short(&self) -> String {
+        format!("约{}", Self::tens(self.pr))
+    }
+    /// For the opened player; its parts are looked up one by one (lang.rs).
+    pub fn long(&self) -> String {
+        let pr = Self::tens(self.pr);
+        match self.band {
+            Some((low, high)) => format!("预估 PR {pr}({}–{}) · 见过 {} 局", Self::tens(low), Self::tens(high), self.games),
+            // the server's word alone, before he has a battle of his own on this computer
+            None if self.games == 0 => format!("预估 PR {pr}"),
+            None => format!("预估 PR {pr} · 按自己的 {} 局", self.games),
+        }
+    }
 }
 
 /// Battles, wins, damage and base experience of one mode.
@@ -316,8 +334,26 @@ pub fn season_line(s: &Season) -> String {
     parts.join(" · ")
 }
 
+// Older logs or a late source can contain stale values for a now-hidden profile.
+fn roster_players<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Player>, D::Error> {
+    let mut players = Vec::<Player>::deserialize(d)?;
+    for p in players.iter_mut().filter(|p| p.status == "hidden") {
+        p.karma = None;
+        p.recent = None;
+        p.overall = None;
+        p.ship_stats = None;
+        p.score = None;
+        p.p13 = None;
+        p.flags = Flags::default();
+        p.ranked = None;
+        p.ship_modes = None;
+    }
+    Ok(players)
+}
+
 #[derive(Deserialize, Clone)]
 pub struct Team {
+    #[serde(deserialize_with = "roster_players")]
     pub players: Vec<Player>,
     pub avg_score: Option<f64>,
     pub avg_win_rate: Option<f64>,
@@ -400,8 +436,8 @@ impl PlayerNow {
 }
 
 /// What a swing of the win chance is put down to: "sink", "health", "zone", "start" (the pre-battle number giving
-/// way to the live one), "m5" (the minute-5 model taking over), "pick" (an Arms Race pick-up, `ally` = ours) or
-/// "capture" (a zone's capturer changing, `ally` = ours, None = nobody now).
+/// way to the live one), "m5" (the minute-5 model taking over), "pick" (an Arms Race pick-up, `ally` = ours),
+/// "capture" (a zone's capturer changing, `ally` = ours, None = nobody now), or "gone" and "back" (his connection).
 #[derive(Deserialize, Clone)]
 pub struct Cause {
     pub kind: String,
@@ -454,24 +490,77 @@ pub struct Own {
     pub credit: f64,
 }
 
+const GOAL_HYSTERESIS: f64 = 0.03;
+
 /// The damage line the user goes for, by the chance now (user, 2026-12-17: "中大劣势及以下显示还要c多少才能五五开";
 /// "小劣势，均势，优势显示打多少能稳赢75%胜率"; "如果胜率跳到下一档，自动适用新的进度条"): even odds below 30%, three
-/// to one below 75%, and above that it is done.
+/// to one below 75%, and above that it is done (with 3% hysteresis on step-down to prevent frame-to-frame flicker).
+/// Below 30% in a room that was even or better without him it is what his ships usually deal: the even-odds line of
+/// such a room is next to nothing, and read 2974% in a battle lost at 7% (user's plan, 2026-12-25).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Goal {
+    Base(f64),
     Even(f64),
     Sure(f64),
     Done,
 }
 impl Own {
-    pub fn goal(&self, chance: Option<f64>) -> Option<Goal> {
-        let even = self.even.filter(|_| self.target > 0.0)?;
-        match (self.sure, chance) {
-            (Some(_), Some(p)) if p >= 0.75 => Some(Goal::Done),
-            (Some(sure), Some(p)) if p >= 0.30 && sure > 0.0 => Some(Goal::Sure(sure)),
-            // a line cut to 0 (nothing needed) is none to go for; the others still stand
-            _ => (even > 0.0).then_some(Goal::Even(even)),
+    pub fn goal(&self, base: Option<f64>, chance: Option<f64>) -> Option<Goal> {
+        self.goal_with_history(base, std::iter::empty(), chance)
+    }
+
+    /// The goal below 30%, and the three-to-one line (0 = none), as the log has them.
+    fn logged(&self) -> (Option<Goal>, f64) {
+        let known = |line: Option<f64>| line.filter(|l| l.is_finite() && *l > 0.0 && self.target.is_finite() && self.target > 0.0);
+        (known(self.even).map(Goal::Even), known(self.sure).unwrap_or(0.0))
+    }
+
+    /// The same, none lower than `base`, what the ships of the user and his division deal in an average battle. Without
+    /// it, what the win module counts as usual for their classes stands in, read back out of its lines.
+    fn lines(&self, base: Option<f64>) -> (Option<Goal>, f64) {
+        // a frame from before the forecast is all zeros
+        let open_unit = |p: f64| p.is_finite() && p > 0.0 && p < 1.0;
+        let (Some(even), Some(sure)) = (self.even, self.sure) else { return self.logged() };
+        if !open_unit(self.with) || !open_unit(self.without) || !even.is_finite() || even < 0.0 || !sure.is_finite() || sure < 0.0 {
+            return self.logged();
         }
+        let logit = |p: f64| (p / (1.0 - p)).ln();
+        let (from, apart) = if even > 0.0 { (even, logit(0.75)) } else { (self.target, logit(0.75) - logit(self.with)) };
+        let worth = Some((sure - from) / apart).filter(|w| sure > 0.0 && from.is_finite() && from > 0.0 && apart.abs() > 0.05 && w.is_finite() && *w > 0.0);
+        let usual = worth.map(|w| sure - w * (logit(0.75) - logit(self.without)));
+        let positive = |b: f64| b.is_finite() && b > 0.0;
+        let Some(base) = base.filter(|&b| positive(b)).or_else(|| usual.filter(|&b| positive(b))) else { return self.logged() };
+        let floor = 1.2 * base;
+        if !floor.is_finite() {
+            return self.logged();
+        }
+        if self.without >= 0.5 {
+            return (Some(Goal::Base(base)), sure.max(floor));
+        }
+        let Some(worth) = worth else { return self.logged() };
+        let level = base - worth * logit(self.without);
+        if !level.is_finite() || level <= 0.0 {
+            return self.logged();
+        }
+        (Some(Goal::Even(level)), sure.max(floor).max(level))
+    }
+
+    pub fn goal_with_history(&self, base: Option<f64>, history: impl IntoIterator<Item = f64>, chance: Option<f64>) -> Option<Goal> {
+        let (low, sure) = self.lines(base);
+        // a log without a three-to-one line has one goal at any chance
+        let Some(now) = chance.filter(|p| p.is_finite() && self.sure.is_some_and(|s| s.is_finite() && s >= 0.0) && self.with.is_finite() && self.with > 0.0 && self.with <= 1.0) else { return low };
+        let step = |prev: Option<Goal>, p: f64| -> Option<Goal> {
+            match prev {
+                Some(Goal::Done) if p >= 0.75 - GOAL_HYSTERESIS => Some(Goal::Done),
+                Some(Goal::Sure(_)) if (0.30 - GOAL_HYSTERESIS..0.75).contains(&p) => Some(Goal::Sure(sure)),
+                _ if p >= 0.75 => Some(Goal::Done),
+                _ if p >= 0.30 && sure > 0.0 => Some(Goal::Sure(sure)),
+                // a line cut to 0 (nothing needed) is none to go for; the others still stand
+                _ => low,
+            }
+        };
+        let prev = history.into_iter().filter(|p| p.is_finite()).fold(None, step);
+        step(prev, now)
     }
     /// What counts towards the goal: the damage dealt, and the spotting and potential damage worth as much.
     pub fn done(&self) -> f64 {
@@ -483,7 +572,6 @@ impl Own {
 pub struct Risk {
     pub ours: f64,
     pub theirs: f64,
-    pub after: f64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -506,10 +594,10 @@ impl Alert {
             "torpedoed" => ("吃雷", format!("{:.0} 条", self.value)),
             "ap" => ("吃AP", format!("{:.0}%", self.value * 100.0)),
             "focused" => ("被集火", format!("{:.0}%", self.value * 100.0)),
-            "one_ship" => ("被打穿", format!("{:.0}%", self.value * 100.0)),
-            "sunk_in_one" => ("一波沉", format!("{:.0}%", self.value * 100.0)),
-            "hurt" => ("大掉血", format!("{:.0}%", self.value * 100.0)),
-            "fired" => ("没输出", format!("命中{:.0}%", self.value * 100.0)),
+            "one_ship" => ("单舰重创", format!("{:.0}%", self.value * 100.0)),
+            "sunk_in_one" => ("一波回港", format!("{:.0}%", self.value * 100.0)),
+            "hurt" => ("血量骤降", format!("{:.0}%", self.value * 100.0)),
+            "fired" => ("输出偏低", format!("命中{:.0}%", self.value * 100.0)),
             _ => return None,
         })
     }
@@ -654,24 +742,6 @@ impl Player {
             _ => "没开过".into(),
         }
     }
-
-    /// What the local table has seen of a hidden profile; None for anyone else or one never seen.
-    pub fn seen_text(&self, short: bool) -> Option<String> {
-        let s = (self.status == "hidden").then_some(self.seen.as_ref()?)?;
-        let (side, p) = if s.pct <= 0.5 { ("前", s.pct) } else { ("后", 1.0 - s.pct) };
-        let pct = (p * 100.0).round().max(1.0) as u32;
-        // to tens: the band is hundreds wide
-        let tens = |v: f64| int(Some((v / 10.0).round() * 10.0));
-        Some(match (&s.pr, short) {
-            (Some(pr), true) => format!("约{}", tens(pr.estimate)),
-            // the side written out: a template cannot split two figures with nothing between them (lang.rs)
-            (None, true) if side == "前" => format!("见{}局 前{pct}%", s.n),
-            (None, true) => format!("见{}局 后{pct}%", s.n),
-            // the estimate first: a narrow pane cuts the end of the line
-            (Some(pr), false) => format!("预估 PR {}({}–{}) · 见过 {} 局 · 队内经验{side} {pct}%", tens(pr.estimate), tens(pr.low), tens(pr.high), s.n),
-            (None, false) => format!("见过 {} 局 · 队内经验{side} {pct}%", s.n),
-        })
-    }
 }
 
 impl Battle {
@@ -688,8 +758,19 @@ impl Battle {
     pub fn waits(&self, what: &str) -> bool {
         self.pending.iter().any(|p| p == what)
     }
+    /// What `ship` deals in an average battle, by anyone here who sails it and has battles in it.
+    pub fn usual_damage(&self, ship: &str) -> Option<f64> {
+        self.everyone().filter(|p| p.ship.id == ship).find_map(|p| {
+            let s = p.ship_stats.as_ref()?;
+            Some(s.avg_damage? / s.damage_ratio?).filter(|d| d.is_finite() && *d > 0.0)
+        })
+    }
     pub fn player(&self, account: i64) -> Option<&Player> {
         self.everyone().find(|p| p.account_id.as_deref() == Some(account.to_string().as_str()))
+    }
+    /// The account whose view it is.
+    pub fn viewer(&self) -> Option<&str> {
+        self.allies.players.iter().find(|p| p.is_self)?.account_id.as_deref()
     }
     /// What the history knows the battle by: "13.12.2026 21:58:11" -> "20261213_215811".
     pub fn id(&self) -> Option<String> {
@@ -859,7 +940,7 @@ pub fn verdict(p: Option<f64>) -> (&'static str, Side) {
         s if s < 0.7 => word("小优", "小劣"),
         s if s < 0.8 => word("顺风", "逆风"),
         s if s < 0.9 => word("大优", "大劣"),
-        _ => word("胜券在握", "大势已去"),
+        _ => word("优势在我", "大势已去"),
     }
 }
 
@@ -898,13 +979,85 @@ pub struct JointDisplay {
     pub rev: u64,
     pub active: bool,
     pub lib_id: String,
+    /// Raw Refresh31_s probability: never drawn.
     pub p: Option<f64>,
+    /// The probability to show, already damped by the library: drawn as it is.
+    pub display_p: Option<f64>,
+    /// The library's opening and minute-5 experts: diagnostics, never drawn.
     pub opening: Option<f64>,
     pub five: Option<f64>,
     pub has_credit: bool,
-    pub curve: Vec<(i32, u32, f64)>,
+    /// `(second, arrival_ms, p, display_p)`: the curve is drawn from `display_p`.
+    pub curve: Vec<(i32, u32, f64, f64)>,
+    /// Who was afloat without a connection when: `display_p` has it in it already, `story` does not.
+    pub away: Vec<radar_core::live::away::Away>,
     pub damage_est: Vec<(i64, i32)>,
     pub d19_stop: Option<String>,
+    /// 沉没风险: "" = this battle has none, "wait" = watching, "on" = numbers come, "stopped".
+    pub sink_status: String,
+    pub sink_rows: Vec<SinkRow>,
+    /// None = nothing new since the last snapshot.
+    pub volatility: Option<Volatility>,
+    /// The chance before the battle starts, as it stands so far.
+    pub preview: Option<f64>,
+    /// Which battle (`Battle::id`) and whose view it is of.
+    pub battle: Option<String>,
+    pub viewer: Option<i64>,
+    /// The damage estimates while it runs, instead of `damage_est`; and those once it is over.
+    pub damage_live: Vec<DamageLive>,
+    pub damage_final: Vec<DamageFinal>,
+    /// What the opening win chance is made of, once worked out: of the number on screen for the first two minutes.
+    pub parts: Option<OpeningParts>,
+    /// read is left out, the numbers above stay.
+    #[serde(deserialize_with = "or_none")]
+    pub story: Option<radar_cli::story::Story>,
+    pub seats: Vec<i64>,
+}
+
+fn or_none<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
+}
+
+impl JointDisplay {
+    /// The curve as it is drawn: (battle second, our win chance).
+    fn points(&self) -> Vec<(f64, f64)> {
+        self.curve.iter().map(|&(s, _, _, shown)| (f64::from(s), shown)).collect()
+    }
+}
+
+/// Points of win chance from 50 %, unrounded: the classes' and the rest add up to `p`.
+#[derive(Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct OpeningParts {
+    pub p: f64,
+    pub classes: Vec<(String, f64)>,
+    pub rest: f64,
+    pub joint: bool,
+    /// What 个人修正 adds; with it too they add up.
+    #[serde(default)]
+    pub personal: f64,
+}
+
+/// A ship 沉没风险 names: ours first (two at most), then theirs (one), as the server picked and ordered them.
+#[derive(Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct SinkRow {
+    pub account: i64,
+    /// 0 ours, 1 theirs.
+    pub side: u8,
+    /// Above 0.5, unrounded.
+    pub probability: f64,
+    /// Which warning of the battle named it first, 0 = none to light up.
+    pub alert: u64,
+}
+impl SinkRow {
+    /// Never "50%": what is on the list is above it.
+    pub fn odds(&self) -> String {
+        match (self.probability * 100.0).round() {
+            p if p <= 50.0 => ">50%".into(),
+            p if p >= 100.0 => ">99%".into(),
+            p => format!("{p:.0}%"),
+        }
+    }
 }
 
 /// One battle as it stands: the newest `/battle`, and what is kept of the live frames.
@@ -927,12 +1080,16 @@ pub struct Model {
     pub clock: f64,
     /// Of a battle from the history: how it ended and how long it took. None = the live one.
     pub past: Option<(Option<Outcome>, Option<f64>)>,
+    /// Of a battle from the history: it is the one being played right now (`Radar::mark_playing`).
+    pub playing: bool,
     /// Of a battle from the history: its line in /recent, once that is known.
     pub brief: Option<crate::recent::Brief>,
     /// Of a battle that is over: what it is told by, once the server has worked it out.
     pub review: Option<crate::review::Review>,
-    /// Display-only J04 + D19 overlay; never modifies `p()`, `forecast()`, `pre`, `curve`, or `PlayerNow::dealt()`.
+    /// Display-only overlay of the joint model (win chance, damage estimates, sinking warning); never modifies `p()`, `forecast()`, `pre`, `curve`, or `PlayerNow::dealt()`.
     pub joint: Option<JointDisplay>,
+    /// The live stream stands still (`app::STALL`): what is said of the next minute or two no longer holds.
+    pub stalled: bool,
 }
 
 impl Model {
@@ -969,70 +1126,43 @@ impl Model {
         logged.or_else(|| self.battle.as_ref()?.win.margin)
     }
 
+    /// The opening win chance of Refresh31_s, once it is worked out: the same number as on 开局胜率拆解 (user, 2026-12-23:
+    /// "换成 Refresh31_s 的，和卡片一致"). Only of the battle being played: the logs and the history keep `forecast()`.
+    pub fn opening_p(&self) -> Option<f64> {
+        self.joint.as_ref().filter(|_| self.past.is_none())?.parts.as_ref().filter(|o| o.joint).map(|o| o.p)
+    }
+
     /// The live frame once its weights say something: for the first two minutes they are all 0.
     pub fn weighed(&self) -> Option<&Live> {
         self.frame.as_ref().filter(|f| !self.ended && f.sec.unwrap_or(0.0) >= 120.0)
     }
 
-    /// Display-only headline win probability: uses J04 when active and enabled, keeping `p()` intact for goal/risk thresholds.
+    /// The joint session behind the number on screen: running and with a first live prediction. All of the headline, its
+    pub(crate) fn shown_joint(&self) -> Option<&JointDisplay> {
+        self.joint.as_ref().filter(|j| self.past.is_none() && j.active && j.display_p.is_some() && !j.curve.is_empty())
+    }
+
+    /// The live win chance of the joint model, once it has said one.
+    pub fn joint_p(&self) -> Option<f64> {
+        self.shown_joint()?.display_p
+    }
+
+    /// The win chance on screen; `p()` stays the original model's, for the history and the logs.
     #[cfg(test)]
     pub fn display_p(&self) -> Option<f64> {
-        self.display_p_for(true)
+        self.joint_p().or_else(|| self.p())
     }
 
-    /// Display-only headline win probability parameterized by `use_j04` so users can toggle back to legacy win-rate.
-    pub fn display_p_for(&self, use_j04: bool) -> Option<f64> {
-        if use_j04
-            && self.past.is_none()
-            && let Some(j) = self.joint.as_ref().filter(|j| j.active)
-        {
-            return j.p.or(j.opening).or_else(|| self.p());
-        }
-        self.p()
+    /// The curve on screen, of the same model as `display_p`.
+    pub fn display_curve(&self) -> Vec<(f64, f64)> {
+        self.shown_joint().map_or_else(|| self.curve.clone(), JointDisplay::points)
     }
 
-    /// Display-only opening forecast: uses J04 opening expert when active and enabled, keeping `forecast()` intact.
-    #[cfg(test)]
-    pub fn display_forecast(&self) -> Option<f64> {
-        self.display_forecast_for(true)
-    }
-
-    /// Display-only opening forecast parameterized by `use_j04`.
-    pub fn display_forecast_for(&self, use_j04: bool) -> Option<f64> {
-        if use_j04
-            && self.past.is_none()
-            && let Some(op) = self.joint.as_ref().filter(|j| j.active).and_then(|j| j.opening)
-        {
-            return Some(op);
-        }
-        self.forecast()
-    }
-
-    /// Display-only curve for live battles parameterized by `use_j04`.
-    pub fn display_curve_for(&self, use_j04: bool) -> Vec<(f64, f64)> {
-        if use_j04
-            && self.past.is_none()
-            && let Some(j) = self.joint.as_ref().filter(|j| j.active && !j.curve.is_empty())
-        {
-            return j.curve.iter().map(|&(s, _, p)| (f64::from(s), p)).collect();
-        }
-        self.curve.clone()
-    }
-
-    /// Display-only D19 positive damage estimate for a unique non-zero `account`.
-    pub fn damage_est(&self, account: i64) -> Option<i32> {
-        if self.past.is_some() || self.ended || account <= 0 {
-            return None;
-        }
-        let j = self.joint.as_ref()?;
-        if !j.active || j.d19_stop.is_some() {
-            return None;
-        }
-        j.damage_est
-            .iter()
-            .find(|&&(acc, _)| acc == account)
-            .map(|&(_, pts)| pts)
-            .filter(|&pts| pts > 0)
+    /// 沉没风险's list, empty while it names nobody or the stream stands still; None = this battle has no such warning
+    /// (any more). It feeds nothing else.
+    pub fn sinking(&self) -> Option<&[SinkRow]> {
+        let j = self.joint.as_ref().filter(|_| !self.ended && self.past.is_none() && self.random())?;
+        matches!(j.sink_status.as_str(), "wait" | "on").then_some(if self.stalled { &[] } else { &j.sink_rows[..] })
     }
 }
 
@@ -1045,6 +1175,18 @@ pub struct Playback {
     pub curve: Vec<(f64, f64)>,
     pub end: f64,
     pub at: f64,
+    /// What the joint models said along the way; None = a battle they do not read, all of it is the original model's.
+    joint: Option<Replayed>,
+}
+
+/// What the backend worked out for a replay (radar-cli `replay_joint`).
+#[derive(Deserialize)]
+struct Replayed {
+    /// By the clock of the frame it came with; its curve only from where it differs from the one before.
+    steps: Vec<(f64, JointDisplay)>,
+    over: JointDisplay,
+    /// Along the joint curve, when that is the one on screen.
+    swings: Option<Vec<Swing>>,
 }
 
 impl Playback {
@@ -1058,8 +1200,42 @@ impl Playback {
         let frames: Vec<Frame> = lines.filter_map(|l| serde_json::from_slice(l).ok()).collect();
         let curve: Vec<(f64, f64)> = frames.iter().filter_map(|f| Some((f.live.sec?, f.live.p?))).collect();
         let end = frames.iter().filter_map(|f| f.live.sec).fold(0.0, f64::max);
-        let at = swings.iter().map(|s| s.to).find(|t| *t >= 120.0).unwrap_or(end);
-        Some(Playback { battle, frames, swings, curve, end, at })
+        let at = Self::opens_at(&swings, end);
+        Some(Playback { battle, frames, swings, curve, end, at, joint: None })
+    }
+
+    fn opens_at(swings: &[Swing], end: f64) -> f64 {
+        swings.iter().map(|s| s.to).find(|t| *t >= 120.0).unwrap_or(end)
+    }
+
+    /// With the joint models' numbers as the backend handed them over: the strip then has their curve and swings.
+    pub fn with_joint(mut self, joint: serde_json::Value) -> Playback {
+        self.joint = serde_json::from_value(joint).ok();
+        if let Some(j) = &mut self.joint
+            && let Some(swings) = j.swings.take()
+        {
+            (self.swings, self.curve) = (swings, j.over.points());
+            self.at = Self::opens_at(&self.swings, self.end);
+        }
+        self
+    }
+
+    /// The snapshot the window had after the frame at `clock`.
+    fn joint_at(&self, clock: f64, ended: bool) -> Option<JointDisplay> {
+        let j = self.joint.as_ref()?;
+        if ended {
+            return Some(j.over.clone());
+        }
+        let steps = &j.steps[..j.steps.partition_point(|s| s.0 <= clock)];
+        let mut now = steps.last()?.1.clone();
+        now.curve.clear();
+        for (_, step) in steps.iter().filter(|_| now.active) {
+            if let Some(first) = step.curve.first() {
+                now.curve.truncate(now.curve.partition_point(|c| c.0 < first.0));
+                now.curve.extend(&step.curve);
+            }
+        }
+        Some(now)
     }
 
     /// The battle as the window showed it live at `at`.
@@ -1068,6 +1244,9 @@ impl Playback {
         // a frame without a second (the settled one after the end) is passed only once the whole battle is on show
         self.frames.iter().take_while(|f| f.live.sec.is_none_or(|s| s <= self.at)).for_each(|f| m.add(f.clone()));
         m.swings = self.swings.iter().filter(|s| s.to <= self.at).cloned().collect();
+        if let Some(j) = self.joint_at(m.clock, m.ended) {
+            m.take_joint(j);
+        }
         m
     }
 
@@ -1093,6 +1272,18 @@ pub fn thin(curve: &[(f64, f64)]) -> Vec<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_hidden_rows_cannot_restore_stale_stats() {
+        let team: Team = serde_json::from_value(serde_json::json!({"players":[{
+            "name":"Recorder","ship":{"id":"10","kind":"Battleship","name":"Ship"},"status":"hidden",
+            "is_self":true,"flags":{"super_boss":true},"score":2400.,"karma":123,
+            "seen":{"n":5,"pct":0.1},"hidden_estimate":{"pr":2400.}
+        }]})).unwrap();
+        let p=&team.players[0];
+        assert!(p.is_self && p.status=="hidden" && p.name=="Recorder" && p.ship.name=="Ship");
+        assert!(p.score.is_none() && p.karma.is_none() && !p.flags.super_boss && p.estimate.is_none());
+    }
 
     #[test]
     fn traditional_ship_name_switches_between_hant_and_tw() {
@@ -1125,7 +1316,7 @@ mod tests {
     fn a_frame_without_the_ships_worth_still_reads() {
         let line = r#"{"clock":300.5,"live":{"sec":280,"my_team":0,"p":null,"risk":null,"score":[null,null],"own":null,"zone_weights":[],
             "players":[{"account":-3155687842,"band":null,"blame":null,"credit":0,"damage":0,"due":null,"exact":false,"ratio":null,"sunk":null}],
-            "ship_weights":[{"account":2009716432,"ally":true,"dp":null,"hp":0.53,"per_bar":null,"seen":true,"ship":3434526416}]}}"#;
+            "ship_weights":[{"account":2000000940,"ally":true,"dp":null,"hp":0.53,"per_bar":null,"seen":true,"ship":3434526416}]}}"#;
         let f: Frame = serde_json::from_str(line).unwrap();
         assert_eq!((f.live.ship_weights[0].dp, f.live.players[0].account), (0.0, -3155687842));
     }
@@ -1156,5 +1347,67 @@ mod tests {
         crate::lang::set(Lang::Ja);
         assert!(is_ship_name("五ヶ瀬"));
         crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn own_lines_rejects_out_of_range_and_non_finite_inputs() {
+        let check_finite = |o: &Own, base: Option<f64>| -> (Option<Goal>, f64) {
+            let (low, sure) = o.lines(base);
+            assert!(sure.is_finite() && sure >= 0.0, "sure={sure}");
+            if let Some(Goal::Base(v) | Goal::Even(v) | Goal::Sure(v)) = low {
+                assert!(v.is_finite() && v > 0.0, "low={low:?}");
+            }
+            (low, sure)
+        };
+        let template = Own { with: 0.6, without: 0.4, target: 100_000.0, dealt: 0.0, division: false, even: Some(152_000.0), sure: Some(260_000.0), credit: 0.0 };
+        let logged = (Some(Goal::Even(152_000.0)), 260_000.0);
+
+        for without in [0.0, -0.1, 1.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for sure_val in [260_000.0, 100_000.0] {
+                let o = Own { without, sure: Some(sure_val), ..template.clone() };
+                for base in [Some(80_000.0), None] {
+                    assert_eq!(check_finite(&o, base), (Some(Goal::Even(152_000.0)), sure_val), "without={without} sure={sure_val} base={base:?}");
+                }
+            }
+        }
+        for with in [0.0, -0.1, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+            let o = Own { with, ..template.clone() };
+            for base in [Some(80_000.0), None] {
+                assert_eq!(check_finite(&o, base), logged, "with={with} base={base:?}");
+            }
+        }
+        // worth == None && without < 0.5 must fall back to logged(), not label base as Even(base)
+        for o in [
+            Own { sure: Some(152_000.0), ..template.clone() },
+            Own { sure: Some(100_000.0), ..template.clone() },
+            Own { with: 0.75, even: Some(0.0), ..template.clone() },
+        ] {
+            let expect = o.logged();
+            assert_eq!(check_finite(&o, Some(80_000.0)), expect);
+        }
+        // non-finite or negative sure/even/target never escape logged() or lines()
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let o_sure = Own { sure: Some(bad), ..template.clone() };
+            assert_eq!(check_finite(&o_sure, Some(80_000.0)), (Some(Goal::Even(152_000.0)), 0.0), "sure={bad}");
+            assert_eq!(o_sure.goal(Some(80_000.0), Some(0.8)), Some(Goal::Even(152_000.0)), "sure={bad} must not claim Done");
+            let o_even = Own { even: Some(bad), ..template.clone() };
+            assert_eq!(check_finite(&o_even, Some(80_000.0)), (None, 260_000.0), "even={bad}");
+            let o_target = Own { without: 0.0, target: bad, ..template.clone() };
+            assert_eq!(check_finite(&o_target, Some(80_000.0)), (None, 0.0), "target={bad}");
+        }
+        assert_eq!(check_finite(&template, Some(f64::MAX)), logged);
+        let huge = Own { without: 1e-300, even: Some(1.0), sure: Some(f64::MAX / 4.0), ..template.clone() };
+        assert_eq!(check_finite(&huge, Some(80_000.0)), (Some(Goal::Even(1.0)), f64::MAX / 4.0));
+        // non-finite chance returns low; non-finite history items do not break or trigger hysteresis
+        for bad_p in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(template.goal_with_history(None, [0.75], Some(bad_p)), Some(Goal::Even(152_000.0)));
+        }
+        assert_eq!(template.goal_with_history(None, [0.75, f64::NAN, f64::INFINITY, 0.74], Some(0.73)), Some(Goal::Done));
+        assert_eq!(template.goal_with_history(None, [f64::INFINITY, 0.25], Some(0.25)), Some(Goal::Even(152_000.0)));
+        // sure == Some(0.0) in a strong room keeps Done at 75%+ and never produces Sure(0.0)
+        let strong = Own { with: 0.9, without: 0.8, target: 0.0, even: Some(0.0), sure: Some(0.0), ..template };
+        assert_eq!(strong.goal(None, Some(0.5)), None);
+        assert_eq!(strong.goal(None, Some(0.8)), Some(Goal::Done));
+        assert_eq!(strong.goal(Some(80_000.0), Some(0.5)), Some(Goal::Sure(96_000.0)));
     }
 }

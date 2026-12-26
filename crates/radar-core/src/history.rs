@@ -17,6 +17,10 @@ const LOG_CACHE_SLOTS: usize = 4;
 const LOG_CACHE_ENTRY_MAX: usize = 16 << 20;
 const LOG_CACHE_TOTAL_MAX: usize = 32 << 20;
 const LIST_CACHE_DIRS: usize = 8;
+/// Big bottom-tier (`top_tier >= tier + 2`) blame exemption thresholds at settlement:
+/// hit by at least this many distinct enemy ships, or potential damage at least `hp_max * SPARE_POTENTIAL_MULT`.
+const SPARE_ATTACKERS: u32 = 3;
+const SPARE_POTENTIAL_MULT: f64 = 12.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LogStamp {
@@ -436,7 +440,8 @@ pub fn swings(log_dir: &Path, id: &str) -> Option<Vec<swings::Swing>> {
 pub fn review(log_dir: &Path, id: &str, replay_dirs: &[PathBuf], results: &Path, rows: &[crate::recent::Row], ctx: Option<&due::Ctx>) -> Option<crate::review::Review> {
     let log = read_log_shared(log_dir, id)?;
     let battle = first_battle_of(&log)?;
-    review_with_log(log_dir, id, &log, &battle, replay_dirs, results, rows, ctx)
+    let review = review_with_log(log_dir, id, &log, &battle, replay_dirs, results, rows, ctx)?;
+    Some(crate::review::Review { awards: crate::awards::of(&log), ..review })
 }
 
 /// Like `review`, letting the caller filter owned `rows` using the battle's owner account after reading the log once.
@@ -452,7 +457,15 @@ pub fn review_for(
     let log = read_log_shared(log_dir, id)?;
     let battle = first_battle_of(&log)?;
     filter(battle_owner(&battle).0, rows);
-    review_with_log(log_dir, id, &log, &battle, replay_dirs, results, rows, ctx)
+    let review = review_with_log(log_dir, id, &log, &battle, replay_dirs, results, rows, ctx)?;
+    Some(crate::review::Review { awards: crate::awards::of(&log), ..review })
+}
+
+/// The results the settled line kept (`research::settled_line`); None in a log settled without them.
+fn kept_results(log: &[u8]) -> Option<Value> {
+    let last = lines_back(log).next()?;
+    let kept: Value = serde_json::from_str(last["research_labels"].as_str()?).ok()?;
+    kept["results"]["players"].is_array().then_some(kept)
 }
 
 fn review_with_log(
@@ -476,7 +489,11 @@ fn review_with_log(
     let kept = std::fs::read_to_string(results).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|mut all| all[id].take());
     let end = |v: &Value| Some((["win", "loss", "draw"].into_iter().find(|r| v["result"] == *r)?, v["duration"].as_f64()?));
     let end = kept.as_ref().and_then(end).or_else(|| replay.as_ref().and_then(|r| replay::outcome(&r.1)).map(|(result, seconds)| (result, seconds as f64)));
-    let results = replay.as_ref().and_then(|(arena, results)| Some((results, crate::recent::digest::columns_of(arena, results)?)));
+    let labels = replay.is_none().then(|| kept_results(log)).flatten();
+    let results = match &replay {
+        Some((arena, results)) => crate::recent::digest::columns_of(arena, results).map(|c| crate::review::Results::Packet(results, c)),
+        None => labels.as_ref().map(crate::review::Results::Kept),
+    };
     let clan = clan(log_dir, id, log);
     Some(crate::review::review(&crate::review::Input { battle, frames: &frames, players: &players, end, results, rows, id, ctx, clan: clan.as_ref() }))
 }
@@ -506,6 +523,7 @@ pub struct Settler {
     keep_unrecorded: bool,
     /// Closed until the startup mode recheck finishes so `poll`/`pack` cannot race with it.
     gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub results: Option<std::sync::Arc<crate::relay::Relay>>,
 }
 
 /// The game keeps its newest 30 replays: an older log cannot be settled any more.
@@ -518,11 +536,16 @@ const STALE: Duration = Duration::from_secs(86_400);
 
 impl Settler {
     pub fn new(logs: PathBuf, replays: PathBuf, blame: Option<Blame>) -> Self {
-        Self { logs, replays, blame, due: None, done: Default::default(), tried: Default::default(), looked: None, seen: None, defs: None, idle: false, later: Default::default(), keep_unrecorded: false, gate: None }
+        Self { logs, replays, blame, due: None, done: Default::default(), tried: Default::default(), looked: None, seen: None, defs: None, idle: false, later: Default::default(), keep_unrecorded: false, gate: None, results: None }
     }
 
     pub fn with_gate(mut self, gate: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.gate = Some(gate);
+        self
+    }
+
+    pub fn with_results(mut self, relay: Option<std::sync::Arc<crate::relay::Relay>>) -> Self {
+        self.results = relay;
         self
     }
 
@@ -544,6 +567,10 @@ impl Settler {
     pub fn keep_unrecorded(mut self, keep: bool) -> Self {
         self.keep_unrecorded = keep;
         self
+    }
+
+    pub fn log(&self, id: &str) -> PathBuf {
+        log_file(&self.logs, id)
     }
 
     /// To be called all the time: looks every two seconds whether the game has written a replay that a log still waits for
@@ -788,6 +815,8 @@ pub fn settle(mut last: Value, battle: &Value, arena: &Value, results: &Value, b
     }
     let spot = (!lesta).then(|| replay::final_spot(results, &seen)).flatten();
     let tokens = tokens(battle);
+    let top_tier = tokens.values().map(|t| t.tier as i64).filter(|&t| t > 0).max().unwrap_or(0);
+    let evidence = crate::research::blame_evidence(arena, results);
     let mut teams: HashMap<i64, i64> = players.iter().filter_map(|p| Some((p["account"].as_i64()?, p["team"].as_i64()?))).collect();
     if let Some(rows) = results["playersPublicInfo"].as_object() {
         for r in rows.values().filter_map(Value::as_array) {
@@ -823,11 +852,27 @@ pub fn settle(mut last: Value, battle: &Value, arena: &Value, results: &Value, b
         }
         let xp = xp.as_ref().and_then(|xp| xp.get(&account));
         p["xp"] = json!(xp);
+        let big_bottom = tokens.get(&account).is_some_and(|t| t.tier > 0.0 && top_tier >= t.tier as i64 + 2);
+        if let Some(obj) = p.as_object_mut() {
+            obj.remove("spared");
+        }
         if let Some((xp, blame)) = xp.zip(blame.filter(|b| b.after)) {
-            let verdict = tokens.get(&account).zip(p["sunk"].as_f64()).and_then(|(t, sunk)| blame.judge_after(t, sunk, *xp as f64));
+            let mut verdict = tokens.get(&account).zip(p["sunk"].as_f64()).and_then(|(t, sunk)| blame.judge_after(t, sunk, *xp as f64));
+            if verdict.is_some() && big_bottom {
+                match evidence.as_ref().and_then(|m| m.get(&account)) {
+                    Some(&(by, potential, hp_max)) => {
+                        if by >= SPARE_ATTACKERS || (hp_max > 0.0 && potential >= hp_max * SPARE_POTENTIAL_MULT) {
+                            verdict = None;
+                            p["spared"] = json!({ "by": by, "potential": potential.round() });
+                        }
+                    }
+                    // No settlement evidence (e.g. Lesta / 14.x): keep big bottom-tier exempt rather than unfairly blaming.
+                    None => verdict = None,
+                }
+            }
             (p["blame"], p["usual_xp"]) = (json!(verdict.map(|v| v.0)), json!(verdict.map(|v| v.1)));
-        } else if p["blame"][1].as_f64().zip(blame).is_some_and(|(usual, blame)| blame.cleared(usual, dealt)) {
-            p["blame"] = Value::Null; // no experience to go by: he did his share after all
+        } else if big_bottom || p["blame"][1].as_f64().zip(blame).is_some_and(|(usual, blame)| blame.cleared(usual, dealt)) {
+            p["blame"] = Value::Null; // no experience to go by: he did his share after all (or is big bottom-tier)
         }
     }
     // as after any battle: no time, no chance, nothing to weigh
@@ -1396,6 +1441,14 @@ pub fn parse_battle_time(s: &str) -> Option<i64> {
         return civil_secs(p[2].parse().ok()?, p[1].parse().ok()?, p[0].parse().ok()?, p[3].parse().ok()?, p[4].parse().ok()?, p[5].parse().ok()?);
     }
     None
+}
+
+/// Inverse of `parse_battle_time`: civil seconds since epoch (`>= 0`) -> `"YYYYMMDD_HHMMSS"`.
+pub fn format_battle_time(secs: i64) -> Option<String> {
+    let secs = u64::try_from(secs).ok()?;
+    let day = crate::civil::day(secs);
+    let rem = secs % 86_400;
+    Some(format!("{}{}{}_{:02}{:02}{:02}", &day[0..4], &day[5..7], &day[8..10], rem / 3600, (rem % 3600) / 60, rem % 60))
 }
 
 #[derive(Debug, Clone)]
@@ -2293,20 +2346,20 @@ mod tests {
         std::fs::write(logs.join("20261214_200354.jsonl"), r#"{"battle":{"map":"58_RidgeNew"}}"#.to_string() + "\n").unwrap();
         std::fs::write(
             logs.join("20261216_121744.jsonl"),
-            r#"{"battle":{"region":"ASIA","allies":{"players":[{"is_self":true,"account_id":"2031646775","name":"gabale"}]}}}"#.to_string() + "\n",
+            r#"{"battle":{"region":"ASIA","allies":{"players":[{"is_self":true,"account_id":"2000000910","name":"gasome"}]}}}"#.to_string() + "\n",
         )
         .unwrap();
         let mut rep = vec![0x12, 0x32, 0x34, 0x11];
         rep.extend_from_slice(&3u32.to_le_bytes());
-        for blk in [&b"{}"[..], b"{}", b"676290577.267291"] {
+        for blk in [&b"{}"[..], b"{}", b"500000901.267291"] {
             rep.extend_from_slice(&(blk.len() as u32).to_le_bytes());
             rep.extend_from_slice(blk);
         }
         std::fs::write(replays.join("20261214_200354_x.wowsreplay"), rep).unwrap();
         let got = list(&logs, &[replays], &dir.join("results.json"), &dir);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!((&got[0]["account"], &got[0]["region"]), (&json!(2_031_646_775), &json!("ASIA")));
-        assert_eq!((&got[1]["account"], &got[1]["region"]), (&json!(676_290_577), &json!("EU")));
+        assert_eq!((&got[0]["account"], &got[0]["region"]), (&json!(2_000_000_910), &json!("ASIA")));
+        assert_eq!((&got[1]["account"], &got[1]["region"]), (&json!(500_000_901), &json!("EU")));
     }
 
     #[test]
@@ -2317,7 +2370,7 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
         let side = |n: usize, offset: usize| -> Vec<Value> {
             (0..n)
-                .map(|i| json!({"is_self": offset == 0 && i == 0, "account_id": format!("{}", 2031646775 + offset + i), "name": format!("P{}", offset + i), "status": "ready"}))
+                .map(|i| json!({"is_self": offset == 0 && i == 0, "account_id": format!("{}", 2000000910 + offset + i), "name": format!("P{}", offset + i), "status": "ready"}))
                 .collect()
         };
         let off_peak = json!({"battle":{"mode":"pvp","allies":{"players":side(9, 0)},"enemies":{"players":side(10, 100)}}}).to_string();
@@ -2334,12 +2387,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let logs = dir.join("live-log");
         std::fs::create_dir_all(&logs).unwrap();
-        let six: Vec<Value> = (0..6).map(|i| json!({"is_self": i == 0, "account_id": format!("{}", 2031646775 + i), "name": format!("P{i}"), "status": "ready"})).collect();
+        let six: Vec<Value> = (0..6).map(|i| json!({"is_self": i == 0, "account_id": format!("{}", 2000000910 + i), "name": format!("P{i}"), "status": "ready"})).collect();
         let human = json!({"battle":{"mode":"pvp","allies":{"players":six},"enemies":{"players":six}}}).to_string();
         let room_1v0 = json!({"battle":{"mode":"pvp","allies":{"players":[six[0].clone()]},"enemies":{"players":[]}}}).to_string();
         let ranked = json!({"battle":{"mode":"ranked","allies":{"players":six},"enemies":{"players":six}}}).to_string();
         let clan = json!({"battle":{"mode":"clan","allies":{"players":six},"enemies":{"players":six}}}).to_string();
-        let bot_pvp = r#"{"battle":{"mode":"pvp","allies":{"players":[{"is_self":true,"account_id":"2031646775","name":"gabale","status":"ready"}]},"enemies":{"players":[{"name":":Bot_01:","status":"bot"}]}}}"#;
+        let bot_pvp = r#"{"battle":{"mode":"pvp","allies":{"players":[{"is_self":true,"account_id":"2000000910","name":"gasome","status":"ready"}]},"enemies":{"players":[{"name":":Bot_01:","status":"bot"}]}}}"#;
         let coop = r#"{"battle":{"mode":"cooperative","enemies":{"players":[{"name":":Bot_01:","status":"bot"}]}}}"#;
         std::fs::write(logs.join("20261216_100000.jsonl"), format!("{human}\n")).unwrap();
         std::fs::write(logs.join("20261216_103000.jsonl"), format!("{room_1v0}\n")).unwrap();
@@ -2491,8 +2544,8 @@ mod tests {
     fn battle_has_bots_is_false_for_human_ids_sniper() {
         let battle = json!({
             "mode": "pvp",
-            "allies": {"players": [{"is_self": true, "account_id": "2031646775", "name": "IDS_SNIPER", "status": "ready"}]},
-            "enemies": {"players": [{"account_id": "2031646776", "name": "EnemyHuman", "status": "ready"}]}
+            "allies": {"players": [{"is_self": true, "account_id": "2000000910", "name": "IDS_SNIPER", "status": "ready"}]},
+            "enemies": {"players": [{"account_id": "2000000911", "name": "EnemyHuman", "status": "ready"}]}
         });
         assert!(!battle_has_bots(&battle));
         assert!(battle_has_bots(&json!({"enemies": {"players": [{"name": ":Bot_01:", "status": "ready"}]}})));
@@ -2938,6 +2991,7 @@ mod tests {
 
     #[test]
     fn audit_b18_25_settle_clears_blame_with_the_credit() {
+        if radar_model_sys::is_stub() { return; }
         let blame = Blame::load().expect("live model available");
         assert!(!blame.cleared(50_000.0, 10_000.0));
         assert!(blame.cleared(50_000.0, 60_000.0));
@@ -2969,6 +3023,73 @@ mod tests {
         assert_eq!(ps[2]["blame"], Value::Null);
         assert_eq!(ps[3]["blame"], json!([400.0, 50000.0]));
         assert_eq!(ps[4]["blame"], json!([400.0, 50000.0]));
+    }
+
+    #[test]
+    fn big_bottom_tier_settle_spares_under_focus_fire_or_potential_and_reflags_throw() {
+        if radar_model_sys::is_stub() {
+            assert!(Blame::load().is_none());
+            return;
+        }
+        let blame = Blame::load().expect("live model available");
+        let battle = json!({
+            "mode": "pvp",
+            "allies": { "players": [
+                { "account_id": "1", "status": "ready", "score": 1600.0, "overall": { "battles": 500 }, "ship": { "id": "1", "kind": "Cruiser", "tier": 8 } },
+                { "account_id": "2", "status": "ready", "score": 1600.0, "overall": { "battles": 500 }, "ship": { "id": "2", "kind": "Cruiser", "tier": 8 } },
+                { "account_id": "3", "status": "ready", "score": 1600.0, "overall": { "battles": 500 }, "ship": { "id": "3", "kind": "Battleship", "tier": 10 } }
+            ] },
+            "enemies": { "players": [
+                { "account_id": "11", "status": "ready", "score": 1500.0, "overall": { "battles": 500 }, "ship": { "id": "11", "kind": "Cruiser", "tier": 10 } },
+                { "account_id": "12", "status": "ready", "score": 1500.0, "overall": { "battles": 500 }, "ship": { "id": "12", "kind": "Cruiser", "tier": 10 } },
+                { "account_id": "13", "status": "ready", "score": 1500.0, "overall": { "battles": 500 }, "ship": { "id": "13", "kind": "Battleship", "tier": 10 } }
+            ] }
+        });
+        let tokens_map = tokens(&battle);
+        // Find an early-sunk low-XP case that Blame::judge_after flags for tier 8 Cruiser at 1600 score.
+        let (sunk_s, low_xp) = (180.0_f64, 50_i64);
+        assert!(blame.judge_after(&tokens_map[&1], sunk_s, low_xp as f64).is_some(), "fixture should trigger blame_after");
+
+        let make_log = || concat!(
+            r#"{"battle":{}}"#, "\n",
+            r#"{"clock":300.0,"live":{"stage":0,"sec":300,"p":0.4,"players":[{"account":1,"team":0,"damage":5000,"exact":true,"credit":0,"blame":null},{"account":2,"team":0,"damage":2000,"exact":false,"credit":0,"blame":null},{"account":3,"team":0,"damage":5000,"exact":false,"credit":0,"blame":null}]}}"#,
+            "\n"
+        );
+        let arena = json!({ "clientVersionFromXml": "15,11,0,1", "clientVersionFromExe": "15,11,0,1" });
+        let mut edge = vec![json!(0); 238];
+        edge[49] = json!(1000); // positive damage_total in 15.11 detail row
+        let mut rows = serde_json::Map::new();
+        for (acc, team, agro, hp, hits_from) in [
+            (1i64, 0i64, 100_000.0, 40_000.0, vec![11i64, 12, 13]), // 3 attackers -> spared
+            (2, 0, 50_000.0, 40_000.0, vec![11]),                   // 1 attacker, low agro -> re-flagged!
+            (3, 0, 50_000.0, 80_000.0, vec![11]),                   // tier 10 top-tier -> blamed
+        ] {
+            let mut r = vec![json!(0); 550];
+            (r[0], r[6], r[15], r[21], r[22], r[415], r[416], r[438]) = (json!(acc), json!(team), json!(hp), json!(false), json!(sunk_s), json!(low_xp), json!(low_xp), json!(5000));
+            r[428] = json!(agro);
+            r[417] = json!({});
+            let _ = hits_from;
+            rows.insert(acc.to_string(), Value::from(r));
+        }
+        for (enemy, targets) in [(11i64, vec![1i64, 2, 3]), (12, vec![1]), (13, vec![1])] {
+            let mut r = vec![json!(0); 550];
+            (r[0], r[6], r[15], r[21], r[22], r[415], r[416], r[438]) = (json!(enemy), json!(1), json!(40_000), json!(true), json!(900.0), json!(1000), json!(1500), json!(50_000));
+            r[428] = json!(0);
+            let mut m = serde_json::Map::new();
+            for t in targets {
+                m.insert(t.to_string(), Value::Array(edge.clone()));
+            }
+            r[417] = Value::Object(m);
+            rows.insert(enemy.to_string(), Value::from(r));
+        }
+        let results = json!({ "accountDBID": 1, "commonList": [0, 0, 0, 1], "playersPublicInfo": rows });
+        let settled: Value = serde_json::from_str(&settle(unsettled(make_log().as_bytes()).unwrap(), &battle, &arena, &results, Some(&blame)).unwrap()).unwrap();
+        let ps = settled["live"]["players"].as_array().unwrap();
+        assert_eq!(ps[0]["blame"], Value::Null, "3 attackers spare tier 8");
+        assert_eq!(ps[0]["spared"], json!({ "by": 3, "potential": 100000.0 }));
+        assert!(!ps[1]["blame"].is_null(), "1 attacker & low potential -> re-flagged as blame");
+        assert!(ps[1].get("spared").is_none());
+        assert!(!ps[2]["blame"].is_null(), "tier 10 top-tier keeps blame");
     }
 
     #[test]
@@ -3088,8 +3209,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The game keeps its newest 30 replays; the settled line keeps the results (`research_labels`) for good.
+    #[test]
+    fn a_battle_whose_replay_is_gone_is_told_from_the_results_its_log_kept() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let told = |id: &str, layout: &str, labels: bool| {
+            let player = |id: i64, me: bool| json!({ "account_id": id.to_string(), "is_self": me, "ship": { "id": "1", "kind": "Cruiser", "tier": 10 } });
+            let battle = json!({ "battle": { "mode": "pvp", "allies": { "players": [player(1, true)] }, "enemies": { "players": [player(2, false)] } } });
+            let kept = json!({ "schema_layout": layout, "results": { "players": [
+                { "account_id": 1, "alive": true, "life_sec": 900, "killer_account_raw": 0, "spotting": 90000, "agro_art": 100.0, "agro_tpd": 0, "agro_air": 0, "agro_dbomb": 0 },
+                { "account_id": 2, "alive": false, "life_sec": 400, "killer_account_raw": 1, "spotting": 5, "agro_art": 1_900_000.0, "agro_tpd": 200_000.0, "agro_air": 1000, "agro_dbomb": null }] } });
+            let mut last = json!({ "clock": 901.0, "live": { "settled": true, "players": [{ "account": 1, "damage": 1 }, { "account": 2, "damage": 1 }] } });
+            if labels {
+                last["research_labels"] = json!(kept.to_string());
+            }
+            std::fs::write(dir.join(format!("{id}.pack")), log_pack::pack(format!("{battle}\n{last}\n").as_bytes()).unwrap()).unwrap();
+            let review = review(&dir, id, &[], &dir.join("none.json"), &[], None).unwrap();
+            review.moments.iter().map(|m| (m.kind, m.account, m.value)).collect::<Vec<_>>()
+        };
+        assert_eq!(told("20261222_010101", "wg-15.11-550", true), [("spot", Some(1), 90000.0), ("tank", Some(2), 2_101_000.0)]);
+        // a log without them tells neither, nor does a Lesta one: its results have only the recorder's spotting
+        assert!(told("20261222_010102", "wg-15.11-550", false).is_empty());
+        assert!(told("20261222_010103", "lesta-26.12-124", true).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn read_log_shared_caches_lru_unpacks_review_once_and_invalidates() {
+        if radar_model_sys::is_stub() { return; }
         static LOCK: Mutex<()> = Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("potato-radar-lru-{}", std::process::id()));

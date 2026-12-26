@@ -150,6 +150,8 @@ pub enum Col {
     Wo,
     Margin,
     P5,
+    /// 执行: the player's own mistakes in a clan battle.
+    Mistakes,
     /// 打开 › / 没记录
     Open,
 }
@@ -184,7 +186,9 @@ pub fn hist_cols(w: f64) -> Vec<Col> {
 }
 pub fn hist_cols_for(w: f64, mode: BattleMode) -> Vec<Col> {
     if mode == BattleMode::Clan {
-        vec![Col::Time, Col::Result, Col::Ship, Col::P5, Col::Damage]
+        let mut cols = battle_cols_for(w, false, mode);
+        cols.extend((!narrow(w)).then_some(Col::Mistakes));
+        cols
     } else {
         hist_cols(w)
     }
@@ -205,6 +209,7 @@ pub fn head(c: Col, w: f64) -> &'static str {
         Col::Margin => "预判",
         Col::P5 if full => "5分钟胜率",
         Col::P5 => "5分",
+        Col::Mistakes => "执行",
     }
 }
 pub fn head_tip(c: Col, hist: bool) -> Option<&'static str> {
@@ -214,8 +219,31 @@ pub fn head_tip(c: Col, hist: bool) -> Option<&'static str> {
         Col::Wo => Some("把你和车队换成路人后的赛前胜率，负得越多越逆风。"),
         Col::Margin => Some("算上你们的开局胜率。"),
         Col::P5 => Some("开战5分钟时的实况胜率。"),
+        Col::Mistakes => Some("你自己的失误：吃雷、驱逐被集火、巡洋和战列短时间吃大量AP。"),
         _ => None,
     }
+}
+/// The three mistakes of 执行: the short name in the wide cell, the name and the unit in its tip, how many.
+fn mistakes(m: radar_core::recent::Mistakes) -> [(&'static str, &'static str, &'static str, u32); 3] {
+    [("吃雷", "吃雷", "条", m.torpedoes), ("集火", "被集火", "次", m.focused), ("吃AP", "吃AP", "次", m.ap)]
+}
+/// 执行 in a history `w` wide: each kind made where there is room, else how many marks in all, as the opened battle lists
+/// them: 吃雷 is one, however many torpedoes hit.
+pub fn mistakes_cell(b: &Brief, w: f64) -> String {
+    let Some(m) = b.mistakes else { return "–".into() };
+    let made: Vec<_> = mistakes(m).into_iter().filter(|k| k.3 > 0).collect();
+    if made.is_empty() {
+        NO_MISTAKES.into()
+    } else if wide(w) {
+        made.iter().map(|k| format!("{}{}", k.0, k.3)).collect::<Vec<_>>().join(" · ")
+    } else {
+        format!("失误 {}", u32::from(m.torpedoes > 0).saturating_add(m.focused).saturating_add(m.ap))
+    }
+}
+pub const NO_MISTAKES: &str = "无失误";
+/// What 执行 says under the pointer: every kind and its count.
+pub fn mistakes_tip(b: &Brief) -> String {
+    b.mistakes.map_or("这局没有这项数据".into(), |m| mistakes(m).map(|k| format!("{} {}{}", k.1, k.3, k.2)).join(" · "))
 }
 /// A battle's cell as text. `Rank` is `第 3` with `第` in the dimmer colour; `Tag` is the label (tone from
 /// `battle_tone`, tip from `reason`); a dash is drawn dim.
@@ -232,6 +260,8 @@ pub fn cell(b: &Brief, c: Col, ship: &str, narrow: bool) -> String {
         Col::Wo => lean(b.wo),
         Col::Margin => pc(b.margin),
         Col::P5 => pc(b.p5),
+        // `mistakes_cell` words it by the width
+        Col::Mistakes => String::new(),
         Col::Open if openable(b) => "打开 ›".into(),
         Col::Open => "没记录".into(),
     }

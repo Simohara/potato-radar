@@ -354,6 +354,7 @@ fn measure(scenario: Scenario) {
             plans: Some(Plans::load(Mode::Full).unwrap()),
             blame: live::model::Blame::load(),
             listing: Default::default(),
+            uploads: Vec::new(),
             view_busy: Default::default(),
         };
         let job = import::Job {
@@ -460,8 +461,8 @@ fn phase2_causality() {
             .unwrap()
         };
         let (mut live, mut imported, mut disabled) = (open(Some(&grown)), open(None), open(None));
-        live.capture();
-        imported.capture();
+        live.capture(true);
+        imported.capture(true);
         let mut timing = Vec::new();
         let (mut pos, mut start, mut due) = (0, 0, 0);
         let mut frames = 0;
@@ -551,7 +552,7 @@ fn phase2_causality() {
             let defs = live::Defs::load(&models.join("defs"), &version).unwrap();
             let mut prefix = live::Follower::new(live::Decoder::new(defs));
             prefix.lesta = arena.lesta();
-            prefix.decoder.enable_research();
+            prefix.decoder.enable_signals();
             prefix.feed(&raw[..end]);
             let partial = prefix.decoder.take_research().unwrap();
             let partial: Value = serde_json::from_slice(&serde_json::to_vec(&partial).unwrap()).unwrap();
@@ -585,7 +586,7 @@ fn phase2_causality() {
                 // Synthetic reset, replaying initialization and the first chunk. The prefix must not change.
                 let mut reboot = live::Follower::new(live::Decoder::new(live::Defs::load(&models.join("defs"), &version).unwrap()));
                 reboot.lesta = arena.lesta();
-                reboot.decoder.enable_research();
+                reboot.decoder.enable_signals();
                 reboot.feed(&raw[..end]);
                 reboot.feed(&raw[..timing[0].1]);
                 let trace = reboot.decoder.take_research().unwrap();
@@ -667,7 +668,7 @@ fn late_inputs(root: &Path, models: &Path, expected_file: &Path, arena: &Arena, 
         Some((Plans::load(Mode::Full).unwrap(), session.clone(), None)),
     )
     .unwrap();
-    feed.capture();
+    feed.capture(false);
     let mut phases = vec![];
     let mut phase = 0;
     let (mut pos, mut start, mut due) = (0, 0, 0.);

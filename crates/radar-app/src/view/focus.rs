@@ -3,40 +3,51 @@ use super::*;
 
 /// 重点, 阵容 or 数据 of `b`.
 pub(super) fn battle(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, mut y: f32) -> f32 {
-    if let (Tab::Focus, Some(brief)) = (v.tab, m.brief.as_ref().filter(|_| m.past.is_some())) {
-        y = history::verdict(pen, brief, b.mode == "clan", d, v, y);
+    let clan = b.mode == "clan" || m.brief.as_ref().is_some_and(|b| b.mode == "clan");
+    if let (Tab::Focus, Some(brief)) = (v.tab, m.brief.as_ref().filter(|_| clan && m.past.is_some())) {
+        y = history::title(pen, brief, true, d, y);
+        y = history::clan_facts(pen, brief, v, y);
     }
     if m.past.is_none() && !b.waits("stats") {
         // a replay is not the live battle: 重查 would ask the live service
         y = failed(pen, b, y, d.playback.is_none());
     }
+    if v.tab == Tab::Focus && m.past.is_none() && !m.ended && !b.waits("stats") {
+        y = why::card(pen, m, b, v, y);
+    }
     if v.tab == Tab::Focus
-        && let Some(bd) = mm_breakdown(m, b)
+        && let Some(bd) = breakdown(m, b, v.prefs.zh)
     {
-        y = mm_card(pen, &bd, y);
+        y = breakdown_card(pen, &bd, y);
     }
     if let (Tab::Focus, Some(f)) = (v.tab, m.frame.as_ref().filter(|_| !m.ended && m.past.is_none() && !b.waits("stats"))) {
         y = alerts(pen, f, b, v, y);
+        y = sinking(pen, m, b, v, y);
     }
     match (v.tab, m.weighed()) {
         (Tab::Roster, _) => return roster::roster(pen, m, b, d.notes, v, y + 12.0),
         (Tab::Numbers, _) | (_, None) if b.waits("stats") => return note(pen, y, "查水表中", true),
-        (Tab::Numbers, _) => return numbers(pen, m, b, y + 12.0, v.prefs.new_win_model),
+        (Tab::Numbers, _) => return numbers(pen, m, b, v, y + 12.0),
         (Tab::Focus, Some(f)) => {
-            // a clan battle has no 保它 (user, 2026-12-17: "cw不显示我方要保的船")
-            for (ally, title, hint, color, tip) in [(false, "集火", "沉了它涨多少", US, "kill_first"), (true, "保它", "它沉了掉多少", THEM, "protect")].into_iter().filter(|l| !l.0 || b.mode != "clan") {
+            // a clan battle has no 我方胜率支柱 (user, 2026-12-17: "cw不显示我方要保的船")
+            for (ally, title, hint, color, tip) in [(false, "敌方胜率支柱", "沉了它涨多少", US, "kill_first"), (true, "我方胜率支柱", "它沉了掉多少", THEM, "protect")].into_iter().filter(|l| !l.0 || b.mode != "clan") {
                 let row = |w: &ShipWeight| {
                     let p = b.player(w.account);
                     (p.map_or("?", |p| p.ship_name(v.prefs.zh)), p.map_or("", |p| kind_zh(&p.ship.kind)), vec![(pp(w.dp, 1), color)])
                 };
                 // user, 2026-12-12: "预警多显示,要保那个少显示点也可以,不怎么重要": one ally to keep, two enemies to sink
-                let rows: Vec<_> = top2(&f.ship_weights, ally).into_iter().take(if ally { 1 } else { 2 }).map(row).collect();
-                y = pen.list(y, title, hint, tip, 20.0, &rows);
+                let ships: Vec<_> = top2(&f.ship_weights, ally).into_iter().take(if ally { 1 } else { 2 }).collect();
+                y = pen.list(y, title, hint, tip, 20.0, &ships.iter().map(|w| row(w)).collect::<Vec<_>>());
+                for (i, w) in ships.iter().enumerate() {
+                    let up = 48.0 * (ships.len() - i) as f32;
+                    track(pen, m, v, w.account, Rect::new(pen.pane.0, y - up, pen.pane.1 - pen.pane.0, 48.0));
+                }
             }
             y = turns(pen, m, b, y);
         }
-        // a battle that is over is told by its swings first, then by what the review makes of it (user, 2026-12-13:
-        // "这里就不显示小心了，就显示超常发挥的人和战犯以及他们的数据")
+        // a battle that is over has no 小心 (user, 2026-12-13: "这里就不显示小心了，就显示超常发挥的人和战犯以及他们的数据");
+        // a clan battle is told by its swings first, then by who did what
+        _ if !clan && (m.ended || m.past.is_some()) => y = after::after(pen, m, b, d, v, y),
         _ if m.ended || m.past.is_some() => {
             y = turns(pen, m, b, y);
             if let Some(r) = &m.review {
@@ -53,6 +64,15 @@ pub(super) fn battle(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, 
         }
     }
     y
+}
+
+/// The line of a ship, `r`: a click tracks her in 胜率解读, and she is marked in both while she is, or is pointed at.
+fn track(pen: &mut Pen, m: &Model, v: &View, account: i64, r: Rect) {
+    let Some(seat) = why::seat_of(m, account).filter(|_| v.prefs.why) else { return };
+    pen.hit(r, Hit::Pin(seat));
+    if why::lit(v, Some(seat)) {
+        why::ring(pen, r);
+    }
 }
 
 /// How many players' stats could not be read, and 重试 once nobody is being looked up any more.
@@ -73,6 +93,70 @@ fn failed(pen: &mut Pen, b: &Battle, mut y: f32, retry: bool) -> f32 {
         pen.hit(Rect::new(after, y, w, 24.0), Hit::Retry);
     }
     y + 24.0
+}
+
+/// How tall the strip of 沉没风险 is.
+pub const SINK_H: f32 = 58.0;
+/// How long a ship named for the first time stands on yellow, and when that starts to fade.
+pub const SINK_GLOW: (f32, f32) = (3.0, 2.4);
+
+/// 沉没风险: the ships likely to sink within two minutes on one strip, a third of the width each (user, 2026-12-22, from
+/// the mock-ups: 「C 一条横排」), under 预警 and folded to its heading while it names nobody (user, 2026-12-23: "在现有重点预警下增加",
+/// "空名单折叠"). Its switch is on its heading ("沉没风险改成在重点那有个小开关").
+fn sinking(pen: &mut Pen, m: &Model, b: &Battle, v: &View, y: f32) -> f32 {
+    let Some(rows) = m.sinking() else { return y };
+    let (left, right) = pen.pane;
+    let top = pen.heading(y, "沉没风险 · 未来 2 分钟", "");
+    let mid = y + 14.0 + 12.75;
+    pen.check(Rect::new(right - 36.0, mid - 10.0, 20.0, 20.0), 2.0, v.prefs.sink);
+    pen.hit(Rect::new(right - 46.0, y + 14.0, 46.0, 25.5), Hit::Toggle(Toggle::Sink));
+    pen.tip(Rect::new(left, y + 14.0, right - left, 25.5), "sink");
+    let shown: Vec<_> = rows.iter().filter_map(|r| Some((r, b.player(r.account)?))).take(3).collect();
+    if !v.prefs.sink || shown.is_empty() {
+        if v.prefs.sink {
+            pen.text("暂无", right - 46.0, y + 14.0 + base(25.5, 17.0), Align::Right, (15.0, 400, MUTE));
+        }
+        return top;
+    }
+    let (w, h) = ((right - left) / 3.0, SINK_H);
+    pen.fill(left, top, right - left, h, 8.0, WHITE);
+    for (i, (r, p)) in shown.into_iter().enumerate() {
+        let x = left + w * i as f32;
+        if r.alert != 0 && (r.alert, true) == (v.fx.sink.0, v.fx.sink.1 < SINK_GLOW.0) {
+            let k = 1.0 - ((v.fx.sink.1 - SINK_GLOW.1) / (SINK_GLOW.0 - SINK_GLOW.1)).clamp(0.0, 1.0);
+            // mixed, not see-through: the round end and the square one lie over each other
+            let (to, mix) = (Color::hex(0xfdf0d5, 1.0), |a: f32, b: f32| a + (b - a) * k);
+            let glow = Color { r: mix(1.0, to.r), g: mix(1.0, to.g), b: mix(1.0, to.b), a: 1.0 };
+            pen.fill(x, top, w, h, if i == 1 { 0.0 } else { 8.0 }, glow);
+            if i != 1 {
+                pen.fill(if i == 0 { x + w / 2.0 } else { x }, top, w / 2.0, h, 0.0, glow);
+            }
+        }
+        let (ours, odds, fig) = (r.side == 0, r.odds(), (21.0, 600, INK));
+        let side = if ours { US } else { THEM };
+        // too narrow for the side's word: the name has its colour instead
+        let wide = w >= 170.0;
+        let (mut at, end) = (x + 12.0, x + w - 12.0);
+        if wide {
+            let (word, ink) = (if ours { "我方" } else { "敌方" }, (16.0, 600, side));
+            pen.text(word, at, top + 8.0 + base(24.0, 16.0), Align::Left, ink);
+            at += pen.width(word, ink) + 8.0;
+        }
+        pen.put(&odds, end, top + 4.25 + base(31.5, 21.0), Align::Right, fig);
+        let room = (end - pen.wide(&odds, fig) - 8.0 - at).max(0.0);
+        pen.ell(p.ship_name(v.prefs.zh), at, top + 5.0 + base(30.0, 20.0), room, Align::Left, (20.0, 600, if wide { INK } else { side }));
+        // who sails it, as two may sail the same ship; by his number in 主播模式
+        let who = if p.is_self { crate::lang::t("你").into_owned() } else { p.short_name() };
+        pen.cut(&who, at, top + 35.0 + base(17.0, 13.0), (end - at).max(0.0), Align::Left, (13.0, 400, MUTE));
+        let ship = crate::lang::t(p.ship_name(v.prefs.zh)).into_owned();
+        let said = crate::lang::fmt("{}（{}）：2分钟内沉没的可能约 {}。", &[&ship, &who, &odds]);
+        pen.say(Rect::new(x, top, w, h), "sink_ship", Words::Text(said), false, 0.0);
+        track(pen, m, v, r.account, Rect::new(x, top, w, h));
+    }
+    for i in 1..3 {
+        pen.fill(left + w * i as f32, top, pen.hair, h, 0.0, LINE);
+    }
+    top + h
 }
 
 /// 预警: who stands out against his own level right now, five at most, above everything else on the page. A clan
@@ -108,6 +192,8 @@ pub(super) fn cause(c: &Cause, b: &Battle, zh: bool) -> String {
         "start" => "2分钟切换实时模型".into(),
         "pick" if c.ally == Some(true) => "我方抢到增益".into(),
         "pick" => "敌方抢到增益".into(),
+        "gone" => format!("{} 掉线", who()),
+        "back" => format!("{} 重连", who()),
         "health" if c.seen == Some(false) => format!("{} 血量 {:.0}%→{:.0}%(刚点亮)", who(), before * 100.0, after * 100.0),
         "health" => format!("{} 血量 {:.0}%→{:.0}%", who(), before * 100.0, after * 100.0),
         "zone" => {
@@ -138,16 +224,22 @@ pub(super) fn moved(s: &Swing) -> String {
     format!("{}{:.0}", if to > from { "+" } else { "−" }, (to - from).abs())
 }
 
-/// 转折: where the win chance swung and why, under `y`. Returns the bottom; `y` itself when there is none.
-fn turns(pen: &mut Pen, m: &Model, b: &Battle, y: f32) -> f32 {
+/// A swing in words: when, what it is put down to, from where to where, how far, and whether it was for us.
+pub(super) struct Turn {
+    pub at: String,
+    pub why: String,
+    pub beside: String,
+    pub moved: String,
+    pub up: bool,
+}
+
+/// The swings of 拐点 and the note beside its heading.
+pub(super) fn swings(m: &Model, b: &Battle, zh: bool) -> (Vec<Turn>, String) {
     let (shown, more) = told(&m.swings, TOLD);
-    if shown.is_empty() {
-        return y;
-    }
-    let rows: Vec<_> = shown.iter().map(|s| {
+    let rows = shown.iter().map(|s| {
         let (from, to) = ((s.p0 * 100.0).round(), (s.p1 * 100.0).round());
         // the largest cause; a row has no room for the second
-        let why = s.causes.first().map_or("原因不明".into(), |c| cause(c, b, pen.zh)) + if s.causes.len() > 1 { " 等" } else { "" };
+        let why = s.causes.first().map_or("原因不明".into(), |c| cause(c, b, zh)) + if s.causes.len() > 1 { " 等" } else { "" };
         // a side about to win on points: that, not the last ships, is what the chance goes by
         let close = |i: usize| s.score.get(i).copied().flatten().filter(|v| *v >= 900.0);
         let beside = match (to > from, close(0), close(1)) {
@@ -155,9 +247,18 @@ fn turns(pen: &mut Pen, m: &Model, b: &Battle, y: f32) -> f32 {
             (false, _, Some(theirs)) => format!("敌方已{theirs:.0}分"),
             _ => format!("{from:.0}→{to:.0}%"),
         };
-        (why, format!("{}　{beside}", mmss(s.to)), vec![(moved(s), if to > from { US } else { THEM })])
+        Turn { at: mmss(s.to), why, beside, moved: moved(s), up: to > from }
     }).collect();
-    let note = if more > 0 { format!("另有 {more} 处小波动") } else { "10秒内变8个点以上".into() };
+    (rows, if more > 0 { format!("另有 {more} 处小波动") } else { "10秒内变8个点以上".into() })
+}
+
+/// 拐点: where the win chance swung and why, under `y`. Returns the bottom; `y` itself when there is none.
+fn turns(pen: &mut Pen, m: &Model, b: &Battle, y: f32) -> f32 {
+    let (rows, note) = swings(m, b, pen.zh);
+    if rows.is_empty() {
+        return y;
+    }
+    let rows: Vec<_> = rows.into_iter().map(|s| (s.why, format!("{}　{}", s.at, s.beside), vec![(s.moved, if s.up { US } else { THEM })])).collect();
     pen.list(y, "拐点", &note, "swings", 17.0, &rows)
 }
 
@@ -170,7 +271,7 @@ pub(super) fn ahead(ours: Option<f64>, theirs: Option<f64>, full: f64) -> Option
 }
 
 /// 数据: the two sides in numbers, and what each zone is worth while the battle runs.
-fn numbers(pen: &mut Pen, m: &Model, b: &Battle, top: f32, use_j04: bool) -> f32 {
+fn numbers(pen: &mut Pen, m: &Model, b: &Battle, v: &View, top: f32) -> f32 {
     let (a, e) = (&b.allies, &b.enemies);
     let share = |p: Option<f64>| (pct(p.map(|p| p * 100.0), 1), pct(p.map(|p| 100.0 - p * 100.0), 1));
     let ratio = |t: &Team| t.avg_damage_ratio.map_or("–".into(), |r| format!("{r:.2}"));
@@ -186,7 +287,7 @@ fn numbers(pen: &mut Pen, m: &Model, b: &Battle, top: f32, use_j04: bool) -> f32
         rows.push(("2分钟连沉风险".into(), (pct(Some(r.ours * 100.0), 0), pct(Some(r.theirs * 100.0), 0)), "n_risk", ahead(Some(r.theirs * 100.0), Some(r.ours * 100.0), 20.0)));
     }
     if b.mode != "clan" {
-        let fc = m.display_forecast_for(use_j04);
+        let fc = m.opening_p().or_else(|| m.forecast());
         let p = fc.map(|p| p * 100.0);
         rows.push((side::FORECAST.into(), share(fc), "n_forecast", ahead(p, p.map(|p| 100.0 - p), 20.0)));
     }
@@ -250,29 +351,15 @@ fn numbers(pen: &mut Pen, m: &Model, b: &Battle, top: f32, use_j04: bool) -> f32
             ("ABCDEFGH".get(z.zone..=z.zone).unwrap_or("?"), owner, figures.into_iter().flatten().collect())
         };
         y = pen.list(y, "占点", "易手后胜率变化", "zones", 20.0, &f.zone_weights.iter().map(row).collect::<Vec<_>>());
+        for (i, z) in f.zone_weights.iter().enumerate().filter(|_| v.prefs.why && m.joint.as_ref().is_some_and(|j| j.story.is_some())) {
+            let (r, key) = (Rect::new(pen.pane.0, y - 48.0 * (f.zone_weights.len() - i) as f32, pen.pane.1 - pen.pane.0, 48.0), u8::try_from(z.zone + 26).ok().filter(|k| trackable(*k)));
+            pen.hits.extend(key.and_then(|k| Some((pen.seen(r)?, Hit::Pin(k)))));
+            if why::lit(v, key) {
+                why::ring(pen, r);
+            }
+        }
     }
     y
-}
-
-/// One row of the opening matchmaking breakdown card on 重点.
-pub(super) struct MmRow {
-    pub label: &'static str,
-    pub detail: String,
-    pub right: String,
-    pub side: Side,
-}
-
-/// Opening matchmaking breakdown (方案 C): explains why `without` leans when |分房| >= 20, excluding the user's own
-/// division, for the first 2 minutes of a random/ranked battle.
-pub(super) struct MmBreakdown {
-    pub word: &'static str,
-    pub score: String,
-    pub side: Side,
-    pub wo_pct: String,
-    pub wi_pct: String,
-    pub division: bool,
-    pub delta: String,
-    pub rows: Vec<MmRow>,
 }
 
 fn signed_int(v: f64) -> String {
@@ -280,278 +367,129 @@ fn signed_int(v: f64) -> String {
     if r == 0.0 { "0".into() } else { format!("{}{}", if r < 0.0 { "−" } else { "+" }, r.abs()) }
 }
 
-/// Pure data builder for the opening matchmaking breakdown card; `None` after 2:00, in clan battles, or when |分房| < 20.
-pub(super) fn mm_breakdown(m: &Model, b: &Battle) -> Option<MmBreakdown> {
-    if m.ended || m.past.is_some() || b.mode == "clan" || b.waits("stats") {
-        return None;
-    }
-    let f = m.frame.as_ref()?;
-    if f.sec.is_some_and(|s| s >= 120.0) || f.pulls.is_empty() {
-        return None;
-    }
-    let o = f.own.as_ref()?;
-    if ((o.without - 0.5) * 200.0).round().abs() < 20.0 {
-        return None;
-    }
-    let (score, lean_side) = side::lean_score(o.without);
-    let word = side::lean_word(o.without);
-
-    let parse_id = |p: &Player| p.account_id.as_deref()?.parse::<i64>().ok();
-    let me = b.allies.players.iter().find(|p| p.is_self).and_then(parse_id);
-    let mut my_group: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    if let Some(me_id) = me {
-        if let Some(div) = f.divisions.iter().find(|d| d.ally && d.accounts.contains(&me_id)) {
-            my_group.extend(div.accounts.iter().copied());
-        } else {
-            my_group.insert(me_id);
-        }
-    }
-
-    let mut rows = Vec::new();
-
-    // 1. 车队对位 (excluding my_group)
-    {
-        use radar_core::live::divisions::{Division, Kind};
-        let ally_divs: Vec<&Division> = f.divisions.iter().filter(|d| d.ally && !d.accounts.iter().any(|a| my_group.contains(a))).collect();
-        let enemy_divs: Vec<&Division> = f.divisions.iter().filter(|d| !d.ally).collect();
-        let ally_sum: f64 = ally_divs.iter().map(|d| d.points).sum();
-        let enemy_sum: f64 = enemy_divs.iter().map(|d| d.points).sum();
-        let net = ally_sum - enemy_sum;
-        let has_notable = ally_divs.iter().chain(&enemy_divs).any(|d| matches!(d.kind, Kind::Boss | Kind::Toy));
-        if net.abs() >= 6.0 || has_notable {
-            let desc = |divs: &[&Division], empty: &str| -> String {
-                let Some(top) = divs.iter().max_by(|a, b| a.points.abs().total_cmp(&b.points.abs())) else {
-                    return crate::lang::t(empty).into_owned();
-                };
-                let kind_name = match top.kind {
-                    Kind::Boss => "大佬车",
-                    Kind::Plain => "普通车",
-                    Kind::Toy => "玩具车",
-                };
-                crate::lang::fmt("{}人{}", &[&top.accounts.len().to_string(), crate::lang::t(kind_name).as_ref()])
-            };
-            let detail = if ally_divs.is_empty() && !enemy_divs.is_empty() {
-                crate::lang::fmt("敌方 {}（分量 {}）", &[&desc(&enemy_divs, "无车队"), &signed_int(enemy_sum)])
-            } else if !ally_divs.is_empty() && enemy_divs.is_empty() {
-                crate::lang::fmt("我方路人 {}（分量 {}）", &[&desc(&ally_divs, "无路人车队"), &signed_int(ally_sum)])
-            } else {
-                crate::lang::fmt("我方 {} vs 敌方 {}", &[&desc(&ally_divs, "无路人车队"), &desc(&enemy_divs, "无车队")])
-            };
-            let net_r = net.round();
-            rows.push(MmRow {
-                label: "车队对位",
-                detail,
-                right: crate::lang::fmt("分量 {}", &[&signed_int(net)]),
-                side: if net_r > 0.0 { Side::Ally } else if net_r < 0.0 { Side::Enemy } else { Side::Even },
-            });
-        }
-    }
-
-    // 2. 关键舰种 (by pull sum excluding my_group; display class avg score)
-    {
-        let pull_of = |a: i64| f.pulls.iter().find(|x| x.account == a).map(|x| x.points).unwrap_or(0.0);
-        let class_stats = |players: &[Player], kind_key: &str, exclude: bool| -> (f64, Option<f64>) {
-            let mut psum = 0.0;
-            let mut scores = Vec::new();
-            for p in players {
-                if p.ship.kind != kind_key {
-                    continue;
-                }
-                let id = parse_id(p);
-                if exclude && id.is_some_and(|a| my_group.contains(&a)) {
-                    continue;
-                }
-                if let Some(a) = id {
-                    psum += pull_of(a);
-                }
-                if !p.is_bot()
-                    && let Some(s) = p.score
-                {
-                    scores.push(s);
-                }
-            }
-            let avg = (!scores.is_empty()).then(|| scores.iter().sum::<f64>() / scores.len() as f64);
-            (psum, avg)
-        };
-        let mut classes_diff: Vec<(&'static str, f64, Option<f64>, Option<f64>)> = ["AirCarrier", "Battleship", "Cruiser", "Destroyer", "Submarine"]
-            .iter()
-            .filter_map(|k| {
-                let (ap, aa) = class_stats(&b.allies.players, k, true);
-                let (ep, ea) = class_stats(&b.enemies.players, k, false);
-                let diff = ap - ep;
-                (diff.abs() >= 4.0).then_some((kind_zh(k), diff, aa, ea))
-            })
-            .collect();
-        classes_diff.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-        let picked = classes_diff
-            .iter()
-            .find(|(_, d, _, _)| (*d > 0.0 && lean_side == Side::Ally) || (*d < 0.0 && lean_side == Side::Enemy))
-            .or_else(|| classes_diff.iter().find(|(_, d, _, _)| d.abs() >= 6.0));
-        if let Some((kind_name, diff, aa, ea)) = picked {
-            let k_tr = crate::lang::t(kind_name);
-            let (detail, right) = match (aa, ea) {
-                (Some(a), Some(e)) if (*a - *e) * *diff > 0.0 && (*a - *e).round() != 0.0 => (
-                    crate::lang::fmt("我方{}均分 {} vs 敌方 {}", &[k_tr.as_ref(), &int(Some(*a)), &int(Some(*e))]),
-                    crate::lang::fmt("均分 {}", &[&signed_int(a - e)]),
-                ),
-                _ => (
-                    crate::lang::fmt("{}路人模型分量差较大", &[k_tr.as_ref()]),
-                    crate::lang::fmt("分量 {}", &[&signed_int(*diff)]),
-                ),
-            };
-            rows.push(MmRow {
-                label: "关键舰种",
-                detail,
-                right,
-                side: if *diff >= 0.0 { Side::Ally } else { Side::Enemy },
-            });
-        }
-    }
-
-    // 3. 路人成色 (weak / boss / bot counts excluding my_group)
-    {
-        let counts = |players: &[Player], exclude: bool| -> (usize, usize, usize) {
-            let (mut weak, mut boss, mut bot) = (0, 0, 0);
-            for p in players {
-                if exclude && parse_id(p).is_some_and(|a| my_group.contains(&a)) {
-                    continue;
-                }
-                if p.flags.afk_bot {
-                    bot += 1;
-                } else if roster::is_weak(m, p) {
-                    weak += 1;
-                }
-                if roster::is_boss(m, p) {
-                    boss += 1;
-                }
-            }
-            (weak, boss, bot)
-        };
-        let (aw, ab, abot) = counts(&b.allies.players, true);
-        let (ew, eb, ebot) = counts(&b.enemies.players, false);
-        let net_q = (ab as i32 - eb as i32) - ((aw + abot) as i32 - (ew + ebot) as i32);
-        if net_q != 0 && (aw + ew + ab + eb + abot + ebot) > 0 {
-            let fmt_side = |w: usize, bs: usize, bt: usize| {
-                if bt > 0 {
-                    crate::lang::fmt("{}短板·{}大佬·{}脚本", &[&w.to_string(), &bs.to_string(), &bt.to_string()])
-                } else {
-                    crate::lang::fmt("{}短板·{}大佬", &[&w.to_string(), &bs.to_string()])
-                }
-            };
-            let right = match net_q {
-                q if q >= 2 => "明显占优",
-                1 => "占优",
-                -1 => "偏弱",
-                _ => "明显被压",
-            };
-            rows.push(MmRow {
-                label: "路人成色",
-                detail: crate::lang::fmt("我方 {} vs 敌方 {}", &[&fmt_side(aw, ab, abot), &fmt_side(ew, eb, ebot)]),
-                right: crate::lang::t(right).into_owned(),
-                side: if net_q > 0 { Side::Ally } else { Side::Enemy },
-            });
-        }
-    }
-
-    if rows.is_empty() {
-        rows.push(MmRow {
-            label: "说明",
-            detail: crate::lang::t("路人纸面接近，差距主要来自舰船强弱或隐性特征").into_owned(),
-            right: String::new(),
-            side: Side::Even,
-        });
-    }
-
-    let delta = (o.with - o.without) * 100.0;
-    let delta_str = format!("{}{:.1}", if delta < 0.0 { "−" } else { "+" }, delta.abs());
-    Some(MmBreakdown {
-        word,
-        score,
-        side: lean_side,
-        wo_pct: format!("{:.0}", o.without * 100.0),
-        wi_pct: format!("{:.0}", o.with * 100.0),
-        division: o.division,
-        delta: delta_str,
-        rows,
-    })
+/// 开局胜率拆解: what the opening win chance is made of, for the first two minutes of a battle.
+pub(super) struct Breakdown {
+    /// In percent, as the card says it.
+    pub p: i32,
+    /// (name, what it goes by, points from 50 %), the worst for us first and the rest last: 50 and these make up `p`.
+    pub rows: Vec<(&'static str, Said, i32)>,
+    /// The two best of theirs and the two worst of ours, the user aside.
+    pub names: [(&'static str, String); 2],
 }
 
-/// Renders the opening matchmaking breakdown card at the top of 重点.
-fn mm_card(pen: &mut Pen, bd: &MmBreakdown, y: f32) -> f32 {
+/// Words one after the other, each in its colour.
+type Said = Vec<(String, Color)>;
+
+/// `parts` in whole points that add up to `total`: rounded down, and the points left go to who lost most by it.
+fn whole(parts: &[f64], total: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = parts.iter().map(|x| x.floor() as i32).collect();
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|a, b| (parts[*b] - parts[*b].floor()).total_cmp(&(parts[*a] - parts[*a].floor())));
+    let left = (total - out.iter().sum::<i32>()).max(0) as usize;
+    order.iter().take(left).for_each(|i| out[*i] += 1);
+    out
+}
+
+pub(super) fn breakdown(m: &Model, b: &Battle, zh: bool) -> Option<Breakdown> {
+    if m.ended || m.past.is_some() || b.mode == "clan" || b.waits("stats") || m.frame.as_ref()?.sec.is_some_and(|s| s >= 120.0) {
+        return None;
+    }
+    let parts = m.joint.as_ref()?.parts.as_ref()?;
+    // whom a score can be read of: not 脚本, and a hidden record by its estimate
+    let rated = |players: &[Player]| -> Vec<(f64, usize)> {
+        players.iter().enumerate().filter(|(_, p)| !p.is_bot()).filter_map(|(i, p)| Some((p.score.or(p.estimate.map(|e| e.pr))?, i))).collect()
+    };
+    let (ours, theirs) = (rated(&b.allies.players), rated(&b.enemies.players));
+    let average = |rated: &[(f64, usize)], team: &Team, kind: &str| {
+        let of: Vec<f64> = rated.iter().filter(|r| team.players[r.1].ship.kind == kind).map(|r| r.0).collect();
+        (!of.is_empty()).then(|| of.iter().sum::<f64>() / of.len() as f64)
+    };
+    let p = (parts.p * 100.0).round() as i32;
+    let points: Vec<f64> = parts.classes.iter().map(|c| c.1).chain([parts.rest, parts.personal]).collect();
+    let mut points = whole(&points, p - 50);
+    let (personal, rest) = (points.pop()?, points.pop()?);
+    let mut rows: Vec<_> = parts.classes.iter().zip(points).map(|((kind, _), n)| {
+        let said = match (average(&ours, &b.allies, kind), average(&theirs, &b.enemies, kind)) {
+            (Some(a), Some(e)) => {
+                // each side's average by how strong it is, as in 阵容
+                let words = crate::lang::t("均分 {} vs {}");
+                let mut scores = [a, e].map(|s| (int(Some(s)), roster::score_color(s))).into_iter();
+                words.split("{}").flat_map(|w| [Some((w.to_owned(), INK)), scores.next()]).flatten().collect()
+            }
+            _ => Said::new(),
+        };
+        (kind_zh(KIND_KEYS.iter().find(|k| *k == kind).copied().unwrap_or("Unknown")), said, n)
+    }).collect();
+    rows.sort_by_key(|r| r.2);
+    rows.push(("其他", vec![(crate::lang::t("船只、等级、组队、地图").into_owned(), INK)], rest));
+    if personal != 0 {
+        rows.push(("个人修正", vec![(crate::lang::t("本机近期对局").into_owned(), INK)], personal));
+    }
+    let two = |mut rated: Vec<(f64, usize)>, team: &Team, best: bool| {
+        // nobody is named the best or the weakest on an estimate
+        rated.retain(|r| !team.players[r.1].is_self && team.players[r.1].status != "hidden");
+        rated.sort_by(|a, b| if best { b.0.total_cmp(&a.0) } else { a.0.total_cmp(&b.0) });
+        rated.iter().take(2).map(|(s, i)| format!("{} {}", crate::lang::t(team.players[*i].ship_name(zh)), int(Some(*s)))).collect::<Vec<_>>().join(" · ")
+    };
+    let names = [("敌方最强", two(theirs, &b.enemies, true)), ("我方最弱", two(ours, &b.allies, false))];
+    Some(Breakdown { p, rows, names })
+}
+
+const KIND_KEYS: [&str; 5] = ["AirCarrier", "Battleship", "Cruiser", "Destroyer", "Submarine"];
+
+fn breakdown_card(pen: &mut Pen, bd: &Breakdown, y: f32) -> f32 {
     let top = y + 12.0;
     let (left, right) = pen.pane;
-    let card_w = right - left;
     let card = pen.card(top);
-
-    let (accent, chip_bg, chip_ink) = match bd.side {
-        Side::Ally => (US, Color::hex(0xe5f5ec, 1.0), US),
-        Side::Enemy => (THEM, Color::hex(0xfde8e8, 1.0), THEM),
-        Side::Even => (MUTE, Color::hex(0xe8ebee, 1.0), EVEN),
+    let side = |n: i32| match n {
+        1.. => US,
+        0 => MUTE,
+        _ => THEM,
     };
-
-    let x = left + 16.0;
-    let rx = right - 14.0;
-    let title_ink = (16.0, 700, INK);
-    let chip_txt = crate::lang::fmt("{} · 分房 {}", &[crate::lang::t(bd.word).as_ref(), &bd.score]);
-    let chip_style = (12.0, 700, chip_ink);
-    let chip_w = pen.wide(&chip_txt, chip_style) + 14.0;
-    let who = if bd.division { "车队" } else { "本人" };
-    let sum_txt = crate::lang::fmt("路人 {}% → 含你 {}%（{} {}）", &[&bd.wo_pct, &bd.wi_pct, crate::lang::t(who).as_ref(), &bd.delta]);
-    let sum_ink = (13.0, 500, MUTE);
-
-    let title_w = pen.width("开局分房拆解", title_ink);
-    let header_left_end = x + title_w + 8.0 + chip_w;
-    let sum_w = pen.wide(&sum_txt, sum_ink);
-    let two_line_head = header_left_end + 12.0 + sum_w > rx;
-
-    let head_y = top + 12.0;
-    pen.text("开局分房拆解", x, head_y + base(22.0, 16.0), Align::Left, title_ink);
-    let cx = x + title_w + 8.0;
-    pen.fill(cx, head_y + 1.0, chip_w, 20.0, 4.0, chip_bg);
-    pen.put(&chip_txt, cx + 7.0, head_y + 1.0 + base(20.0, 12.0), Align::Left, chip_style);
-
-    let mut cy = head_y + 22.0;
-    if two_line_head {
-        cy += 4.0;
-        pen.cut(&sum_txt, x, cy + base(18.0, 13.0), rx - x, Align::Left, sum_ink);
-        cy += 18.0;
-    } else {
-        pen.put(&sum_txt, rx, head_y + base(22.0, 13.0), Align::Right, sum_ink);
+    let (x, rx) = (left + 16.0, right - 14.0);
+    let (title, figure, note) = ((16.0, 700, INK), (16.0, 700, side(bd.p - 50)), (13.0, 400, MUTE));
+    let head = top + 12.0 + base(22.0, 16.0);
+    pen.text("开局胜率拆解", x, head, Align::Left, title);
+    let at = x + pen.width("开局胜率拆解", title) + 8.0;
+    let p = format!("{}%", bd.p);
+    pen.put(&p, at, head, Align::Left, figure);
+    if at + pen.wide(&p, figure) + 12.0 + pen.width("从50%算起", note) <= rx {
+        pen.text("从50%算起", rx, head, Align::Right, note);
     }
-
-    cy += 8.0;
-    pen.hairline(left + 12.0, cy, card_w - 24.0);
+    let mut cy = top + 42.0;
+    pen.hairline(left + 12.0, cy, right - left - 24.0);
     cy += 6.0;
-
-    let lbl_ink = (13.5, 600, MUTE);
-    let val_ink = (13.5, 400, INK);
-    let max_lbl = bd.rows.iter().map(|r| pen.width(r.label, lbl_ink)).fold(60.0, f32::max);
-    let lbl_w = (max_lbl + 12.0).min(115.0);
-
-    for r in &bd.rows {
-        let baseline = cy + base(24.0, 13.5);
-        pen.ell(r.label, x, baseline, lbl_w - 6.0, Align::Left, lbl_ink);
-        let right_color = match r.side {
-            Side::Ally => US,
-            Side::Enemy => THEM,
-            Side::Even => MUTE,
-        };
-        let r_ink = (13.5, 700, right_color);
-        let rw = if r.right.is_empty() { 0.0 } else { pen.wide(&r.right, r_ink) + 10.0 };
-        if !r.right.is_empty() {
-            pen.put(&r.right, rx, baseline, Align::Right, r_ink);
+    let label = (13.5, 600, MUTE);
+    let names = bd.names.iter().filter(|n| !n.1.is_empty());
+    let column = bd.rows.iter().map(|r| r.0).chain(names.clone().map(|n| n.0)).map(|l| pen.width(l, label)).fold(0.0, f32::max).min(115.0) + 12.0;
+    let mut row = |pen: &mut Pen, name: &str, detail: &[(String, Color)], points: Option<i32>| {
+        let line = cy + base(24.0, 13.5);
+        pen.ell(name, x, line, column - 6.0, Align::Left, label);
+        let mut end = rx;
+        if let Some(n) = points {
+            let (text, ink) = (signed_int(f64::from(n)), (13.5, 700, side(n)));
+            pen.put(&text, rx, line, Align::Right, ink);
+            end -= pen.wide(&text, ink) + 10.0;
         }
-        let detail_x = x + lbl_w;
-        let detail_room = (rx - rw - detail_x).max(0.0);
-        pen.cut(&r.detail, detail_x, baseline, detail_room, Align::Left, val_ink);
+        let mut at = x + column;
+        for (words, color) in detail {
+            let ink = (13.5, if *color == INK { 400 } else { 600 }, *color);
+            pen.cut(words, at, line, (end - at).max(0.0), Align::Left, ink);
+            at += pen.wide(words, ink);
+        }
         cy += 24.0;
+    };
+    for (name, detail, n) in &bd.rows {
+        row(pen, name, detail, Some(*n));
     }
-
+    for (name, detail) in names {
+        row(pen, name, &[(detail.clone(), INK)], None);
+    }
     let bottom = cy + 10.0;
     pen.grow(card, bottom - top);
-    pen.item(Kind::Border { rect: Rect::new(left, top, card_w, bottom - top), radius: 8.0, color: LINE, width: 1.0 });
+    pen.item(Kind::Border { rect: Rect::new(left, top, right - left, bottom - top), radius: 8.0, color: LINE, width: 1.0 });
     pen.next();
-    pen.fill(left, top, 4.0, bottom - top, 2.0, accent);
-    pen.tip(Rect::new(left, top, card_w, bottom - top), "mm_breakdown");
+    pen.fill(left, top, 4.0, bottom - top, 2.0, side(bd.p - 50));
+    pen.tip(Rect::new(left, top, right - left, bottom - top), "breakdown");
     bottom
 }

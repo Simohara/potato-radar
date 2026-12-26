@@ -1,16 +1,23 @@
 //! Already-observed weapon events. Aircraft destinations and flight paths are not recorded.
-use super::{number, seat_id, Int, Obj, Player, Trace, Value, MAX_SEATS};
+use super::{number, seat_id, Gun, Int, Obj, Player, Trace, Value, MAX_SEATS};
 use crate::live::{defs::Type, pickle};
 
 impl Trace {
-    pub(in super::super) fn gun(&mut self, clock: f64, id: i64, method: &str, kind: Int) {
+    /// `bits`: which guns, None for the player's own ship.
+    pub(in super::super) fn gun(&mut self, clock: f64, id: i64, method: &str, kind: Int, bits: Int) {
         let Some(t) = self.valid_time(clock) else { return };
         if !seat_id(id) {
             self.channels.fail("guns");
             return;
         }
         let atba = method == "shootATBAGuns";
-        row!(self, t, events.guns, id, u8::from(atba), if atba { None } else { kind });
+        if self.channels.allow("guns", self.seq, t, self.sec) {
+            self.seq += 1;
+            let bits = bits.filter(|_| !atba && self.reads_wg()).and_then(|b| u32::try_from(b).ok());
+            self.events.guns.push(Gun(self.sec, t, self.seq, id, u8::from(atba), if atba { None } else { kind }, bits));
+        } else {
+            self.truncated = true;
+        }
     }
 
     pub(in super::super) fn air_or_smoke(&mut self, clock: f64, method: &str, args: &[Value], types: &[Type], players: &[Player]) {
@@ -117,4 +124,19 @@ fn research_target_counters_are_cumulative_and_bounded() {
     trace.own_targets(5., Some(&Value::Bytes(vec![0; 2049])));
     assert_eq!(trace.state.own_targets, vec![(None, 0, 1, 4, 9.)]);
     assert_eq!(serde_json::json!(trace.channels)["own_targets"]["errors"], 4);
+}
+
+#[test]
+fn guns_say_which_of_them_only_where_signals_are_recorded() {
+    let fired = |shared: bool| {
+        let signals = super::signals::Signals { wg: true, ..Default::default() };
+        let mut t = Trace { signals: shared.then(|| Box::new(signals)), ..Default::default() };
+        t.gun(1., 9, "shootOnClient", Some(0), Some(0xffff_ffff));
+        t.gun(2., 9, "shootOnClient", Some(0), None);
+        t.gun(3., 9, "shootATBAGuns", Some(3), Some(3));
+        serde_json::json!(t.events.guns)
+    };
+    use serde_json::json;
+    assert_eq!(fired(true), json!([[null, 1000, 1, 9, 0, 0, 0xffff_ffffu32], [null, 2000, 2, 9, 0, 0], [null, 3000, 3, 9, 1, null]]));
+    assert_eq!(fired(false), json!([[null, 1000, 1, 9, 0, 0], [null, 2000, 2, 9, 0, 0], [null, 3000, 3, 9, 1, null]]));
 }

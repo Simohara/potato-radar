@@ -3,6 +3,9 @@ name = "radar-cli"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+msix = ["radar-core/msix"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

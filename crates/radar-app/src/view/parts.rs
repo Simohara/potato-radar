@@ -72,12 +72,21 @@ pub(super) fn within(r: Rect, clip: Rect) -> Rect {
     Rect::new(x, y, (r.right().min(clip.right()) - x).max(0.0), (r.bottom().min(clip.bottom()) - y).max(0.0))
 }
 
-/// A verdict tag with its left edge at `x`, centred on `c`, at most `room` wide: a longer word ("キャリー限界", "All Dmg
-/// No Win") gets smaller, down to 11, then is cut. A battle the app did not log only has its outline.
+/// A verdict tag with its left edge at `x`, centred on `c`, at most `room` wide: a longer word ("キャリー限界", "Giant
+/// Killer") gets smaller, down to 10, then is cut. A battle the app did not log only has its outline.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tag(pen: &mut Pen, x: f32, c: f32, label: &str, tone: Tone, pad: f32, grey: bool, room: f32) -> Rect {
-    let size = (15.0 * (room - 2.0 * pad) / pen.width(label, (15.0, 600, INK))).clamp(11.0, 15.0);
-    let w = (pen.width(label, (size, 600, INK)) + 2.0 * pad).min(room);
+    let avail = (room - 2.0 * pad).max(0.0);
+    let full = pen.width(label, (15.0, 600, INK));
+    // Leave 0.5 DIP headroom when shrinking so f32 rounding or font hinting does not trigger an unnecessary "…".
+    let target = (avail - 0.5).max(0.0);
+    let mut size = if full > avail { (15.0 * target / full).clamp(10.0, 15.0) } else { 15.0 };
+    let mut tw = pen.width(label, (size, 600, INK));
+    if tw > avail && size > 10.0 {
+        size = (size * target / tw).clamp(10.0, size);
+        tw = pen.width(label, (size, 600, INK));
+    }
+    let w = (tw + 2.0 * pad).min(room);
     let r = Rect::new(x, c - 11.5, w, 23.0);
     let fg = if grey {
         pen.item(Kind::Border { rect: r, radius: 4.0, color: hex(recent::NOLOG_LINE), width: 1.0 });
@@ -87,7 +96,7 @@ pub(super) fn tag(pen: &mut Pen, x: f32, c: f32, label: &str, tone: Tone, pad: f
         pen.fill(r.x, r.y, r.w, r.h, 4.0, hex(bg));
         hex(fg)
     };
-    pen.ell(label, x + pad, r.y + base(23.0, size), w - 2.0 * pad, Align::Left, (size, 600, fg));
+    pen.ell(label, x + pad, r.y + base(23.0, size), avail, Align::Left, (size, 600, fg));
     r
 }
 
@@ -195,6 +204,38 @@ pub(super) fn heading(pen: &mut Pen, y: f32, title: &str, tip: &'static str, not
         pen.cut(&plain(&note), at, line, room, Align::Left, quiet);
     }
     top + 26.5 + 6.0
+}
+
+/// Whose battles the answer holds, as the switch between accounts says it: 全部账号, or one's server and name. None
+/// with a single account, which needs no switch.
+pub fn account_label(a: &Answer) -> Option<String> {
+    if a.accounts.len() < 2 {
+        return None;
+    }
+    let Some(one) = a.accounts.iter().find(|x| Some(x.id) == a.account) else { return Some(crate::lang::t("全部账号").into_owned()) };
+    let server = crate::lang::t(recent::region_short(&one.region));
+    Some(if server.is_empty() { one.name.clone() } else { format!("{server} · {}", one.name) })
+}
+
+/// How wide `account_switch` is with room enough.
+pub(super) fn account_width(pen: &Pen, label: &str) -> f32 {
+    pen.wide(&format!("{label} ▸"), (15.0, 500, MUTE))
+}
+
+/// The switch between accounts from `x`, centred on `c`: a long name is cut, never the ▸ after it.
+pub(super) fn account_switch(pen: &mut Pen, v: &View, label: &str, x: f32, c: f32, room: f32) {
+    let on = v.hover == Some(Hit::Account);
+    let ink = (15.0, 500, if on { INK } else { MUTE });
+    let room = room - pen.wide(" ▸", ink);
+    let text = format!("{} ▸", ellipsis(pen.measure, label, room, Style::face(Font::Ui), ink.0, ink.1));
+    let w = pen.wide(&text, ink);
+    pen.put(&text, x, c - 11.25 + base(22.5, ink.0), Align::Left, ink);
+    let r = Rect::new(x, c - 11.25, w, 22.5);
+    if on {
+        pen.fill(x, r.bottom() - 1.0, w, 1.0, 0.0, INK);
+    }
+    pen.hit(r, Hit::Account);
+    pen.tip(r, "account");
 }
 
 /// Under the day list (or the history's title): still reading old replays, or the service stopped answering.
@@ -327,6 +368,8 @@ pub(super) fn row_grid(kind: Rows, cols: &[Col], w: f32) -> (&'static [f32], f32
     let (narrow, wide) = (narrowest(w), wide(w));
     if !cols.contains(&Col::Tag) {
         return match (narrow, wide) {
+            (_, false) if cols.contains(&Col::Mistakes) => (&[44.0, 22.0, 0.0, 56.0, 74.0, 66.0], 6.0),
+            (_, true) if cols.contains(&Col::Mistakes) => (&[46.0, 22.0, 0.0, 82.0, 82.0, 178.0], 6.0),
             (true, _) => (&[40.0, 20.0, 0.0, 52.0, 70.0], 6.0),
             (_, false) => (&[44.0, 22.0, 0.0, 56.0, 74.0], 6.0),
             (_, true) => (&[46.0, 22.0, 0.0, 82.0, 82.0], 6.0),
@@ -334,18 +377,18 @@ pub(super) fn row_grid(kind: Rows, cols: &[Col], w: f32) -> (&'static [f32], f32
     }
     let wo = cols.contains(&Col::Wo);
     match (kind, narrow, wide) {
-        (Rows::Day, true, _) => (&[38.0, 18.0, 0.0, 70.0, 56.0, 42.0], 4.0),
-        (Rows::Day, _, false) if wo => (&[46.0, 22.0, 0.0, 76.0, 62.0, 48.0, 50.0], 6.0),
-        (Rows::Day, _, false) => (&[46.0, 22.0, 0.0, 76.0, 62.0, 48.0], 6.0),
+        (Rows::Day, true, _) => (&[38.0, 18.0, 0.0, 84.0, 56.0, 42.0], 4.0),
+        (Rows::Day, _, false) if wo => (&[46.0, 22.0, 0.0, 88.0, 62.0, 48.0, 50.0], 6.0),
+        (Rows::Day, _, false) => (&[46.0, 22.0, 0.0, 88.0, 62.0, 48.0], 6.0),
         (Rows::Day, _, true) if wo => (&[50.0, 24.0, 0.0, 96.0, 80.0, 56.0, 78.0], 6.0),
         (Rows::Day, _, true) => (&[50.0, 24.0, 0.0, 96.0, 80.0, 56.0], 6.0),
-        (Rows::Pick, true, _) => (&[38.0, 18.0, 0.0, 70.0, 56.0], 4.0),
-        (Rows::Pick, _, false) => (&[46.0, 22.0, 0.0, 76.0, 66.0, 60.0], 6.0),
+        (Rows::Pick, true, _) => (&[38.0, 18.0, 0.0, 84.0, 56.0], 4.0),
+        (Rows::Pick, _, false) => (&[46.0, 22.0, 0.0, 88.0, 66.0, 60.0], 6.0),
         (Rows::Pick, _, true) => (&[50.0, 24.0, 0.0, 96.0, 80.0, 64.0], 6.0),
         // the three chances are as wide as their heads and what sets them apart; 伤害 keeps `BAND` clear of them
-        (Rows::Hist, true, _) => (&[40.0, 0.0, 72.0, 42.0, 36.0, 40.0], 5.0),
-        (Rows::Hist, _, false) => (&[44.0, 0.0, 76.0, 48.0, 42.0, 46.0, 64.0], 4.0),
-        (Rows::Hist, _, true) => (&[46.0, 22.0, 0.0, 80.0, 78.0, 74.0, 82.0, 70.0, 48.0], 4.0),
+        (Rows::Hist, true, _) => (&[40.0, 0.0, 84.0, 42.0, 36.0, 40.0], 5.0),
+        (Rows::Hist, _, false) => (&[44.0, 0.0, 88.0, 48.0, 42.0, 46.0, 64.0], 4.0),
+        (Rows::Hist, _, true) => (&[46.0, 22.0, 0.0, 88.0, 78.0, 74.0, 82.0, 70.0, 48.0], 4.0),
     }
 }
 /// Columns at the left are left-aligned, the figures right-aligned.
@@ -402,7 +445,7 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
     let result = hex(recent::result_color(b));
     let floor = if kind == Rows::Hist { pen.clip.y + 38.0 } else { NAV - 17.0 };
     let has_pre = cols.contains(&Col::Margin);
-    let mut tag_rect = None;
+    let (mut tag_rect, mut mistakes_rect) = (None, None);
     for (col, &(x0, x1)) in cols.iter().zip(&spans) {
         if kind == Rows::Hist && waiting && matches!(col, Col::Wo | Col::Margin | Col::P5) {
             continue;
@@ -422,7 +465,20 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
             Col::Time => mid(pen, &text, x, c, align, quiet),
             Col::Result => mid(pen, &text, x, c, align, (size, 600, paint(result))),
             Col::Ship => {
-                mid_ell(pen, &text, x, c, x1 - x, big);
+                if let Some((badge, bg, fg)) = (!clan).then_some(b.room).flatten().and_then(recent::room_badge) {
+                    let (bg, fg) = if grey { (0xeceef0, recent::NOLOG) } else { (bg, fg) };
+                    let ink = (12.0, 600, hex(fg));
+                    let bw = pen.width(badge, ink) + 8.0;
+                    if bw + 5.0 < x1 - x {
+                        pen.fill(x, c - 10.0, bw, 20.0, 3.0, hex(bg));
+                        mid(pen, badge, x + bw / 2.0, c, Align::Center, ink);
+                        mid_ell(pen, &text, x + bw + 5.0, c, (x1 - x - bw - 5.0).max(0.0), big);
+                    } else {
+                        mid_ell(pen, &text, x, c, x1 - x, big);
+                    }
+                } else {
+                    mid_ell(pen, &text, x, c, x1 - x, big);
+                }
             }
             Col::Tag if bare => {}
             Col::Tag => {
@@ -432,6 +488,13 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
                 let n = format!(" {}", b.rank);
                 mid(pen, &n, x, c, Align::Right, big);
                 mid(pen, "第", x - pen.width(&n, big), c, Align::Right, (size, 500, paint(MUTE)));
+            }
+            Col::Mistakes => {
+                let text = recent::mistakes_cell(b, f64::from(w));
+                let ink = if b.mistakes.is_none() || text == recent::NO_MISTAKES { (size, 500, paint(MUTE)) } else { big };
+                let lh = size * 1.5;
+                let tw = pen.ell(&text, x, c - lh / 2.0 + base(lh, size), x1 - x0, align, ink);
+                mistakes_rect = Some(Rect::new(x - tw, row.y, tw, row.h));
             }
             Col::Open => {
                 let text = if logged || openable { "打开 ›" } else { "没记录" };
@@ -451,6 +514,10 @@ pub(super) fn battle_row(pen: &mut Pen, a: &Answer, b: &Brief, cols: &[Col], row
     // after "row" so hovering the verdict tag picks its own reason tip
     if let Some(t) = tag_rect {
         pen.say(t, "reason", Words::Text(recent::reason(b)), true, floor);
+    }
+    // the same; a battle whose results are not in yet has only the row's
+    if let Some(r) = mistakes_rect.filter(|_| !bare) {
+        pen.say(r, "mistakes", Words::Text(recent::mistakes_tip(b)), true, floor);
     }
     // after "row" so hovering the badge picks its own tip
     if kind == Rows::Hist
@@ -504,4 +571,135 @@ pub(super) fn divider(pen: &mut Pen, left: f32, right: f32, y: f32, text: &str) 
     pen.fill(left, y, right - left, 24.0, 0.0, SOFT);
     pen.hairline(left, y, right - left);
     pen.text(text, (left + right) / 2.0, y + base(24.0, 15.0), Align::Center, (15.0, 500, MUTE));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::shots::Approx;
+    use super::super::tests::Flat;
+    use super::*;
+
+    /// All 31 battle verdict keys from `crate::recent::verdicts::BATTLE`.
+    const BATTLE_KEYS: [&str; 31] = [
+        "miracle",
+        "turned",
+        "hard_carry",
+        "underdog_carry",
+        "carry",
+        "sudden_win",
+        "steamroll",
+        "underdog_feast",
+        "top_bully",
+        "feast",
+        "carried",
+        "easy",
+        "win",
+        "thrown",
+        "underdog_tried",
+        "tried",
+        "top_fail",
+        "instant",
+        "sudden",
+        "blame",
+        "steamrolled",
+        "collapse",
+        "underdog_jail",
+        "fed_rigged",
+        "fed",
+        "rigged",
+        "dmg_loss",
+        "helpless",
+        "close",
+        "loss",
+        "draw",
+    ];
+
+    struct ResetLang;
+    impl Drop for ResetLang {
+        fn drop(&mut self) {
+            crate::lang::set(Lang::Zh);
+        }
+    }
+
+    #[test]
+    fn english_battle_verdict_tags_fit_without_truncation() {
+        let _reset = ResetLang;
+        let answer = Answer::default();
+        let measures: [(&str, &dyn TextMeasure); 2] = [("Approx", &Approx), ("Flat", &Flat)];
+
+        for (mname, measure) in measures {
+            for w in [720.0, 840.0, 1100.0] {
+                let v = View { size: (w, PAGE_H), scale: 1.0, prefs: Prefs { lang: Lang::En, ..Default::default() }, ..Default::default() };
+                let cw = cq(&v);
+                let cases = [
+                    ("Day(wo)", Rows::Day, recent::battle_cols(f64::from(cw), true), BAR, 12.0),
+                    ("Day", Rows::Day, recent::battle_cols(f64::from(cw), false), BAR, 12.0),
+                    ("Hist", Rows::Hist, recent::hist_cols(f64::from(cw)), BAR, 12.0),
+                    ("Pick", Rows::Pick, recent::picked_cols(f64::from(cw)), 0.0, 16.0),
+                ];
+
+                for (cname, kind, cols, bar, pad) in &cases {
+                    for &key in &BATTLE_KEYS {
+                        let zh = recent::battle_label(key);
+                        assert_ne!(zh, key, "unknown battle verdict key {key}");
+
+                        let mut pen = Pen::new(&v, measure);
+                        let expected = crate::lang::t(zh).into_owned();
+                        assert!(!expected.chars().any(|c| c >= '\u{2e80}'), "untranslated verdict {key}: {expected}");
+
+                        let row = Rect::new(pen.pane.0, 100.0, pen.pane.1 - pen.pane.0 - *bar, 36.0);
+                        let brief = Brief {
+                            id: "20261226_120000".into(),
+                            ship: "1".into(),
+                            t: "12:00".into(),
+                            win: u8::from(matches!(recent::battle_tone(key), Tone::StrongWin | Tone::Win)),
+                            damage: 98_765.0,
+                            rank: 3,
+                            wo: Some(0.45),
+                            margin: Some(0.52),
+                            p5: Some(0.55),
+                            v: key.into(),
+                            ..Default::default()
+                        };
+                        battle_row(&mut pen, &answer, &brief, cols, row, *pad, *kind, &v, true, false, false);
+
+                        let drawn: Vec<&str> = pen
+                            .items
+                            .iter()
+                            .filter_map(|item| match &item.kind {
+                                Kind::Text { text, .. } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        assert!(
+                            drawn.iter().any(|&text| text == expected),
+                            "{mname} w={w} {cname} key={key}: expected untruncated tag {expected:?}, got {drawn:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ship_column_keeps_readable_width_at_720_and_1100() {
+        for (w, min_ship) in [(720.0, 140.0), (1100.0, 240.0)] {
+            let v = View { size: (w, PAGE_H), scale: 1.0, ..Default::default() };
+            let cw = cq(&v);
+            let pen = Pen::new(&v, &Approx);
+            let cases = [
+                ("Day(wo)", Rows::Day, recent::battle_cols(f64::from(cw), true), BAR, 12.0),
+                ("Day", Rows::Day, recent::battle_cols(f64::from(cw), false), BAR, 12.0),
+                ("Hist", Rows::Hist, recent::hist_cols(f64::from(cw)), BAR, 12.0),
+                ("Pick", Rows::Pick, recent::picked_cols(f64::from(cw)), 0.0, 16.0),
+            ];
+            for (cname, kind, cols, bar, pad) in cases {
+                let (widths, gap) = row_grid(kind, &cols, cw);
+                let spans = grid(pen.pane.0 + pad, pen.pane.1 - bar - pad, widths, gap);
+                let ship_idx = cols.iter().position(|&c| c == Col::Ship).unwrap();
+                let ship_w = spans[ship_idx].1 - spans[ship_idx].0;
+                assert!(ship_w >= min_ship, "w={w} {cname}: Col::Ship width {ship_w:.1} < {min_ship}");
+            }
+        }
+    }
 }

@@ -138,7 +138,7 @@ mod tests {
         };
         let players = vec![
             seat("1", 0, Some(60.0), Some(50)),
-            seat("2", 0, Some(56.5), Some(0)),
+            seat("2", 0, Some(44.0), Some(0)),
             seat("3", 1, Some(65.0), Some(100)),
             seat("4", 2, Some(65.0), Some(100)),
             seat("5", 3, Some(65.0), Some(100)),

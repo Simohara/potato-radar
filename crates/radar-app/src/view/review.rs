@@ -1,5 +1,5 @@
-//! Under 转折 of a finished battle: 军团战 (of a clan battle), 赛后分析, 精彩瞬间, 超常发挥 and 战犯. What they say is
-//! crate::review's.
+//! The parts a finished battle is told by: 军团战 (of a clan battle), 赛后复盘, 精彩瞬间, 超常发挥 and 战犯. What they say
+//! is crate::review's; `after.rs` puts them in order.
 use super::parts::*;
 use super::*;
 use crate::review::{self, Line, Moment, Review, Stood, Tone};
@@ -13,19 +13,17 @@ fn inks(tone: Tone) -> (Color, Color) {
     }
 }
 
-/// Everything under 转折. Returns the bottom.
+/// Everything under 拐点 of a clan battle. Returns the bottom.
 pub(super) fn review(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
     let y = clan(pen, r, b, y);
     let y = analysis(pen, r, b, y);
     let y = moments(pen, r, b, y);
-    // before the results are in nobody has been judged: that is not "nobody". Nor is a battle of which nothing is told
-    let nobody = r.best.is_empty() && r.blamed.is_empty() && r.stages.is_empty();
-    if r.settled && !nobody { people(pen, r, b, y) } else { y }
+    people(pen, r, b, y)
 }
 
 /// The stages side by side, as wide as they were long: what the chance did in each, and the ships lost.
 fn strip(pen: &mut Pen, r: &Review, top: f32) -> f32 {
-    let (left, right) = (pen.pane.0 + 12.0, pen.pane.1 - 12.0);
+    let (left, right) = pen.pane;
     let whole: f32 = r.stages.iter().map(|s| (s.to - s.from) as f32).sum();
     let room = right - left - 6.0 * (r.stages.len().max(1) - 1) as f32;
     let mut x = left;
@@ -59,10 +57,10 @@ fn strip(pen: &mut Pen, r: &Review, top: f32) -> f32 {
 
 const LABEL: f32 = 42.0;
 const SENTENCE: Ink = (16.0, 600, INK);
-const SMALL: Ink = (15.0, 500, MUTE);
+pub(super) const SMALL: Ink = (15.0, 500, MUTE);
 const FIGURE: f32 = 19.0;
 
-/// A line of 赛后分析 in `row`: what it is about, the sentence, the small print, the number. In a row of 40 the small
+/// A line of 长期画像 in `row`: what it is about, the sentence, the small print, the number. In a row of 40 the small
 /// print stands beside the sentence, in a taller one under it.
 fn line(pen: &mut Pen, l: &Line, row: Rect, label: f32) {
     let c = row.y + row.h / 2.0 + pen.hair / 2.0;
@@ -82,35 +80,63 @@ fn line(pen: &mut Pen, l: &Line, row: Rect, label: f32) {
     }
 }
 
-/// 赛后分析: the stages as a strip, then a line each for what else the data supports.
-fn analysis(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
+/// A row of a white card: where its text starts and ends, and its middle.
+pub(super) struct Row {
+    pub x: f32,
+    pub right: f32,
+    pub c: f32,
+}
+impl Row {
+    /// `under`: another row stands above it.
+    pub(super) fn new(pen: &mut Pen, at: Rect, under: bool) -> Row {
+        if under {
+            pen.hairline(at.x, at.y, at.w);
+        }
+        Row { x: at.x + 12.0, right: at.right() - 12.0, c: at.y + at.h / 2.0 + pen.hair / 2.0 }
+    }
+}
+
+/// Whether the whole of a line fits one row of a card `w` wide.
+fn fits(pen: &mut Pen, l: &Line, label: f32, w: f32) -> bool {
+    label + pen.width(&l.title, SENTENCE) + 10.0 + pen.width(&l.detail, SMALL) + 12.0 + pen.width(&l.figure.0, (FIGURE, 600, INK)) <= w - 24.0
+}
+
+/// 赛后复盘: the stages as a strip, then a line each for what else the data supports; the small print under the sentence
+/// where there is no room beside it.
+pub(super) fn analysis(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
     let lines = r.lines(b, pen.zh);
     if lines.is_empty() && r.stages.is_empty() {
         return y;
     }
     let top = pen.heading(y, review::TITLE, "");
-    let card = pen.card(top);
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
     let mut at = top;
     if !r.stages.is_empty() {
-        at = strip(pen, r, top + 12.0) + 10.0;
+        at = strip(pen, r, top) + if lines.is_empty() { 0.0 } else { 8.0 };
     }
-    let at = rows(pen, &lines, top, at);
-    pen.grow(card, at - top);
+    let label = lines.iter().map(|l| pen.width(l.label, SMALL) + 10.0).fold(LABEL, f32::max);
+    let heights: Vec<f32> = lines.iter().map(|l| if l.detail.is_empty() || fits(pen, l, label, w) { 38.0 } else { 56.0 }).collect();
+    pen.fill(left, at, w, heights.iter().sum(), 8.0, WHITE);
+    for (i, (l, h)) in lines.iter().zip(heights).enumerate() {
+        if i > 0 {
+            pen.hairline(left, at, w);
+        }
+        line(pen, l, Rect::new(left, at, w, h), label);
+        at += h;
+    }
     pen.tip(Rect::new(left, y + 14.0, w, at - y - 14.0), "review");
     at
 }
 
-/// The lines under one another from `at`, in a card that began at `top`. Returns the bottom.
-fn rows(pen: &mut Pen, lines: &[Line], top: f32, mut at: f32) -> f32 {
+/// The lines under one another from `at`. Returns the bottom.
+fn rows(pen: &mut Pen, lines: &[Line], mut at: f32) -> f32 {
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
     // the labels' column as wide as the widest of them: "Normal", "時間帯" are wider than "平时"
     let label = lines.iter().map(|l| pen.width(l.label, SMALL) + 10.0).fold(LABEL, f32::max);
     // every line in one row when all of them fit so, else every line in two
-    let fits = |l: &Line| label + pen.width(&l.title, SENTENCE) + 10.0 + pen.width(&l.detail, SMALL) + 12.0 + pen.width(&l.figure.0, (FIGURE, 600, INK)) <= w - 24.0;
-    let h = if lines.iter().all(fits) { 40.0 } else { 56.0 };
+    let h = if lines.iter().all(|l| fits(pen, l, label, w)) { 40.0 } else { 56.0 };
     for (i, l) in lines.iter().enumerate() {
-        if i > 0 || at > top {
+        if i > 0 {
             pen.hairline(left, at, w);
         }
         line(pen, l, Rect::new(left, at, w, h), label);
@@ -128,7 +154,7 @@ pub(super) fn portrait(pen: &mut Pen, a: &crate::recent::Answer, v: &View, y: f3
     }
     let top = pen.heading(y, review::PORTRAIT, review::PORTRAIT_OF);
     let card = pen.card(top);
-    let at = rows(pen, &lines, top, top);
+    let at = rows(pen, &lines, top);
     pen.grow(card, at - top);
     pen.tip(Rect::new(pen.pane.0, y + 14.0, pen.pane.1 - pen.pane.0, at - y - 14.0), "portrait");
     at
@@ -141,14 +167,23 @@ fn moment(pen: &mut Pen, m: &Moment, b: &Battle, row: Rect) {
 }
 
 /// Draw `text` cut to `room`, skipping it when not even one character fits before "…".
-fn fit_ell(pen: &mut Pen, text: &str, x: f32, y: f32, room: f32, ink: Ink) {
+pub(super) fn fit_ell(pen: &mut Pen, text: &str, x: f32, y: f32, room: f32, ink: Ink) {
     if text.is_empty() || room <= 0.0 {
         return;
     }
-    let cut = ellipsis(pen.measure, text, room, Style::face(()), ink.0, ink.1);
+    let cut = ellipsis(pen.measure, text, room, Style::face(Font::Ui), ink.0, ink.1);
     if cut != "…" {
         pen.put(&cut, x, y, Align::Left, ink);
     }
+}
+
+/// A word on a tint of its side's colour, from `x`, centred on `c`. Returns its width.
+pub(super) fn side_tag(pen: &mut Pen, label: &str, ally: bool, x: f32, c: f32) -> f32 {
+    let (ground, ink) = inks(if ally { Tone::Good } else { Tone::Bad });
+    let w = pen.width(label, (15.0, 600, ink)) + 12.0;
+    pen.fill(x, c - 11.5, w, 23.0, 4.0, ground);
+    pen.text(label, x + 6.0, c - 11.5 + base(23.0, 15.0), Align::Left, (15.0, 600, ink));
+    w
 }
 
 /// A line of 精彩瞬间 or 军团战 in `row`: when, the tag in the colour of its side, the ship, who and what, the number.
@@ -158,11 +193,7 @@ fn told(pen: &mut Pen, b: &Battle, row: Rect, when: &str, (label, ally): (&str, 
     let (mut x, right) = (row.x + 12.0, row.right() - 12.0);
     mid(pen, when, x, c, Align::Left, SMALL);
     x += 44.0;
-    let (ground, ink) = inks(if ally { Tone::Good } else { Tone::Bad });
-    let w = pen.width(label, (15.0, 600, ink)) + 12.0;
-    pen.fill(x, c - 11.5, w, 23.0, 4.0, ground);
-    pen.text(label, x + 6.0, c - 11.5 + base(23.0, 15.0), Align::Left, (15.0, 600, ink));
-    x += w + 10.0;
+    x += side_tag(pen, label, ally, x, c) + 10.0;
     let ink = (FIGURE, 600, color);
     mid(pen, figure, right, c, Align::Right, ink);
     let end = right - pen.width(figure, ink) - 12.0;
@@ -197,7 +228,7 @@ fn clan(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
 }
 
 /// 精彩瞬间: the biggest first.
-fn moments(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
+pub(super) fn moments(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
     // a kind this build has no words for is left out
     let told: Vec<&Moment> = r.moments.iter().filter(|m| m.says().is_some()).collect();
     if told.is_empty() {
@@ -238,14 +269,20 @@ fn stood(pen: &mut Pen, s: &Stood, b: &Battle, cell: Rect) {
 }
 
 /// 超常发挥 and 战犯 face to face: who carried and who is to blame, of both sides.
-fn people(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
+pub(super) fn people(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
+    // before the results are in nobody has been judged: that is not "nobody". Nor is a battle of which nothing is told
+    if !r.settled || r.best.is_empty() && r.blamed.is_empty() && r.stages.is_empty() {
+        return y;
+    }
     let (left, right) = pen.pane;
     let half = (right - left) / 2.0;
     let top = y + 14.0;
     let line = top + base(25.5, 17.0);
     pen.text(review::BEST, left + 2.0, line, Align::Left, (17.0, 600, INK));
     pen.text(review::BLAMED, left + half + 2.0, line, Align::Left, (17.0, 600, INK));
-    pen.text(review::FIGURES, right - 16.0, line, Align::Right, (15.0, 400, MUTE));
+    if pen.width(review::BLAMED, (17.0, 600, INK)) + pen.width(review::FIGURES, SMALL) + 28.0 <= half {
+        pen.text(review::FIGURES, right - 16.0, line, Align::Right, (15.0, 400, MUTE));
+    }
     let top = top + 25.5 + 6.0;
     let rows = r.best.len().max(r.blamed.len()).max(1) as f32;
     let h = 56.0 * rows;

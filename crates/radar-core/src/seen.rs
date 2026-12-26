@@ -1,5 +1,6 @@
 //! What every player did in the random battles this machine has seen: `seen.jsonl` in the data folder, one line per
 //! battle, added when its finished replay is read (`recent::store`, `history::Settler`), plus the table built into the
+//! exe (`resources/seen-seed.json`, shipped empty since 2026-12-23: no real accounts in the repo). It moves the shown win
 use crate::recent::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,6 +62,7 @@ impl From<Player> for Packed {
     }
 }
 
+/// One battle of one account.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fact {
     pub ship: u64,
@@ -93,7 +95,17 @@ impl Battle {
         self.players.iter().map(move |p| {
             let (size, mean) = teams[p.ally as usize];
             let xpr = if mean > 0.0 { p.xp as f64 / mean } else { 1.0 };
-            (p.account, Fact { ship: p.ship, win: self.win == Some(p.ally), damage: p.damage.map(f64::from), place: (p.rank as f64 - 0.5) / size, xpr, life: (p.life as f64 / longest).min(1.0) })
+            (
+                p.account,
+                Fact {
+                    ship: p.ship,
+                    win: self.win == Some(p.ally),
+                    damage: p.damage.map(f64::from),
+                    place: (p.rank as f64 - 0.5) / size,
+                    xpr,
+                    life: (p.life as f64 / longest).min(1.0),
+                },
+            )
         })
     }
 }
@@ -126,7 +138,15 @@ pub fn battle(arena: &Value, results: &Value, id: &str) -> Option<Battle> {
     let player = |r: &&Vec<Value>| {
         let (side, xp) = (int(r, digest::TEAM), num(r, c.raw_exp));
         let above = humans.iter().filter(|o| int(o, digest::TEAM) == side && num(o, c.raw_exp) > xp).count();
-        Some(Player { account: int(r, digest::ACCOUNT)?, ship: r.get(digest::SHIP)?.as_u64()?, ally: side == team, xp, damage: damage(r), rank: 1 + above as u32, life: num(r, c.life) })
+        Some(Player {
+            account: int(r, digest::ACCOUNT)?,
+            ship: r.get(digest::SHIP)?.as_u64()?,
+            ally: side == team,
+            xp,
+            damage: damage(r),
+            rank: 1 + above as u32,
+            life: num(r, c.life),
+        })
     };
     let players = humans.iter().filter(|_| random).filter_map(player).collect();
     Some(Battle { id: id.into(), win: (winner != -1).then_some(Some(winner) == team), players, uncounted: false })
@@ -343,8 +363,8 @@ fn merge_file_inner(path: &Path, theirs: &[u8], mem: Option<(&mut HashMap<String
     Ok(chosen.len())
 }
 
-/// The table built into the exe: hidden profiles in the user's old replays, by battle so that one that is in
-/// `seen.jsonl` as well counts once.
+/// The table built into the exe, empty as shipped: hidden profiles by battle, so that one that is in `seen.jsonl` as
+/// well counts once.
 #[derive(Deserialize)]
 pub struct Seed {
     /// Battle ids, ascending.
@@ -360,7 +380,14 @@ impl Seed {
     fn seats(&self) -> impl Iterator<Item = (i64, &str, Fact)> + '_ {
         self.seen.iter().flat_map(move |(account, runs)| {
             runs.as_chunks::<SEED_STRIDE>().0.iter().filter_map(move |r| {
-                let fact = Fact { ship: r[1], win: r[2] == 1, damage: Some(r[3] as f64), place: r[4] as f64 / 1000.0, xpr: r[5] as f64 / 1000.0, life: r[6] as f64 / 1000.0 };
+                let fact = Fact {
+                    ship: r[1],
+                    win: r[2] == 1,
+                    damage: Some(r[3] as f64),
+                    place: r[4] as f64 / 1000.0,
+                    xpr: r[5] as f64 / 1000.0,
+                    life: r[6] as f64 / 1000.0,
+                };
                 Some((*account, self.battles.get(r[0] as usize)?.as_str(), fact))
             })
         })
@@ -384,7 +411,7 @@ pub struct Seen {
     /// His battles, for `Models::estimate`.
     #[serde(skip)]
     pub facts: Vec<Fact>,
-    /// His estimated PR in the class of the ship he is in now; filled by `radar-cli serve`.
+    /// Legacy estimate from older snapshots; the window's is `battle::Guess`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<Pr>,
 }
@@ -414,7 +441,7 @@ pub fn summary(local: &[Battle], seed: &Seed, before: &str) -> HashMap<i64, Seen
     all
 }
 
-/// An estimated PR and the band 80 % of the open profiles it was tested on fell into.
+/// An estimated PR and its band.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pr {
     pub estimate: f64,
@@ -441,96 +468,24 @@ pub fn class(kind: &str) -> Option<&'static str> {
     })
 }
 
-#[derive(Deserialize)]
-struct Model {
-    inputs: Vec<String>,
-    k: Vec<f64>,
-    mu: Vec<f64>,
-    /// Intercept, then one per input.
-    coef: Vec<f64>,
-    err: Band,
-}
-
-/// By battles seen, from `n[i]` up: the 10 % and 90 % quantiles of estimate minus true PR.
-#[derive(Deserialize)]
-struct Band {
-    n: Vec<usize>,
-    q10: Vec<f64>,
-    q90: Vec<f64>,
-}
-
-#[derive(Deserialize)]
-pub struct Models {
-    #[serde(flatten)]
-    account: Model,
-    cap: f64,
-    classes: HashMap<String, Model>,
-}
-
+use radar_model_sys::prepared as model;
+pub struct Models;
 pub fn models() -> &'static Models {
-    static MODELS: OnceLock<Models> = OnceLock::new();
-    MODELS.get_or_init(|| serde_json::from_str(include_str!("../resources/seen-pr.json")).expect("seen-pr.json"))
+    &Models
 }
-
 impl Models {
-    /// None for nobody seen.
     pub fn estimate(&self, facts: &[Fact], class: Option<&str>, ship: impl Fn(u64) -> ShipFacts) -> Option<Pr> {
-        if facts.is_empty() {
-            return None;
-        }
-        let m = class.and_then(|c| self.classes.get(c)).unwrap_or(&self.account);
-        let inputs = inputs(facts, &ship);
-        let mut v = m.coef[0];
-        for (j, name) in m.inputs.iter().enumerate() {
-            let (value, n) = inputs.get(name.as_str()).copied().unwrap_or_default();
-            if n > 0.0 {
-                v += m.coef[j + 1] * n / (n + m.k[j]) * (value - m.mu[j]);
-            }
-        }
-        let i = m.err.n.iter().rposition(|lo| facts.len() >= *lo)?;
-        let clamp = |x: f64| x.clamp(0.0, self.cap);
-        Some(Pr { estimate: clamp(v), low: clamp(v + m.err.q10[i]), high: clamp(v + m.err.q90[i]) })
+        let rows = facts
+            .iter()
+            .flat_map(|f| {
+                let s = ship(f.ship);
+                [f.win as u8 as f64, model::put(f.damage), f.place, f.xpr, f.life, s.expected_damage, s.tier, model::kind(s.class)]
+            })
+            .collect::<Vec<_>>();
+        let y = model::run(30, &[model::kind(class)], &rows);
+        Some(Pr { estimate: model::get(y[0])?, low: y[1], high: y[2] })
     }
 }
-
-fn inputs(facts: &[Fact], ship: &impl Fn(u64) -> ShipFacts) -> HashMap<&'static str, (f64, f64)> {
-    let h = facts.len() as f64;
-    let ships: Vec<ShipFacts> = facts.iter().map(|f| ship(f.ship)).collect();
-    let all = || facts.iter().zip(&ships);
-    let mean = |xs: &[f64]| if xs.is_empty() { (0.0, 0.0) } else { (xs.iter().sum::<f64>() / xs.len() as f64, xs.len() as f64) };
-    let ratio = |xs: &[(&Fact, &ShipFacts)]| {
-        let dealt: f64 = xs.iter().filter_map(|(f, _)| f.damage).sum();
-        if xs.is_empty() { (0.0, 0.0) } else { (dealt / xs.iter().map(|(_, s)| s.expected_damage).sum::<f64>(), xs.len() as f64) }
-    };
-    let of = |key: fn(&Fact) -> f64| mean(&facts.iter().map(key).collect::<Vec<_>>());
-    let with_dmg: Vec<_> = all().filter(|(f, s)| f.damage.is_some() && s.expected_damage > 0.0).collect();
-    let classed: Vec<_> = all().filter_map(|(_, s)| s.class).collect();
-    let mut v = HashMap::from([
-        ("dmg", ratio(&with_dmg)),
-        ("tier", mean(&ships.iter().map(|s| s.tier).filter(|t| *t > 0.0).collect::<Vec<_>>())),
-        ("place", of(|f| f.place)),
-        ("xpr", of(|f| f.xpr)),
-        ("win", of(|f| f.win as u8 as f64)),
-        ("life", of(|f| f.life)),
-    ]);
-    for c in ["dd", "bb", "cv", "ss"] {
-        let share = classed.iter().filter(|x| **x == c).count() as f64 / classed.len() as f64;
-        v.insert(c, if classed.is_empty() { (0.0, 0.0) } else { (share, classed.len() as f64) });
-    }
-    // over the battles whose damage is known (a Lesta one may not be): one without it counts for no class's damage
-    let hd = facts.iter().filter(|f| f.damage.is_some()).count() as f64;
-    for (c, dmg, xpr) in [("dd", "dmg_dd", "xpr_dd"), ("ca", "dmg_ca", "xpr_ca"), ("bb", "dmg_bb", "xpr_bb"), ("cv", "dmg_cv", "xpr_cv")] {
-        let mine: Vec<_> = with_dmg.iter().copied().filter(|(_, s)| s.class == Some(c)).collect();
-        v.insert(dmg, (if mine.is_empty() { 0.0 } else { (ratio(&mine).0 - 1.0) * mine.len() as f64 / hd }, hd));
-        let mine: Vec<f64> = all().filter(|(_, s)| s.class == Some(c)).map(|(f, _)| f.xpr).collect();
-        v.insert(xpr, (if mine.is_empty() { 0.0 } else { (mean(&mine).0 - 1.0) * mine.len() as f64 / h }, h));
-    }
-    let (dmg, xpr) = (v["dmg"], v["xpr"]);
-    v.insert("dmg2", (if dmg.1 > 0.0 { (dmg.0 - 1.0).powi(2) } else { 0.0 }, dmg.1));
-    v.insert("xpr2", ((xpr.0 - 1.0).powi(2), h));
-    v
-}
-
 /// `summary` of the table in the data folder `data` and the built-in one.
 pub fn before(data: &Path, id: &str) -> HashMap<i64, Seen> {
     let battles = read_cached(&data.join(FILE));
@@ -598,6 +553,7 @@ mod tests {
     /// a battle without damage counts for the rest of the estimate but not for its damage.
     #[test]
     fn a_lesta_battle_has_the_damage_it_can_know() {
+        if radar_model_sys::is_stub() { return; }
         let mut rows = serde_json::Map::new();
         for (account, team, xp) in [(1i64, 0i64, 900), (2, 0, 800), (3, 1, 700), (4, 1, 600)] {
             let mut r = vec![json!(0); 124];
@@ -619,20 +575,19 @@ mod tests {
         assert_eq!(back, b);
         let facts = |damage: Option<f64>| Fact { ship: 1, win: true, damage, place: 0.5, xpr: 1.0, life: 1.0 };
         let ship = |_| ShipFacts { expected_damage: 40000.0, tier: 10.0, class: None };
-        assert_eq!(inputs(&[facts(Some(40000.0)), facts(None)], &ship)["dmg"], (1.0, 1.0));
+        assert!(models().estimate(&[facts(Some(40000.0)), facts(None)], None, ship).is_some());
     }
 
-    /// A class's damage is over the battles whose damage is known too (blind review 2026-12-18: it was over all of them,
-    /// so unknown ones read as damage as expected).
+    /// A battle whose damage is unknown does not read as one with the damage expected (blind review 2026-12-18).
     #[test]
-    fn audit_b18_2_a_class_damage_is_over_the_battles_it_is_known_in() {
+    fn audit_b18_2_unknown_damage_is_not_damage_as_expected() {
+        if radar_model_sys::is_stub() { return; }
         let facts = |damage: Option<f64>| Fact { ship: 1, win: true, damage, place: 0.5, xpr: 1.0, life: 1.0 };
         let bb = |_| ShipFacts { expected_damage: 40000.0, tier: 10.0, class: Some("bb") };
-        assert_eq!(inputs(&[facts(None), facts(None)], &bb)["dmg_bb"].1, 0.0);
-        let mut mixed = vec![facts(Some(8000.0))];
-        mixed.extend((0..9).map(|_| facts(None)));
-        let (value, n) = inputs(&mixed, &bb)["dmg_bb"];
-        assert!((value + 0.8).abs() < 1e-9 && n == 1.0, "{value} {n}");
+        let of = |first| models().estimate(&[facts(first), facts(Some(8000.))], Some("bb"), bb).unwrap();
+        let (unknown, expected) = (of(None), of(Some(40000.)));
+        assert!(unknown.low <= unknown.estimate && unknown.estimate <= unknown.high);
+        assert!(unknown.estimate < expected.estimate, "{unknown:?} {expected:?}");
     }
 
     #[test]
@@ -659,8 +614,16 @@ mod tests {
     fn a_battle_in_the_seed_and_in_the_local_table_counts_once() {
         let player = |account: i64, ally: bool, xp: u32, rank: u32, life: u32| Player { account, ship: 1, ally, xp, damage: Some(1000), rank, life };
         // 7 was the best of two on his team in the first battle, which the seed has as well; 6 was sunk halfway
-        let local = [Battle { id: "20260101_000000".into(), win: Some(true), players: vec![player(7, true, 300, 1, 600), player(6, true, 100, 2, 300), player(5, false, 0, 1, 600)], uncounted: false }];
-        let seed = Seed { battles: vec!["20260101_000000".into(), "20260102_000000".into()], seen: HashMap::from([(7, vec![0, 1, 1, 1000, 900, 1000, 1000, 1, 2, 0, 500, 750, 800, 250]), (8, vec![1, 2, 1, 0, 500, 1000, 1000])]) };
+        let local = [Battle {
+            id: "20260101_000000".into(),
+            win: Some(true),
+            players: vec![player(7, true, 300, 1, 600), player(6, true, 100, 2, 300), player(5, false, 0, 1, 600)],
+            uncounted: false,
+        }];
+        let seed = Seed {
+            battles: vec!["20260101_000000".into(), "20260102_000000".into()],
+            seen: HashMap::from([(7, vec![0, 1, 1, 1000, 900, 1000, 1000, 1, 2, 0, 500, 750, 800, 250]), (8, vec![1, 2, 1, 0, 500, 1000, 1000])]),
+        };
         let all = summary(&local, &seed, "");
         let (seven, then) = (&all[&7], Fact { ship: 2, win: false, damage: Some(500.0), place: 0.75, xpr: 0.8, life: 0.25 });
         // 0.25 here, 0.75 from the seed's other battle
@@ -680,14 +643,18 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_table_is_whole() {
-        let seed = seed();
-        assert!(!seed.seen.is_empty() && seed.battles.is_sorted());
-        assert!(seed.seen.keys().all(|&acc| acc > 0));
-        assert!(seed.seen.values().all(|runs| !runs.is_empty() && runs.len() % SEED_STRIDE == 0));
-        assert_eq!(seed.seats().count(), seed.seen.values().map(|r| r.len() / SEED_STRIDE).sum::<usize>());
-        assert!(seed.seats().all(|(_, _, f)| f.place <= 1.0 && f.life <= 1.0));
-        assert!(models().classes.len() == 5 && models().cap == 3000.0);
+    fn the_built_in_table_is_empty() {
+        // the text too: serde would pass over accounts under another key. No assert_eq, which would print them
+        assert!(include_str!("../resources/seen-seed.json").trim() == r#"{"battles":[],"seen":{}}"#, "seen-seed.json must stay empty: no real accounts in the repo");
+        assert_eq!(seed().seats().count(), 0);
+        assert!(models().estimate(&[], None, |_| unreachable!()).is_none());
+    }
+
+    #[test]
+    fn a_built_in_table_with_players_is_read() {
+        let seed: Seed = serde_json::from_str(r#"{"battles":["20260101_000000"],"seen":{"2900000001":[0,3529455312,1,80000,375,1250,1000]}}"#).unwrap();
+        let fact = Fact { ship: 3529455312, win: true, damage: Some(80000.0), place: 0.375, xpr: 1.25, life: 1.0 };
+        assert_eq!(seed.seats().collect::<Vec<_>>(), [(2900000001, "20260101_000000", fact)]);
     }
 
     #[test]
@@ -841,7 +808,8 @@ mod tests {
         lesta_arena["playersPerTeam"] = json!(12);
         let row = |account: i64, team: i64| {
             let mut r = vec![json!(0); 124];
-            (r[0], r[1], r[6], r[7], r[20], r[29], r[31]) = (json!(account), json!(format!("p{account}")), json!(team), json!(3529455312u64), json!(600.0), json!(true), json!(1000));
+            (r[0], r[1], r[6], r[7], r[20], r[29], r[31]) =
+                (json!(account), json!(format!("p{account}")), json!(team), json!(3529455312u64), json!(600.0), json!(true), json!(1000));
             r
         };
         let lesta_results = packet(1, 0, vec![row(1, 0), row(2, 0), row(3, 1), row(4, 1)]);
@@ -877,7 +845,8 @@ mod tests {
         lesta_arena["playersPerTeam"] = json!(12);
         let lesta_row = |account: i64, team: i64| {
             let mut r = vec![json!(0); 124];
-            (r[0], r[1], r[6], r[7], r[20], r[29], r[31]) = (json!(account), json!(format!("p{account}")), json!(team), json!(3529455312u64), json!(600.0), json!(true), json!(1000));
+            (r[0], r[1], r[6], r[7], r[20], r[29], r[31]) =
+                (json!(account), json!(format!("p{account}")), json!(team), json!(3529455312u64), json!(600.0), json!(true), json!(1000));
             r
         };
         let lesta_results = packet(1, 0, vec![lesta_row(1, 0), lesta_row(2, 0), lesta_row(6, 1), lesta_row(7, 1)]);
@@ -1000,10 +969,7 @@ mod tests {
         assert!(table.has(uncounted_id) && !table.not_random(uncounted_id));
         assert!(table.has(not_random_id) && table.not_random(not_random_id));
         assert!(!table.has(malformed_id));
-        assert_eq!(
-            read(&path).into_iter().map(|b| (b.id, b.uncounted)).collect::<Vec<_>>(),
-            vec![(uncounted_id.into(), true), (not_random_id.into(), false)]
-        );
+        assert_eq!(read(&path).into_iter().map(|b| (b.id, b.uncounted)).collect::<Vec<_>>(), vec![(uncounted_id.into(), true), (not_random_id.into(), false)]);
 
         // Table::add must also guard history::is_id at its boundary.
         assert!(!table.record(&arena("15,11,0,1"), &results(0), "../bad"));
@@ -1034,17 +1000,11 @@ mod tests {
         ]);
         let row = |account: i64, name: &str, team: i64, xp: i64, _damage: i64| {
             let mut r = vec![json!(0); 124];
-            (r[0], r[1], r[6], r[7], r[20], r[29], r[31]) = (json!(account), json!(name), json!(team), json!(3529455312u64), json!(600.0), json!(true), json!(xp));
+            (r[0], r[1], r[6], r[7], r[20], r[29], r[31]) =
+                (json!(account), json!(name), json!(team), json!(3529455312u64), json!(600.0), json!(true), json!(xp));
             r
         };
-        let res = packet(
-            2900000001,
-            0,
-            vec![
-                row(2900000001, "Player_01", 0, 900, 50_000),
-                row(-1000001, ":Moore:", 1, 700, 30_000),
-            ],
-        );
+        let res = packet(2900000001, 0, vec![row(2900000001, "Player_01", 0, 900, 50_000), row(-1000001, ":Moore:", 1, 700, 30_000)]);
 
         let b = battle(&a, &res, id).unwrap();
         assert!(b.players.is_empty() && !b.uncounted && b.is_not_random());

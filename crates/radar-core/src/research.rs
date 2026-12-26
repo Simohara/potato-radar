@@ -72,6 +72,72 @@ mod tests {
         assert_eq!(quality["truncated"], true);
     }
 
+    /// Ship 7 lit all along with a place every two seconds, dark in the end; ship 8 dark with a place twice.
+    fn minimap(n: i64) -> Vec<Value> {
+        let mut rows: Vec<_> = (0..n).map(|i| json!([(i % 7 != 0).then_some(i * 2), i * 2000, 1, 7, 1, 1, 0, 1])).collect();
+        rows.extend([json!([null, n * 2000, 1, 8, 5, 5, 0, 0]), json!([n * 2, n * 2000, 1, 8, 6, 5, 0, 0]), json!([null, n * 2000 + 1, 2, 7, 0, 0, 0, 0])]);
+        rows
+    }
+
+    #[test]
+    fn signals_the_minimap_first_keeps_its_changes_alone() {
+        let trace = json!({"ship_state":{"minimap":minimap(40)},"combat_events":{}});
+        let quality = json!({"channels":{"minimap":{"supported":true}}});
+        let (mut plain, mut q) = (trace.clone(), quality.clone());
+        assert_eq!(thin_minimap(&mut plain, &mut q, "row_limit", false), Some(true));
+        let all = minimap(40);
+        assert_eq!(plain["ship_state"]["minimap"], json!([all[0], all[40], all[41], all[42]]));
+        assert_eq!((&q["channels"]["minimap"]["steady_dropped"], &q["truncated"]), (&json!(39), &Value::Null));
+        // the same out of rows that hold differences
+        let (mut coded, mut q) = (trace, quality);
+        deltas(&mut coded, false).unwrap();
+        assert_eq!(thin_minimap(&mut coded, &mut q, "upload_bytes", true), Some(true));
+        deltas(&mut coded, true).unwrap();
+        assert_eq!(coded, plain);
+        assert_eq!(thin_minimap(&mut coded, &mut q, "upload_bytes", false), Some(false), "nothing more to give");
+    }
+
+    #[test]
+    fn signals_give_way_to_the_row_limit_and_older_channels_lose_nothing() {
+        let health = |n: usize| vec![json!([1, 1000, 1, 7, 5.0, 1]); n];
+        let quality = || json!({"channels":{"minimap":{},"weapon":{},"stock":{}}});
+        let take = |old: usize, signals: Value| {
+            let mut q = quality();
+            let mut state = signals;
+            state["health"] = health(old).into();
+            let text = encode_with_limit(json!({"ship_state":state,"combat_events":{}}), &mut q, 4 << 20).unwrap();
+            let mut back: Value = serde_json::from_str(&text).unwrap();
+            deltas(&mut back, true).unwrap();
+            assert_eq!(back["ship_state"]["health"].as_array().unwrap().len(), old);
+            assert!(rows(&back) <= MAX_ROWS && q["truncated"].is_null());
+            let left = |k: &str| back["ship_state"][k].as_array().unwrap().len();
+            (left("minimap"), left("weapon"), left("stock"), q)
+        };
+        let signals = || json!({"minimap":minimap(500),"weapon":vec![json!([1,1000,1,9,1,0,2]); 100],"stock":vec![json!([1,1000,1,9]); 50]});
+        let got = take(MAX_ROWS - 653, signals());
+        assert_eq!((got.0, got.1, got.2, &got.3), (503, 100, 50, &quality()), "all of it fits to the row");
+        let got = take(MAX_ROWS - 652, signals());
+        assert_eq!((got.0, got.1, got.2), (4, 100, 50));
+        assert_eq!(got.3["channels"]["minimap"]["steady_reason"], "row_limit");
+        let got = take(MAX_ROWS - 60, signals());
+        assert_eq!((got.0, got.1, got.2), (4, 0, 50));
+        assert_eq!(got.3["channels"]["weapon"]["omitted_reason"], "row_limit");
+        let got = take(MAX_ROWS, signals());
+        assert_eq!((got.0, got.1, got.2), (0, 0, 0));
+    }
+
+    #[test]
+    fn signals_give_way_to_the_byte_limit_before_motion() {
+        let data = json!({"ship_state":{"motion":[[10,30000,1,"x".repeat(400)]],"minimap":minimap(100),"stock":[[1,1000,1,"y".repeat(400)]]},"combat_events":{}});
+        let mut q = json!({"channels":{"minimap":{},"stock":{}}});
+        let back: Value = serde_json::from_str(&encode_with_limit(data.clone(), &mut q, 1200).unwrap()).unwrap();
+        assert_eq!((back["ship_state"]["motion"][0][3].as_str().unwrap().len(), back["ship_state"]["stock"].as_array().unwrap().len()), (400, 1));
+        assert_eq!(q["channels"]["minimap"]["steady_reason"], "observation_bytes");
+        let back: Value = serde_json::from_str(&encode_with_limit(data, &mut q, 600).unwrap()).unwrap();
+        assert_eq!((back["ship_state"]["motion"].as_array().unwrap().len(), &back["ship_state"]["stock"]), (1, &json!([])));
+        assert!(q["truncated"].is_null());
+    }
+
     #[test]
     fn audit_x19_cb6_null_labels_allow_replay_fallback() {
         let mut log = json!({"research":{"battle_meta":{"schema_version":1},"quality":{}},"research_replay":null});
@@ -255,6 +321,7 @@ use std::{
 };
 
 mod results;
+pub(crate) use results::blame_evidence;
 
 fn decimal(s: &str) -> Option<u64> {
     (!s.starts_with('0') && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
@@ -457,10 +524,13 @@ pub(crate) fn settled_line(log: &[u8], line: &str, file: &Path, arena: &Value, r
     Some(format!("{},\"research_labels\":{}}}", line.strip_suffix('}')?, json!(text)))
 }
 
+/// All channels together. Readers already in use take no more.
+const MAX_ROWS: usize = 48_000;
+
 /// The three clocks repeat across rows. Keep one delta chain per array, including
 /// when battle seconds are absent during loading, pauses and settlement.
 fn deltas(trace: &mut Value, decode: bool) -> Option<()> {
-    let mut left = 48_000usize;
+    let mut left = MAX_ROWS;
     for section in ["ship_state", "combat_events"] {
         for list in trace.get_mut(section)?.as_object_mut()?.values_mut() {
             let rows = list.as_array_mut()?;
@@ -495,6 +565,12 @@ pub fn encode_observations(mut trace: Value) -> Option<String> {
 pub fn encode_trace(trace: Value, quality: &mut Value) -> Option<String> {
     encode_with_limit(trace, quality, 4 << 20)
 }
+
+const SIGNALS: &[&[&str]] = &[
+    &["weapon", "weapon_state", "ammo", "air_targets", "main_squadron", "manual_aa", "aimed_aa"],
+    &["minimap"],
+    &["stock", "consumable_targets", "special", "setup_changes"],
+];
 
 // Tiers are only shed under actual pressure. Boundaries, HP, visibility, deaths,
 // initial inputs, and the settlement are not candidates.
@@ -546,7 +622,9 @@ fn shed(trace: &mut Value, quality: &mut Value, tier: &[&str], reason: &str) -> 
                 q["truncated_at_sec"] = rows[0][0].clone();
                 q["truncated_clock_ms"] = rows[0][1].clone();
             }
-            quality["truncated"] = true.into();
+            if !SIGNALS.iter().any(|t| t.contains(&name)) {
+                quality["truncated"] = true.into();
+            }
             if name == "positions" {
                 quality.as_object_mut()?.remove("position_flush");
             }
@@ -557,7 +635,60 @@ fn shed(trace: &mut Value, quality: &mut Value, tier: &[&str], reason: &str) -> 
     Some(changed)
 }
 
+/// Of the minimap only a ship lighting up or going dark, and the places of dark ones. `encoded`: the rows are `deltas`.
+fn thin_minimap(trace: &mut Value, quality: &mut Value, reason: &str, encoded: bool) -> Option<bool> {
+    let Some(rows) = trace.get_mut("ship_state")?.get_mut("minimap").and_then(Value::as_array_mut) else { return Some(false) };
+    if !quality["channels"]["minimap"].is_object() {
+        return None;
+    }
+    let (mut lit, mut carry, mut kept) = (std::collections::HashMap::new(), [0_i64; 3], Vec::new());
+    let before = rows.len();
+    for mut row in std::mem::take(rows) {
+        let (ship, now) = (row.get(3)?.as_i64()?, row.get(7)?.as_i64()?);
+        let keep = lit.insert(ship, now) != Some(now) || now == 0;
+        for (value, carry) in row.as_array_mut()?.iter_mut().zip(&mut carry).filter(|_| encoded) {
+            let Some(n) = value.as_i64() else { continue };
+            *carry += n;
+            if keep {
+                *value = std::mem::take(carry).into();
+            }
+        }
+        if keep {
+            kept.push(row);
+        }
+    }
+    let dropped = before - kept.len();
+    *rows = kept;
+    if dropped > 0 {
+        let q = &mut quality["channels"]["minimap"];
+        q["steady_dropped"] = dropped.into();
+        q["steady_reason"] = reason.into();
+    }
+    Some(dropped > 0)
+}
+
+/// The steps in which a trace too large gives way, until it fits. False: this one had nothing to give.
+const STEPS: usize = 1 + SIGNALS.len() + SHED.len();
+fn give_way(trace: &mut Value, quality: &mut Value, step: usize, reason: &str, encoded: bool) -> Option<bool> {
+    match step.checked_sub(1) {
+        None => thin_minimap(trace, quality, reason, encoded),
+        Some(n) => shed(trace, quality, SIGNALS.iter().chain(SHED).nth(n)?, reason),
+    }
+}
+
+fn rows(trace: &Value) -> usize {
+    let lists = ["ship_state", "combat_events"].into_iter().filter_map(|s| trace[s].as_object()).flat_map(|s| s.values());
+    lists.filter_map(Value::as_array).map(Vec::len).sum()
+}
+
 fn encode_with_limit(mut trace: Value, quality: &mut Value, limit: usize) -> Option<String> {
+    // the older channels keep within the rows by themselves: what is over is of `SIGNALS`
+    for step in 0..=SIGNALS.len() {
+        if rows(&trace) <= MAX_ROWS || !quality.is_object() {
+            break;
+        }
+        give_way(&mut trace, quality, step, "row_limit", false)?;
+    }
     deltas(&mut trace, false)?;
     let mut text = trace.to_string();
     if text.len() <= limit {
@@ -566,8 +697,8 @@ fn encode_with_limit(mut trace: Value, quality: &mut Value, limit: usize) -> Opt
     if !quality.is_object() {
         return None;
     }
-    for tier in SHED {
-        if shed(&mut trace, quality, tier, "observation_bytes")? {
+    for step in 0..STEPS {
+        if give_way(&mut trace, quality, step, "observation_bytes", true)? {
             text = trace.to_string();
             if text.len() <= limit {
                 return Some(text);
@@ -603,8 +734,8 @@ pub fn reduce_for_upload(pack: &[u8]) -> Option<Vec<u8>> {
     if !trace["ship_state"].is_object() || !trace["combat_events"].is_object() {
         return None;
     }
-    for tier in SHED {
-        if !shed(&mut trace, &mut quality, tier, "upload_bytes")? {
+    for step in 0..STEPS {
+        if !give_way(&mut trace, &mut quality, step, "upload_bytes", true)? {
             continue;
         }
         let obs = Value::String(trace.to_string());
