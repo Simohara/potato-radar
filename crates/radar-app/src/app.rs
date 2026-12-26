@@ -240,13 +240,19 @@ pub struct Radar {
     news: Receiver<News>,
     /// For the threads that ask something once; None in the tests, which ask nothing.
     post: Option<(Sender<News>, Waker)>,
-    /// The follow thread asks for /recent while this is set, for `chosen_account` (>0) or the default (0).
+    /// The follow thread asks for /recent while this is set, for `chosen_account` (>0) or all accounts (0).
     want_recent: Arc<AtomicBool>,
     chosen_account: Arc<AtomicI64>,
+    /// The account selected for 战绩/历史; None shows every account's battles merged in time order.
     account: Option<i64>,
     measure: Box<dyn TextMeasure>,
     live: Model,
     history: Option<Vec<Past>>,
+    /// Which accounts were in a three-player division in each history battle, from `/history/div3`; None until
+    /// that answer (or when the history is reloaded).
+    hist_div3: Option<std::collections::BTreeMap<String, Vec<i64>>>,
+    /// The one-click re-mark was pressed while the divisions were still on their way.
+    hist_remark_waiting: bool,
     recent: Option<Got>,
     /// Precomputed history rows by day for the current `history` / `recent`.
     hist_days: Vec<(String, Vec<view::Entry>)>,
@@ -329,6 +335,15 @@ pub struct Radar {
     found_targets: Vec<String>,
     found_from: ImportFrom,
     mod_at: String,
+    /// Accounts 自动标记 has already looked at in the live battle, and those the user took one of its tags off in
+    /// this battle: neither gets them again by the next stats update. Cleared when a new battle comes in.
+    bl_seen: std::collections::BTreeSet<String>,
+    bl_dropped: std::collections::BTreeSet<String>,
+    /// 小本本 → 自动标记: its card unfolded, why the last threshold typed was not taken, and the message of the
+    /// last one-click re-mark of the local records with the time (on the app's clock) it is on show until.
+    bl_open: bool,
+    bl_error: String,
+    bl_flash: Option<(String, f64)>,
     /// 帮助和反馈: feedback card state, draft text, remaining today quota, live edit sync, sequence guard.
     feedback_open: bool,
     feedback_draft: String,
@@ -716,6 +731,8 @@ impl Radar {
             measure,
             live: Model::default(),
             history: None,
+            hist_div3: None,
+            hist_remark_waiting: false,
             recent: None,
             hist_days: Vec::new(),
             opened: None,
@@ -783,6 +800,11 @@ impl Radar {
             found_targets: Vec::new(),
             found_from: ImportFrom::Contacts,
             mod_at: String::new(),
+            bl_seen: Default::default(),
+            bl_dropped: Default::default(),
+            bl_open: true,
+            bl_error: String::new(),
+            bl_flash: None,
             feedback_open: false,
             feedback_draft: String::new(),
             feedback_before_edit: None,
@@ -1166,7 +1188,7 @@ impl Radar {
         if tab == Tab::Settings && self.post.is_some() {
             self.relist(); // an install added or removed while the window was open
         }
-        if matches!(tab, Tab::Stats | Tab::History) {
+        if matches!(tab, Tab::Stats | Tab::History | Tab::Notebook) {
             // what was read before stays on show until the new answers are here
             self.fetch(|port| get::<Vec<Past>>(port, "/history").map(|h| News::History(h.into_iter().map(Past::settled).collect())));
             self.marks.grow = Some(self.now);
@@ -1313,6 +1335,11 @@ impl Radar {
     fn fetch_of<T: DeserializeOwned + 'static>(&self, id: &str, what: &'static str, news: fn(String, T) -> News) {
         let id = id.to_string();
         self.fetch(move |port| get(port, &format!("/history/{id}/{what}")).map(|t| news(id, t)));
+    }
+
+    /// Asks which accounts were in a three-player division in each history battle.
+    fn fetch_history_div3(&self) {
+        self.fetch(|port| get::<std::collections::BTreeMap<String, Vec<i64>>>(port, "/history/div3").map(News::HistoryDiv3));
     }
 
     /// Asks for the review of the live battle if it is over and `news` says there is something new to tell it by.
@@ -1802,7 +1829,23 @@ impl Radar {
             Hit::NoteTag(i) => {
                 if let Some((account, name, _)) = self.noted() {
                     let tag = self.notes.choices(&account).get(i).map(|t| t.to_string());
-                    self.note(&account, &name, |n, now| tag.into_iter().for_each(|t| n.toggle(&account, &name, &t, now)));
+                    let auto_tag = tag.as_deref().filter(|t| notes::AUTO_TAGS.contains(t)).map(str::to_string);
+                    let was = auto_tag.as_deref().is_some_and(|t| self.notes.has_tag(&account, t));
+                    if let Some(t) = &tag {
+                        self.note(&account, &name, |n, now| n.toggle(&account, &name, t, now));
+                    }
+                    // taking an 自动标记 tag off by hand in the live battle: it is not put back in this battle
+                    if let Some(t) = auto_tag.as_deref() {
+                        let on = self.notes.has_tag(&account, t);
+                        let live = self.live.battle.as_ref().is_some_and(|b| b.everyone().any(|p| p.account_id.as_deref() == Some(account.as_str())));
+                        if live {
+                            if was && !on {
+                                self.bl_dropped.insert(account);
+                            } else if !was && on {
+                                self.bl_dropped.remove(&account);
+                            }
+                        }
+                    }
                 }
             }
             // not while a line's box is open: its edit comes back by index, which a delete would shift onto the next line
@@ -1817,6 +1860,24 @@ impl Radar {
                 self.view.note_all = !self.view.note_all;
                 self.reset_bar_hint();
             }
+            Hit::BlRule(rule) if rule < notes::AUTO_TAGS.len() => {
+                let on = !self.notes.auto_mark.enabled(rule);
+                self.note("", "", |n, _| n.auto_mark.set_enabled(rule, on));
+                if on {
+                    // newly switched on: the rule reads the roster on show now, too
+                    self.bl_seen.clear();
+                    self.auto_mark();
+                }
+                self.reset_bar_hint();
+            }
+            Hit::BlRule(_) => {}
+            Hit::BlThreshold(rule) if rule < notes::AUTO_TAGS.len() => self.type_threshold(rule),
+            Hit::BlThreshold(_) => {}
+            Hit::BlFold => {
+                self.bl_open = !self.bl_open;
+                self.reset_bar_hint();
+            }
+            Hit::BlLocal => self.recheck_history(),
             Hit::Book(sec, account) => {
                 let section = if sec == 0 {
                     Some(BookSec::Recent)
@@ -2080,7 +2141,9 @@ impl Radar {
         let t = |s: &str| crate::lang::t(s).into_owned();
         match contacts::read(&game) {
             Some(c) if c.how == "hub" => {
-                let groups = c.groups(&t("好友"), &t("黑名单"));
+                // the game's black list goes into the built-in 黑名单 tag (whatever the window's language): the
+                // automatic marks and manual picks put the same tag on, so all of them are one group
+                let groups = c.groups(&t("好友"), notes::BLACKLIST);
                 let read = !groups.is_empty();
                 self.found(groups);
                 // read into memory first, then the mod out of the game (主播模式 on: kept for it). An empty list is
@@ -2171,7 +2234,18 @@ impl Radar {
             return;
         }
         let mut changed = 0;
-        self.note("", "", |n, now| changed = n.import(&groups, now));
+        // everyone an external import brings in carries its source: the game's contacts or ApeRadar's WatchList
+        let source = match self.found_from {
+            ImportFrom::Contacts => notes::FROM_GAME,
+            ImportFrom::WatchList => notes::FROM_APERADAR,
+        };
+        let imported: Vec<String> = groups.iter().flat_map(|g| g.people.iter().map(|p| p.0.clone())).collect();
+        self.note("", "", |n, now| {
+            changed = n.import(&groups, now);
+            for account in &imported {
+                n.hide(account, source);
+            }
+        });
         let each: Vec<String> = groups
             .iter()
             .map(|g| {
@@ -2211,6 +2285,185 @@ impl Radar {
             }
             Err(e) => eprintln!("player notes unreadable, left unchanged ({account} {name}): {e}"),
         }
+    }
+
+    /// In this live battle, whether `account` is in a three-player division: None until the stream's roster is in.
+    fn live_three(&self, account: &str) -> Option<bool> {
+        let f = self.live.frame.as_ref()?;
+        if f.pulls.is_empty() && f.divisions.is_empty() {
+            return None;
+        }
+        let account: i64 = account.parse().ok()?;
+        Some(f.divisions.iter().any(|d| d.accounts.len() == 3 && d.accounts.contains(&account)))
+    }
+
+    /// 自动标记: reads the live battle's roster and puts 海猴 / 脏车 / 大佬 on the players matching each rule that is
+    /// switched on. 脏车 also needs a three-player division this battle and a carrier, submarine or spotting hybrid as
+    /// the ship sailed; until the roster's divisions are in that account is looked at again. `bl_seen`/`bl_dropped`
+    /// are per battle. Writes only when it marks someone. Hidden stats, bots, the user and rows whose stats are not in
+    /// yet are left alone until they are.
+    fn auto_mark(&mut self) {
+        if !self.notes.auto_mark.any_enabled() {
+            return;
+        }
+        let Some(b) = self.live.battle.as_ref() else { return };
+        let auto = self.notes.auto_mark;
+        let mut candidates: Vec<(String, String, notes::AutoStats)> = Vec::new();
+        let mut decided: Vec<String> = Vec::new();
+        for p in b.everyone() {
+            if p.is_self || p.status == "bot" {
+                continue;
+            }
+            let Some(id) = p.account_id.as_deref().filter(|a| a.parse::<u64>().is_ok_and(|n| n > 0)) else { continue };
+            if self.bl_seen.contains(id) || self.bl_dropped.contains(id) {
+                continue;
+            }
+            // wait until the base stats and the extras (deep stats carry 三排场次) are in; a row still waiting is
+            // looked at again when an update brings them
+            if p.pending.iter().any(|w| w == "stats" || w == "extras") {
+                continue;
+            }
+            let mut stats = auto_stats(p);
+            if auto.dirty {
+                stats.in_three = self.live_three(id);
+                if stats.in_three.is_some() {
+                    decided.push(id.to_string());
+                }
+            } else {
+                decided.push(id.to_string());
+            }
+            candidates.push((id.to_string(), p.name.clone(), stats));
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        self.bl_seen.extend(decided);
+        let mut adds: Vec<(String, String, &'static str)> = Vec::new();
+        for (account, name, stats) in &candidates {
+            for tag in self.notes.auto_mark.tags(*stats) {
+                if !self.notes.has_tag(account, tag) {
+                    adds.push((account.clone(), name.clone(), tag));
+                }
+            }
+        }
+        if adds.is_empty() {
+            return;
+        }
+        self.note("", "", |n, now| {
+            for (account, name, tag) in &adds {
+                n.make(account, name, tag, now);
+            }
+        });
+    }
+
+    /// 自动标记's threshold `rule` (0 海猴, 1 脏车, 2 大佬): the number typed in the box (`Typed::Threshold(rule)`).
+    /// 海猴 and 大佬 take 0–9999, 脏车's percent 0–100. A new value checks the battle on show at once.
+    fn set_auto_mark_threshold(&mut self, rule: usize, typed: &str) {
+        let max = if rule == 1 { 100.0 } else { 9999.0 };
+        let value = typed.trim().replace(',', "").parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=max).contains(v));
+        let Some(value) = value else {
+            self.bl_error = crate::lang::t(if rule == 1 { "请输入 0–100 的百分比" } else { "请输入 0–9999 的数字" }).into_owned();
+            self.bump_scene();
+            self.reset_bar_hint();
+            return;
+        };
+        self.bl_error.clear();
+        self.note("", "", |n, _| n.auto_mark.set_threshold(rule, value));
+        if self.notes.auto_mark.any_enabled() {
+            // the new value applies to the battle on show now
+            self.bl_seen.clear();
+            self.auto_mark();
+        }
+        self.reset_bar_hint();
+    }
+
+    /// The one-line box over one of the three thresholds in 自动标记: on its own thread, as the note boxes are; what
+    /// is typed comes back as `News::Noted(Typed::Threshold(rule))`. One box at a time.
+    fn type_threshold(&mut self, rule: usize) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        let Some(mut at) = self.hits.borrow().iter().find(|h| h.1 == Hit::BlThreshold(rule)).map(|h| h.0) else { return };
+        if self.noting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        (at.y, at.w, at.h) = (at.y - 2.0, at.w.max(160.0), at.h + 4.0);
+        let text = self.notes.auto_mark.threshold(rule).to_string();
+        input::arm_multiline(&self.note_hwnd);
+        let (owner, scale, noting, hwnd_slot) = (dialog::owner(), self.view.scale.max(0.5), self.noting.clone(), self.note_hwnd.clone());
+        std::thread::spawn(move || {
+            let got = input::ask(owner, at, scale, &text, 10, hwnd_slot);
+            finish_note(&post, || waker.wake(), &noting, String::new(), String::new(), Typed::Threshold(rule), &text, got);
+        });
+    }
+
+    /// 从本地对局记录一键标记: re-judges everyone found in the local battle records against the rules that are switched
+    /// on. Each such rule's tag is put on a player its line matches and taken off one it does not; tags of rules
+    /// that are off are left alone. The newest record's stats (and whether he was in a three-player division then)
+    /// are used; one with no stats is left as he is. Counts how many people's tag state changed and puts the result
+    /// beside the button for two seconds.
+    fn recheck_history(&mut self) {
+        if self.history.is_none() {
+            // the page asks for /history when it opens; nothing to judge until that answer comes
+            self.hist_remark_waiting = true;
+            self.fetch(|port| get::<Vec<Past>>(port, "/history").map(|h| News::History(h.into_iter().map(Past::settled).collect())));
+            return;
+        }
+        let Some(div3) = self.hist_div3.as_ref() else {
+            // the divisions of each history battle come from the log frames, in an answer of their own
+            self.hist_remark_waiting = true;
+            self.fetch_history_div3();
+            return;
+        };
+        let mut seen: std::collections::BTreeMap<String, (String, Option<notes::AutoStats>)> = Default::default();
+        for past in self.history.iter().flatten() {
+            let three = div3.get(&past.id);
+            for p in past.battle.everyone() {
+                if p.is_self || p.status == "bot" {
+                    continue;
+                }
+                let Some(id) = p.account_id.as_deref().filter(|a| a.parse::<u64>().is_ok_and(|n| n > 0)) else { continue };
+                let entry = seen.entry(id.to_string()).or_insert_with(|| (p.name.clone(), None));
+                if entry.1.is_none() && p.overall.is_some() {
+                    // the newest record first: the first stats seen for him are the latest ones known
+                    let mut stats = auto_stats(p);
+                    stats.in_three = Some(three.is_some_and(|accounts| accounts.contains(&id.parse::<i64>().unwrap_or(0))));
+                    entry.1 = Some(stats);
+                }
+            }
+        }
+        let auto = self.notes.auto_mark;
+        let mut changed = 0usize;
+        self.note("", "", |n, now| {
+            for (account, (name, stats)) in &seen {
+                let Some(stats) = stats else { continue };
+                let want = auto.tags(*stats);
+                let mut person_changed = false;
+                for (rule, tag) in notes::AUTO_TAGS.iter().enumerate() {
+                    if !auto.enabled(rule) {
+                        continue;
+                    }
+                    let has = n.has_tag(account, tag);
+                    if want.contains(tag) {
+                        if !has {
+                            n.make(account, name, tag, now);
+                            person_changed = true;
+                        }
+                    } else if has {
+                        n.toggle(account, name, tag, now);
+                        person_changed = true;
+                    }
+                }
+                if person_changed {
+                    changed += 1;
+                }
+            }
+        });
+        let said = if changed == 0 {
+            crate::lang::t("没有新增的标记！").into_owned()
+        } else {
+            crate::lang::fmt("已从历史对局中重新标记了{}人", &[&changed.to_string()])
+        };
+        self.bl_flash = Some((said, self.now + 2.0));
+        self.bump_scene();
     }
 
     /// The system's one-line box over the chip or the text line just clicked (`input::ask`), on a thread of its own;
@@ -2450,24 +2703,32 @@ impl Radar {
 
     fn lists(&self) -> Lists<'_> {
         let answer = self.recent.as_ref().map(|g| &g.answer);
-        let active_acc = answer.and_then(|a| {
-            let want = self.account.or(a.account);
-            want.and_then(|id| a.accounts.iter().find(|x| x.id == id)).or_else(|| a.accounts.first())
+        let selected = answer.and_then(|a| {
+            let want = self.account.or(a.account)?;
+            a.accounts.iter().find(|x| x.id == want)
         });
-        let account = active_acc.filter(|_| answer.is_some_and(|a| a.accounts.len() > 1));
+        let only = answer.and_then(|a| (a.accounts.len() == 1).then(|| &a.accounts[0]));
+        let account = selected.filter(|_| answer.is_some_and(|a| a.accounts.len() > 1));
+        let accounts_known = answer.is_some_and(|a| !a.accounts.is_empty());
+        let name = selected.or(only).map(|a| a.name.as_str()).filter(|n| !n.is_empty());
         let me = if matches!(self.view.tab, Tab::Stats | Tab::History) {
-            active_acc.map(|a| a.name.as_str()).filter(|n| !n.is_empty())
+            if accounts_known {
+                name // all accounts: the day list stays just the mode name
+            } else {
+                // answers from before accounts were listed: fall back to the battle's own name
+                name.or_else(|| self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).map(|p| p.name.as_str()))
+                    .or_else(|| self.history.as_ref()?.first()?.own().map(|p| p.name.as_str()))
+            }
         } else {
             None
-        }
-        .or_else(|| self.live.battle.as_ref().and_then(|b| b.allies.players.iter().find(|p| p.is_self)).or_else(|| self.history.as_ref()?.first()?.own()).map(|p| p.name.as_str()));
+        };
         let feedback = (self.view.tab == Tab::Help && self.view.help_tab == view::HelpTab::Help).then_some(FeedbackView {
             open: self.feedback_open,
             draft: &self.feedback_draft,
             remaining: self.feedback_remaining,
             status: &self.feedback_status,
         });
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback }
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), me, account, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), bl_open: self.bl_open, bl_error: &self.bl_error, bl_flash: self.bl_flash.as_ref().filter(|(_, until)| *until > self.now).map(|(said, _)| said.as_str()), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback }
     }
 
     fn cycle_account(&mut self) {
@@ -2476,18 +2737,18 @@ impl Radar {
         if accounts.len() <= 1 {
             return;
         }
-        let cur = self.account.or(g.answer.account);
-        let next = match cur.and_then(|id| accounts.iter().position(|a| a.id == id)) {
-            Some(i) => accounts[(i + 1) % accounts.len()].id,
-            None => accounts[0].id,
+        // all accounts -> the newest account -> the others -> all accounts again
+        let next = match self.account.and_then(|id| accounts.iter().position(|a| a.id == id)) {
+            Some(i) => accounts.get(i + 1).map(|a| a.id),
+            None => Some(accounts[0].id),
         };
-        self.account = Some(next);
-        self.chosen_account.store(next, Ordering::Relaxed);
+        self.account = next;
+        self.chosen_account.store(next.unwrap_or(0), Ordering::Relaxed);
         self.refresh_hist_days();
         (self.view.stats.day, self.view.stats.shown, self.view.stats.pick) = (None, None, None);
         (self.view.pane, self.view.list, self.view.stats.rows, self.view.stats.ships) = Default::default();
         self.reset_bar_hint();
-        self.fetch(move |port| Some(get_recent(port, Some(next))));
+        self.fetch(move |port| Some(get_recent(port, next)));
     }
 }
 
@@ -2505,7 +2766,31 @@ fn after_update(had: bool, seen: &str, running: &str) -> Option<&'static str> {
     Some(if seen.is_empty() { "" } else { Box::leak(seen.to_owned().into_boxed_str()) })
 }
 
-/// Where an install was found and when it was last played; `auto` when the server follows it without being told to.
+/// The ships 脏车 counts this battle: every carrier and submarine, and the hybrid ships that can spot with their
+/// aircraft squadrons (`notes::DIRTY_HYBRIDS`; a stand-in ship is judged by the ship it stands in for).
+fn dirty_ship(p: &crate::battle::Player) -> bool {
+    let ship = &p.ship;
+    matches!(ship.kind.as_str(), "AirCarrier" | "Submarine")
+        || notes::DIRTY_HYBRIDS.contains(&ship.id.as_str())
+        || ship.stand_in.as_deref().is_some_and(|id| notes::DIRTY_HYBRIDS.contains(&id))
+}
+
+/// What 自动标记 looks at in a battle's row: the account stats the view carries (None when not read).
+fn auto_stats(p: &crate::battle::Player) -> notes::AutoStats {
+    let ship = dirty_ship(p);
+    p.overall.as_ref().map_or_else(
+        || notes::AutoStats { dirty_ship: ship, ..notes::AutoStats::default() },
+        |o| notes::AutoStats {
+            avg_xp: o.avg_xp,
+            battles: Some(o.battles),
+            win_rate: Some(o.win_rate),
+            div3_battles: o.div3_battles,
+            in_three: None,
+            dirty_ship: ship,
+        },
+    )
+}
+
 fn game_note(g: &Found, now: std::time::SystemTime, auto: bool) -> String {
     let source = match g.source {
         Source::GameCenter => "WG 游戏中心",
@@ -2531,6 +2816,10 @@ impl App for Radar {
     fn tick(&mut self, now: f64, size: (f32, f32), scale: f32) {
         let moved = size != self.view.size || scale != self.view.scale;
         self.now = now;
+        if self.bl_flash.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.bl_flash = None;
+            self.bump_scene();
+        }
         self.open_layout_if_ready();
         (self.view.size, self.view.scale) = (size, scale);
         if moved {
@@ -2670,6 +2959,9 @@ impl App for Radar {
             let s = secs.max(0.016);
             soonest = Some(soonest.map_or(s, |cur| cur.min(s)));
         };
+        if let Some((_, until)) = &self.bl_flash {
+            want(*until - self.now);
+        }
         if self.view.tip.is_none()
             && let Some((_, since)) = self.rest
             && since.is_finite()
@@ -2703,6 +2995,11 @@ impl App for Radar {
                     self.sevens_in();
                     frames.into_iter().for_each(|f| self.live.add(f));
                     self.review_live(true);
+                    // a new battle: the automatic rule reads its roster; who was taken off the list by hand in the
+                    // last battle may be considered again
+                    self.bl_seen.clear();
+                    self.bl_dropped.clear();
+                    self.auto_mark();
                     if self.saved.mini {
                         (self.opened, self.playback) = (None, None);
                     }
@@ -2716,6 +3013,7 @@ impl App for Radar {
                     }
                     self.live.battle = Some(b);
                     self.sevens_in();
+                    self.auto_mark();
                 }
                 News::Joint(starts, j) => {
                     if starts != self.live_starts() {
@@ -2748,13 +3046,25 @@ impl App for Radar {
                         self.marks.alerted = alerted;
                     }
                     self.review_live(news);
+                    // the roster's divisions (三排) come with a frame, after the battle's first data
+                    self.auto_mark();
                 }
                 News::Frame(_, _) => {}
                 News::History(list) => {
                     self.history = Some(list);
+                    self.hist_div3 = None;
                     self.refresh_hist_days();
                     if self.recent.is_some() {
                         self.sync_mode();
+                    }
+                    if self.hist_remark_waiting {
+                        self.fetch_history_div3();
+                    }
+                }
+                News::HistoryDiv3(map) => {
+                    self.hist_div3 = Some(map);
+                    if std::mem::take(&mut self.hist_remark_waiting) {
+                        self.recheck_history();
                     }
                 }
                 // a failed ask keeps what was read before, and says so
@@ -2765,16 +3075,17 @@ impl App for Radar {
                     }
                 }
                 News::Recent(Some(answer)) => {
-                    // Drop a stale in-flight response for another account when the user just switched.
-                    if let (Some(want), Some(got)) = (self.account, answer.account)
-                        && want != got
-                        && answer.accounts.iter().any(|a| a.id == want)
-                    {
-                        continue;
-                    }
-                    if self.account.is_some_and(|want| !answer.accounts.iter().any(|a| a.id == want)) {
-                        self.account = answer.account;
+                    // Drop a stale in-flight response for the previous filter (None = all accounts).
+                    if self.account != answer.account {
+                        if self.account.is_none() || self.account.is_some_and(|want| answer.accounts.iter().any(|a| a.id == want)) {
+                            continue;
+                        }
+                        // The selected account is gone from the records: fall back to all accounts.
+                        self.account = None;
                         self.chosen_account.store(self.account.unwrap_or(0), Ordering::Relaxed);
+                        if answer.account.is_some() {
+                            continue;
+                        }
                     }
                     if let Some((id, m)) = self.opened.as_mut().filter(|o| o.1.brief.is_none()) {
                         m.brief = answer.battles.get(id).cloned();
@@ -2897,12 +3208,14 @@ impl App for Radar {
                             self.reset_bar_hint();
                             self.bump_scene();
                         }
+                    } else if let Typed::Threshold(rule) = what {
+                        self.set_auto_mark_threshold(rule, &typed);
                     } else {
                         self.note(&account, &name, |n, now| match what {
                             Typed::Tag => n.make(&account, &name, &typed, now),
                             Typed::Add(place) => n.add(&account, &name, &typed, &place, now),
                             Typed::Edit(i) => n.edit(&account, &name, i, &typed, now),
-                            Typed::MapTag(_) => unreachable!(),
+                            Typed::MapTag(_) | Typed::Threshold(_) => unreachable!(),
                         });
                     }
                 }

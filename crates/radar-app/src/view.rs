@@ -5,6 +5,7 @@ mod shots;
 #[cfg(test)]
 pub(crate) mod tests;
 mod focus;
+mod automark;
 mod help;
 mod history;
 mod notebook;
@@ -803,6 +804,12 @@ pub enum Hit {
     BookFold(usize),
     BookDropTag(usize),
     BookDropPerson,
+    /// 自动标记 on 小本本: a rule's switch (0 海猴, 1 脏车, 2 大佬); edit a rule's threshold; fold the card; run the
+    /// one-click re-mark over the local battle records.
+    BlRule(usize),
+    BlThreshold(usize),
+    BlFold,
+    BlLocal,
     Contacts,
     WatchList,
     /// A question of 帮助, opened under its row or closed, and its top-level category pill.
@@ -1182,7 +1189,9 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) -> (bool, Ve
         w
     };
     let figs = if v.tab == Tab::Roster { pen.width("界面设置", (13.0, 600, INK)) + 20.0 } else { 0.0 };
-    let acc_reserve = if matches!(v.tab, Tab::Stats | Tab::History) && d.account.is_some() { 80.0 } else { 0.0 };
+    let show_account = matches!(v.tab, Tab::Stats | Tab::History)
+        && (d.account.is_some() || d.recent.is_some_and(|g| g.answer.accounts.len() > 1));
+    let acc_reserve = if show_account { 80.0 } else { 0.0 };
     let min_gap = 12.0;
     // Shrink font smoothly (15 -> 12.5 for right links, 18 -> 13.5 for left tabs) as width narrows.
     let mut tab_sz = 18.0f32;
@@ -1241,13 +1250,16 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View, replay: bool) -> (bool, Ve
     if v.tab == Tab::Roster && figs_here {
         figs_button(pen, left_end + 10.0, top + 7.0, v);
     }
-    if matches!(v.tab, Tab::Stats | Tab::History)
-        && let Some(acc) = d.account
-    {
+    if show_account {
         let hovered = v.hover == Some(Hit::Account);
         let ink = (link_sz, 500, if hovered { INK } else { MUTE });
-        let short = crate::lang::t(recent::region_short(&acc.region));
-        let label = if short.is_empty() { format!("{} ▸", acc.name) } else { format!("{short} · {} ▸", acc.name) };
+        let label = match d.account {
+            Some(acc) => {
+                let short = crate::lang::t(recent::region_short(&acc.region));
+                if short.is_empty() { format!("{} ▸", acc.name) } else { format!("{short} · {} ▸", acc.name) }
+            }
+            None => format!("{} ▸", crate::lang::t("全部账号")),
+        };
         let room = (right_edge - taken - min_gap - x).max(0.0);
         if room > 12.0 {
             let w = pen.cut(&label, x, top + 7.25 + base(22.5, link_sz), room, Align::Left, ink);

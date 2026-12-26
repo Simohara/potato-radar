@@ -499,6 +499,8 @@ pub(super) enum News {
     Joint(u64, JointDisplay),
     Frame(u64, Frame),
     History(Vec<Past>),
+    /// By battle id, who was in a three-player division in that history battle (from `/history/div3`).
+    HistoryDiv3(std::collections::BTreeMap<String, Vec<i64>>),
     Recent(Option<Answer>),
     Curve(String, Vec<(f64, f64)>),
     Pulls(String, Vec<radar_core::live::divisions::PlayerPull>),
@@ -560,6 +562,8 @@ pub enum Typed {
     Add(radar_core::notes::Place),
     Edit(usize),
     MapTag(usize),
+    /// 自动标记: the threshold of rule `usize` (0 海猴, 1 脏车, 2 大佬) typed into its box.
+    Threshold(usize),
 }
 
 /// How many looks at the battle between two asks for /recent while 战绩 or 历史 is on show.

@@ -402,6 +402,31 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("改进", ["Improved", "改善", "改進"]),
     ("修复", ["Fixed", "修正", "修復"]),
     ("注意", ["Note", "注意", "注意"]),
+    ("已开启", ["On", "オン", "已開啟"]),
+    ("已关闭", ["Off", "オフ", "已關閉"]),
+    ("读取本地对局记录中…", ["Reading local battles…", "ローカル対戦記録を読み込み中…", "讀取本地對局記錄中…"]),
+    ("本机 {} 局", ["{} local battles", "ローカル {} 戦", "本機 {} 局"]),
+    ("修改", ["Edit", "変更", "修改"]),
+    ("自动标记", ["Auto-tag", "自動マーク", "自動標記"]),
+    ("已标记 {} 人", ["{} marked", "{} 人をマーク済み", "已標記 {} 人"]),
+    (
+        "读取对局时，按下面的标准自动贴标签，每项可单独开关；「从本地对局记录一键标记」会按已开启的标准重判历史对局里的所有玩家。",
+        [
+            "When a battle is read, the rules below put their tags on automatically; each can be switched on or off. Re-mark local battle records re-judges everyone in the local records with the rules that are on.",
+            "対戦を読み込むと、下の基準で自動的にタグを付けます（各項目を個別にオン・オフ可能）。「ローカル対戦記録を一括で再マーク」は有効な基準で記録内の全プレイヤーを判定し直します。",
+            "讀取對局時，按下面的標準自動貼標籤，每項可單獨開關；「從本地對局記錄一鍵標記」會按已開啟的標準重判歷史對局裡的所有玩家。",
+        ],
+    ),
+    ("平均基础经验低于", ["Average base XP below", "平均基礎経験値が次より低い", "平均基礎經驗低於"]),
+    ("平均基础经验高于", ["Average base XP above", "平均基礎経験値が次より高い", "平均基礎經驗高於"]),
+    ("三排率高于", ["Three-division rate above", "3人小隊率が次より高い", "三排率高於"]),
+    ("%，且驾驶特定船只", ["%, and captaining a special ship", "％以上で、特定の艦艇を操縦", "%，且駕駛特定船隻"]),
+    ("从本地对局记录一键标记", ["Re-mark local battle records", "ローカル対戦記録を一括で再マーク", "從本地對局記錄一鍵標記"]),
+    ("已从历史对局中重新标记了{}人", ["Re-marked {} players from local battle records", "ローカル対戦記録から {} 人を再マークしました", "已從歷史對局中重新標記了{}人"]),
+    ("没有新增的标记！", ["No new marks!", "新しくマークしたプレイヤーはいません！", "沒有新增的標記！"]),
+    ("请输入 0–9999 的数字", ["Enter a number from 0 to 9999", "0〜9999 の数字を入力してください", "請輸入 0–9999 的數字"]),
+    ("请输入 0–100 的百分比", ["Enter a percentage from 0 to 100", "0〜100 のパーセントを入力してください", "請輸入 0–100 的百分比"]),
+    ("全部账号", ["All accounts", "全アカウント", "全部帳號"]),
 ];
 
 static TABLE: LazyLock<Table> = LazyLock::new(|| {

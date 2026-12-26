@@ -16,7 +16,8 @@ pub struct Lists<'a> {
     pub recent: Option<&'a Got>,
     /// The recording player's name, for the day list: /recent does not carry it.
     pub me: Option<&'a str>,
-    /// Active account for the top-bar account switch, set only when more than one account exists.
+    /// The selected account filter; None on the all-accounts view (which still shows the switch when there is more
+    /// than one account).
     pub account: Option<&'a recent::Account>,
     /// The game installs found, for 设置, and which one the server follows.
     pub games: &'a [GameRow],
@@ -51,6 +52,11 @@ pub struct Lists<'a> {
     pub book_open: &'a [Option<String>],
     pub book: Option<&'a (BookSec, u64)>,
     pub drop_tag: Option<&'a str>,
+    /// 自动标记: whether its card is unfolded, why the last threshold typed was not taken, and the result of the
+    /// last one-click re-mark of the local records while it is on show (for two seconds, then back to the count).
+    pub bl_open: bool,
+    pub bl_error: &'a str,
+    pub bl_flash: Option<&'a str>,
     /// Whether the release's first answering line is GitHub itself (line 0).
     pub from_github: bool,
     /// Overrides `crate::update::running()` for offscreen shots and tests.
@@ -191,7 +197,11 @@ fn day_list(pen: &mut Pen, d: &Lists, a: &Answer, summary: &recent::Summary, wee
     let head = (15.0, 500, MUTE);
     let c = top + 16.0;
     let mode_name = crate::lang::t(mode.label());
-    let me = d.me.map_or_else(|| mode_name.clone().into_owned(), |n| format!("{n} · {mode_name}"));
+    let me = if d.account.is_none() && d.recent.is_some_and(|g| g.answer.accounts.len() > 1) {
+        format!("{} · {mode_name}", crate::lang::t("全部账号"))
+    } else {
+        d.me.map_or_else(|| mode_name.clone().into_owned(), |n| format!("{n} · {mode_name}"))
+    };
     pen.cut(&me, col[0].0, c - head.0 * 0.75 + base(head.0 * 1.5, head.0), col[2].1 - col[0].0, Align::Left, head);
     mid(pen, "胜率", col[3].1, c, Align::Right, head);
     mid(pen, "伤害", col[4].1, c, Align::Right, head);

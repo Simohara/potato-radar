@@ -389,6 +389,44 @@ pub fn pulls(log_dir: &Path, id: &str) -> Option<Value> {
     found
 }
 
+/// Accounts that were in a three-player division in one history battle: from its newest logged frame that has a
+/// non-empty `live.divisions`. None when no frame of it has one (very old logs, or a battle without a roster).
+pub fn three_divisions(log_dir: &Path, id: &str) -> Option<Vec<i64>> {
+    let log = read_log_shared(log_dir, id)?;
+    let divisions = lines_back(&log)
+        .filter_map(|mut v| Some(v.get_mut("live")?.get_mut("divisions")?.take()))
+        .find(|d| d.as_array().is_some_and(|a| !a.is_empty()))?;
+    Some(accounts_in_threes(&divisions))
+}
+
+/// All history battles that recorded divisions, by id: each account list has the members of its three-player
+/// divisions. Battles that never recorded a divisions list are left out (they were not in a three-player division
+/// as far as the log can tell).
+pub fn three_divisions_by_battle(log_dir: &Path) -> std::collections::BTreeMap<String, Vec<i64>> {
+    let mut out = std::collections::BTreeMap::new();
+    for id in log_ids(log_dir) {
+        if let Some(accounts) = three_divisions(log_dir, &id) {
+            out.insert(id, accounts);
+        }
+    }
+    out
+}
+
+fn accounts_in_threes(divisions: &Value) -> Vec<i64> {
+    let mut accounts: Vec<i64> = divisions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["accounts"].as_array().is_some_and(|a| a.len() == 3))
+        .filter_map(|d| d["accounts"].as_array())
+        .flatten()
+        .filter_map(Value::as_i64)
+        .collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    accounts
+}
+
 fn players_judged_of(log: &[u8], id: &str, ctx: &due::Ctx, results: &Path, battle: Option<&Value>) -> Option<Value> {
     let mut live = lines_back(log).filter_map(|mut v| Some(v.get_mut("live")?.take())).find(|l| l["players"].as_array().is_some_and(|a| !a.is_empty()))?;
     let settled = live["settled"] == true;
@@ -3415,5 +3453,44 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_player_divisions_keep_only_their_three_member_accounts() {
+        let divisions = json!([
+            { "accounts": [11, 12, 13] },
+            { "accounts": [21, 22] },
+            { "accounts": [31, 32, 33] },
+            { "accounts": [41, 42, 43, 44] },
+            { "accounts": [11, 12, 13] },
+        ]);
+        assert_eq!(accounts_in_threes(&divisions), vec![11, 12, 13, 31, 32, 33]);
+        assert_eq!(accounts_in_threes(&json!([])), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn three_divisions_of_a_battle_come_from_the_newest_frame_with_divisions() {
+        let dir = std::env::temp_dir().join(format!("potato-radar-div3-{}", std::process::id()));
+        let logs = dir.join("live-log");
+        std::fs::create_dir_all(&logs).unwrap();
+        let frame = |divisions: Value| format!("{{\"live\":{{\"divisions\":{divisions}}}}}\n");
+        let id = "20261213_215811";
+        let log = [
+            "{\"battle\":{}}\n".to_string(),
+            frame(json!([])),
+            frame(json!([{ "accounts": [1, 2, 3] }, { "accounts": [4, 5] }, { "accounts": [6, 7, 8] }])),
+            frame(json!([{ "accounts": [1, 2, 3] }, { "accounts": [6, 7, 8] }])),
+            frame(json!([])),
+        ]
+        .concat();
+        std::fs::write(logs.join(format!("{id}.jsonl")), log).unwrap();
+        std::fs::write(logs.join("20261213_215812.jsonl"), format!("{{\"battle\":{{}}}}\n{}", frame(json!([{ "accounts": [9, 10] }])))).unwrap();
+        assert_eq!(three_divisions(&logs, id), Some(vec![1, 2, 3, 6, 7, 8]));
+        assert_eq!(three_divisions(&logs, "20261213_215812"), Some(Vec::new()));
+        assert!(three_divisions(&logs, "20261213_215813").is_none());
+        let all = three_divisions_by_battle(&logs);
+        assert_eq!(all.get(id).map(Vec::as_slice), Some(&[1, 2, 3, 6, 7, 8][..]));
+        assert_eq!(all.get("20261213_215812").map(Vec::as_slice), Some(&[][..]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -3554,10 +3554,10 @@
 "潜水",
 "潛艇"
 ],
-"点一下切换账号。战绩页和历史页只显示当前选中账号的对局，默认是最近打过一局的那个号。": [
-"Click to switch account. Stats and History show only the selected account's battles (defaults to the most recent).",
-"クリックでアカウント切替。戦績と履歴は選択中のアカウントの戦闘のみ表示（既定は直近で戦ったアカウント）。",
-"點一下切換帳號。戰績頁與歷史頁只顯示目前選中帳號的對局，預設為最近打過一場的帳號。"
+"点一下切换账号筛选：全部账号，或其中某一个账号。战绩页和历史页默认按时间顺序合并显示所有账号的对局；选中账号后只显示该账号的对局。": [
+"Click to switch the account filter: all accounts, or one account. Stats and History merge all accounts' battles in time order by default; pick an account to see only its battles.",
+"クリックでアカウントを切替：全アカウント、またはいずれか1つ。戦績と履歴は既定ですべてのアカウントの対戦を時系列でまとめて表示し、アカウントを選ぶとそのアカウントの対戦だけを表示します。",
+"點一下切換帳號篩選：全部帳號，或其中某一個帳號。戰績頁與歷史頁預設依時間順序合併顯示所有帳號的對局；選中帳號後只顯示該帳號的對局。"
 ],
 "点一下把本程序记下的个人数据（近期战绩、每局的记录、个人修正、设置）存成一个压缩包，方便换电脑或备份。能重新拉取的玩家缓存和船表不在里面。": [
 "Packs your personal data (recent stats, battle logs, personal calibration, settings) into a zip for backup or moving PCs. Excludes cache & ship table.",

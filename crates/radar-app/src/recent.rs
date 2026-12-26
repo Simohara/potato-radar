@@ -85,7 +85,9 @@ pub struct Answer {
     pub battles: BTreeMap<String, Brief>,
     pub ships: HashMap<String, ShipInfo>,
     pub portrait: crate::review::Portrait,
+    /// Every account with battles, the newest battle's account first.
     pub accounts: Vec<Account>,
+    /// The account selected as a filter; None shows every account's battles merged in time order.
     pub account: Option<i64>,
     /// Local time, `2026-12-12T04:30:00`.
     pub now: String,

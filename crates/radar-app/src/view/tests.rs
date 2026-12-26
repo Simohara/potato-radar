@@ -2122,6 +2122,31 @@ fn account_switch_is_shown_on_stats_and_history_only_with_multiple_accounts() {
         let p = super::page(&Model::default(), &with_acc, &View { tab, size: (840.0, 440.0), ..view() }, &Flat);
         assert!(!p.hits.iter().any(|h| h.1 == Hit::Account), "{tab:?}");
     }
+    // Several accounts with no account filter: the top bar still offers the cycle, now starting at 全部账号.
+    let mut got_all = answer();
+    got_all.answer.accounts = vec![
+        acc.clone(),
+        recent::Account { id: 676_290_577, region: "EU".into(), name: "gabaleuro".into() },
+    ];
+    got_all.answer.account = None;
+    let all = lists(&got_all, &history);
+    for tab in [Tab::Stats, Tab::History] {
+        let p = super::page(&Model::default(), &all, &View { tab, size: (840.0, 440.0), ..view() }, &Flat);
+        assert!(p.hits.iter().any(|h| h.1 == Hit::Account), "{tab:?}: the switch is there for all accounts too");
+        assert!(texts(&p).iter().any(|t| t.starts_with("全部账号")), "{tab:?}: {:?}", texts(&p));
+        if tab == Tab::Stats {
+            assert!(texts(&p).iter().any(|t| t.starts_with("全部账号 · 随机")), "{:?}", texts(&p));
+        }
+    }
+    // One account alone needs no switch, whether or not it is the (trivial) all-accounts view.
+    let mut got_one = answer();
+    got_one.answer.accounts = vec![acc.clone()];
+    got_one.answer.account = None;
+    let one = lists(&got_one, &history);
+    for tab in [Tab::Stats, Tab::History] {
+        let p = super::page(&Model::default(), &one, &View { tab, size: (840.0, 440.0), ..view() }, &Flat);
+        assert!(!p.hits.iter().any(|h| h.1 == Hit::Account), "{tab:?}: no switch with one account");
+    }
 }
 
 #[test]
@@ -3323,6 +3348,28 @@ fn history_rows_label_modes_and_filter_accounts() {
     let rows_b = history::hist_rows(&d_b);
     let ids_b: Vec<&str> = rows_b.iter().flat_map(|(_, es)| es).map(|e| e.brief.id.as_str()).collect();
     assert_eq!(ids_b, ["20261211_233000", "20261211_230000"]);
+
+    // All accounts (the default): both accounts' battles are merged newest first, and the histories stay complete.
+    let mut got_all = Got { answer: got.answer.clone(), down: got.down };
+    got_all.answer.account = None;
+    got_all.answer.battles = got.answer.battles.clone();
+    got_all.answer.battles.insert("20261211_230000".into(), got_b.answer.battles["20261211_230000"].clone());
+    let d_all = lists(&got_all, &history);
+    let rows_all = history::hist_rows(&d_all);
+    let ids_all: Vec<&str> = rows_all.iter().flat_map(|(_, es)| es).map(|e| e.brief.id.as_str()).collect();
+    assert_eq!(
+        ids_all,
+        [
+            "20261211_233000",
+            "20261211_230000",
+            "20261211_223000",
+            "20261211_220000",
+            "20261211_213000",
+            "20261211_210000",
+            "20261211_200000",
+        ]
+    );
+    assert_eq!(history::mode_segments(&d_all), [(recent::BattleMode::Pvp, 3), (recent::BattleMode::Ranked, 2), (recent::BattleMode::Clan, 1)]);
 
     // Segments and counts per account (pve excluded)
     assert_eq!(
@@ -4965,7 +5012,9 @@ fn notebook_culled_open_drawer_advances_by_scaled_height() {
     assert!(y_settled - y_full > 40.0, "setup: animating drawer must be meaningfully shorter than settled ({y_full} vs {y_settled})");
 
     // Scroll far enough that even the unscaled drawer bottom would lie above vis_top, forcing the culled branch.
-    let scroll_y = 400.0;
+    // (The auto-mark card above the list grows the page: take the scroll from the row itself rather than a fixed y.)
+    let y_row_101 = full.hits.iter().find(|h| h.1 == Hit::Book(0, 101)).expect("row 101 in full view").0.y;
+    let scroll_y = y_row_101 - 380.0;
     let scrolled = super::page(&Model::default(), &d, &View { tab: Tab::Notebook, size: (1060.0, 460.0), pane: down(scroll_y), fx, ..view() }, &Flat);
     assert!(!scrolled.hits.iter().any(|h| h.1 == Hit::Book(0, 110)), "open drawer row 110 should be culled above viewport");
     let y_scrolled = scrolled.hits.iter().find(|h| h.1 == Hit::Book(0, 101)).expect("row 101 visible in scrolled view").0.y;
@@ -5101,4 +5150,133 @@ fn new_win_model_toggle_switches_win_rate_only_and_keeps_d19_damage_estimate() {
         let t_mini = texts(&p_mini);
         assert!(t_mini.contains(&"−24") && t_mini.contains(&want) && !t_mini.contains(&drop), "opening mini ({on}): {t_mini:?}");
     }
+}
+
+#[test]
+fn the_auto_mark_card_has_three_switches_and_editable_thresholds() {
+    use radar_core::notes::{AutoMark, BLACKLIST};
+    let mut notes = radar_core::notes::Notes::default();
+    let v = View { tab: Tab::Notebook, size: (1060.0, 1800.0), ..view() };
+    {
+        let d = Lists { notes: Some(&notes), bl_open: true, ..Lists::default() };
+        let p = super::page(&Model::default(), &d, &v, &Flat);
+        let t = texts(&p);
+        assert!(t.contains(&"自动标记") && t.contains(&"已关闭"), "{t:?}");
+        assert!(t.contains(&"1,000") && t.contains(&"80") && t.contains(&"1,300"), "defaults on show: {t:?}");
+        assert!(t.contains(&"三排率高于") && t.contains(&"%，且驾驶特定船只"), "the shortened dirty standard: {t:?}");
+        assert!(!t.iter().any(|s| s.contains("胜率高于") || s.contains("混合型战舰")), "the long dirty description is gone: {t:?}");
+        let ty = |want: &str| {
+            p.scene.items.iter().find_map(|i| if let Kind::Text { text, y, .. } = &i.kind { (text == want).then_some(*y) } else { None })
+        };
+        let tag_y = ty("海猴").expect("the 海猴 label");
+        assert!(ty("平均基础经验低于").is_some_and(|y| (y - tag_y).abs() < 2.0), "海猴 and its standard share one line");
+        let tag_y = ty("脏车").expect("the 脏车 label");
+        assert!(ty("三排率高于").is_some_and(|y| (y - tag_y).abs() < 2.0), "脏车 and its standard share one line");
+        let tag_y = ty("大佬").expect("the 大佬 label");
+        assert!(ty("平均基础经验高于").is_some_and(|y| (y - tag_y).abs() < 2.0), "大佬 and its standard share one line");
+        let hits: Vec<Hit> = p.hits.iter().map(|(_, h)| *h).collect();
+        for i in 0..3 {
+            assert!(hits.contains(&Hit::BlRule(i)), "switch of rule {i}");
+            assert!(hits.contains(&Hit::BlThreshold(i)), "line of rule {i}");
+        }
+        assert!(hits.contains(&Hit::BlLocal));
+    }
+    notes.auto_mark = AutoMark { monkey: true, boss: true, ..Default::default() };
+    notes.make("11", "Wang", "海猴", 10);
+    notes.make("12", "Li", "大佬", 20);
+    notes.make("13", "Black", BLACKLIST, 30);
+    let d = Lists { notes: Some(&notes), bl_open: true, ..Lists::default() };
+    let p = super::page(&Model::default(), &d, &v, &Flat);
+    let t = texts(&p);
+    assert!(t.contains(&"已开启") && t.contains(&"· 已标记 2 人"), "{t:?}");
+    assert!(t.contains(&"海猴") && t.contains(&"大佬"), "the tag names on the card: {t:?}");
+    // folded: the header remains, the rules do not
+    let p = super::page(&Model::default(), &Lists { notes: Some(&notes), bl_open: false, ..Lists::default() }, &v, &Flat);
+    assert!(texts(&p).contains(&"自动标记") && p.hits.iter().any(|(_, h)| *h == Hit::BlFold));
+    assert!(!p.hits.iter().any(|(_, h)| matches!(h, Hit::BlRule(_) | Hit::BlThreshold(_))));
+}
+
+#[test]
+fn the_auto_mark_card_shows_the_one_click_result_beside_the_count() {
+    use radar_core::notes::BLACKLIST;
+    let mut notes = radar_core::notes::Notes::default();
+    notes.make("11", "Wang", BLACKLIST, 10);
+    let mut b = fixture();
+    b.map = "99_Not_Yet".into();
+    let past = Past { id: "20261213_215811".into(), battle: b, result: None, duration: None, account: None }.settled();
+    let history = [past];
+    let v = View { tab: Tab::Notebook, size: (1060.0, 1800.0), ..view() };
+    let d = Lists { notes: Some(&notes), history: Some(&history), bl_open: true, ..Lists::default() };
+    let p = super::page(&Model::default(), &d, &v, &Flat);
+    let t = texts(&p);
+    assert!(t.contains(&"从本地对局记录一键标记") && t.contains(&"本机 1 局"), "{t:?}");
+    assert!(p.hits.iter().any(|(_, h)| *h == Hit::BlLocal));
+
+    let said = "已从历史对局中重新标记了3人".to_string();
+    let flash = Lists { bl_flash: Some(said.as_str()), ..d };
+    let p = super::page(&Model::default(), &flash, &v, &Flat);
+    let t = texts(&p);
+    assert!(t.contains(&"已从历史对局中重新标记了3人") && t.contains(&"本机 1 局"), "the result sits beside the count, which stays on show: {t:?}");
+    let button = p.hits.iter().find(|(_, h)| *h == Hit::BlLocal).expect("one-click button").0;
+    let result_x = p.scene.items.iter().find_map(|i| match &i.kind {
+        Kind::Text { text, x, .. } if text == "已从历史对局中重新标记了3人" => Some(*x),
+        _ => None,
+    });
+    assert!(result_x.is_some_and(|x| x >= button.right()), "the result is to the right of the button: {result_x:?} {button:?}");
+
+    let said = "没有新增的标记！".to_string();
+    let flash = Lists { bl_flash: Some(said.as_str()), ..d };
+    let p = super::page(&Model::default(), &flash, &v, &Flat);
+    let t = texts(&p);
+    assert!(t.contains(&"没有新增的标记！") && t.contains(&"本机 1 局"), "{t:?}");
+}
+
+#[test]
+fn the_auto_mark_card_speaks_every_language_at_the_narrowest_width() {
+    use radar_core::notes::AutoMark;
+    let mut notes = radar_core::notes::Notes::default();
+    notes.auto_mark = AutoMark { monkey: true, dirty: true, boss: true, ..Default::default() };
+    notes.make("11", "Wang", "海猴", 10);
+    notes.make("12", "Li", "大佬", 20);
+    let mut b = fixture();
+    b.map = "99_Not_Yet".into();
+    let past = Past { id: "20261213_215811".into(), battle: b, result: None, duration: None, account: None }.settled();
+    let history = [past];
+    let d = Lists { notes: Some(&notes), history: Some(&history), bl_open: true, ..Lists::default() };
+    let en_success = {
+        crate::lang::set(Lang::En);
+        crate::lang::fmt("已从历史对局中重新标记了{}人", &["2"])
+    };
+    let en_none = {
+        crate::lang::set(Lang::En);
+        crate::lang::t("没有新增的标记！").into_owned()
+    };
+    for lang in [Lang::Zh, Lang::En, Lang::Ja, Lang::Tw] {
+        for w in [480.0, 1060.0] {
+            let v = View { tab: Tab::Notebook, size: (w, 2200.0), prefs: Prefs { lang, ..view().prefs }, ..view() };
+            let flash = (lang == Lang::En).then(|| if w == 480.0 { en_success.as_str() } else { en_none.as_str() });
+            let d = Lists { bl_flash: flash, ..d };
+            let p = super::page(&Model::default(), &d, &v, &Flat);
+            if lang == Lang::En {
+                let bad: Vec<&str> = texts(&p).into_iter().filter(|t| t.chars().any(|c| c >= '\u{2e80}')).collect();
+                assert!(bad.is_empty(), "English UI still in Chinese at {w}: {bad:?}");
+            }
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn the_roster_uses_the_blacklist_tag_itself_and_puts_it_first_in_the_sticker() {
+    let m = Model { battle: Some(fixture()), ..Default::default() };
+    let p0 = &m.battle.as_ref().unwrap().allies.players[0];
+    let id = p0.account_id.clone().unwrap();
+    let name = p0.name.clone();
+    let mut notes = radar_core::notes::Notes::default();
+    notes.make(&id, &name, "大佬", 10);
+    notes.toggle(&id, &name, "黑名单", 11);
+    let p = super::page(&m, &Lists { notes: Some(&notes), ..Lists::default() }, &View { tab: Tab::Roster, ..view() }, &Flat);
+    let t = texts(&p);
+    assert!(t.contains(&"黑名单+1"), "the tag group's own tag is the mark, shown first: {t:?}");
+    assert!(!t.iter().any(|s| s.contains("已拉黑")), "no separate 已拉黑 mark on the roster");
 }

@@ -1276,13 +1276,15 @@ fn note_of<'a>(notes: Option<&'a Notes>, p: &Player) -> Option<&'a Note> {
     notes?.get(p.account_id.as_deref()?)
 }
 
-/// 小本本's sticker: his first tag (and how many more), or 本本 n for lines alone, on the outer top corner of the tier
+/// 小本本's sticker: his first tag (and how many more) — the 黑名单 tag first when he has it, the mark of that group —
+/// or 本本 n for lines alone, on the outer top corner of the tier
 /// slot, floating over the edge of the row and outside its layout (user, 2026-12-17: "默认挂在等级两侧上浮动，不需要遵循框架").
 /// Its tip has his tags and newest three lines.
 /// shortcut: the tip goes through `lang::t` as every tip does, so outside Chinese a note can lose a phrase to the
 /// table; give `Words` a kind that is drawn as it is if that is seen.
 fn sticker(pen: &mut Pen, n: &Note, slot: Rect, enemy: bool) {
-    let mut text = n.tags.first().map_or_else(|| format!("{} {}", crate::lang::t("本本"), n.lines.len()), |t| notebook::tag_text(t));
+    let first = n.tags.iter().find(|t| *t == radar_core::notes::BLACKLIST).or(n.tags.first());
+    let mut text = first.map_or_else(|| format!("{} {}", crate::lang::t("本本"), n.lines.len()), |t| notebook::tag_text(t));
     if n.tags.len() > 1 {
         text += &format!("+{}", n.tags.len() - 1);
     }

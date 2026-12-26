@@ -588,6 +588,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                     }
                     Some(serde_json::Value::Array(items).to_string())
                 }
+                "/div3" => Some(serde_json::json!(history::three_divisions_by_battle(&logs)).to_string()),
                 one => match one.strip_prefix('/')?.split_once('/')? {
                     (id, "curve") => Some(serde_json::json!(history::curve(&logs, id)?).to_string()),
                     (id, "pulls") => Some(history::pulls(&logs, id)?.to_string()),
@@ -920,8 +921,9 @@ impl Recent {
 
 /// The body of /recent as of `now` (`2026-12-12T04:30:00`, local time): new replays first unless a sync is already
 /// running, then the random summary, per-mode `summaries` (`pvp`, `ranked`, `clan`), battles of all three modes with
-/// their mode and verdict, and the ships in them. Expected values and ships only from disk: no download here. When
-/// `rows` span multiple accounts, `account` selects one (defaulting to the account of the most recent battle).
+/// their mode and verdict, and the ships in them. Expected values and ships only from disk: no download here. Without
+/// `account` every account's rows are returned together (in time order through their ids); `account` selects just
+/// that one account (and legacy rows without an account belong to the newest account).
 fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
     let store = if recent.ready.load(Ordering::Acquire) { recent.store.try_lock().ok() } else { None };
     let syncing = store.is_none();
@@ -961,7 +963,7 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
     let mut accounts: Vec<(i64, String, Option<game::Region>, String)> = by_acc.into_iter().map(|(id, (last, reg, name))| (id, last, reg, name)).collect();
     accounts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let default_id = accounts.first().map(|a| a.0);
-    let selected = account.filter(|id| accounts.iter().any(|a| a.0 == *id)).or(default_id);
+    let selected = account.filter(|id| accounts.iter().any(|a| a.0 == *id));
     let rows: Vec<Row> = match selected {
         Some(sel) => all_rows.into_iter().filter(|r| r.account == Some(sel) || (r.account.is_none() && Some(sel) == default_id)).collect(),
         None => all_rows,
@@ -1562,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_separates_accounts_and_defaults_to_latest() {
+    fn recent_merges_accounts_by_default_and_filters_by_account() {
         let data = std::env::temp_dir().join(format!("potato-radar-multi-acct-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
@@ -1583,15 +1585,24 @@ mod tests {
         store.ready.store(true, Ordering::Release);
 
         let default_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", None);
-        assert_eq!(default_ans["account"], 2_031_646_775);
+        assert_eq!(default_ans["account"], serde_json::Value::Null, "no account filter: all accounts are merged");
         assert_eq!(default_ans["accounts"].as_array().unwrap().len(), 2);
         assert_eq!(default_ans["accounts"][0]["id"], 2_031_646_775);
         assert_eq!(default_ans["accounts"][1]["id"], 676_290_577);
-        assert_eq!(default_ans["battles"].as_object().unwrap().len(), 65);
+        assert_eq!(default_ans["battles"].as_object().unwrap().len(), 67, "2 older EU battles and 65 ASIA battles");
+        assert!(default_ans["battles"].as_object().unwrap().contains_key(&rows[0].id), "EU rows are in the merged answer too");
+        assert!(default_ans["battles"].as_object().unwrap().contains_key(&rows[64].id), "ASIA rows are in the merged answer");
+
+        let asia_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(2_031_646_775));
+        assert_eq!(asia_ans["account"], 2_031_646_775);
+        assert_eq!(asia_ans["battles"].as_object().unwrap().len(), 65);
 
         let eu_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(676_290_577));
         assert_eq!(eu_ans["account"], 676_290_577);
         assert_eq!(eu_ans["battles"].as_object().unwrap().len(), 2);
+        let unknown_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(1));
+        assert_eq!(unknown_ans["account"], serde_json::Value::Null, "an unknown account falls back to all accounts");
+        assert_eq!(unknown_ans["battles"].as_object().unwrap().len(), 67);
         assert_eq!(split_account_query("/recent?account=676290577"), ("/recent", Some(676_290_577)));
         std::fs::remove_dir_all(&data).unwrap();
     }

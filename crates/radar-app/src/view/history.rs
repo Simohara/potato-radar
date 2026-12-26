@@ -19,11 +19,11 @@ fn day_of(date: &str) -> (String, String) {
     (recent::today(&stamp), part(11..16).to_string())
 }
 
-/// Logged battles visible under the currently selected account, keyed by battle id.
+/// Logged battles visible under the current account filter (all accounts when none is selected), keyed by battle id.
 pub(super) fn logged_map<'a>(d: &'a Lists<'a>) -> HashMap<&'a str, &'a Past> {
     let acc_filter = d.recent.and_then(|g| {
         let a = &g.answer;
-        let id = a.account.or_else(|| a.accounts.first().map(|x| x.id))?;
+        let id = a.account?;
         let is_default = a.accounts.first().is_none_or(|x| x.id == id);
         Some((id, is_default))
     });
