@@ -739,12 +739,21 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
     let extra = 16.0 * reason_lines.len() as f32;
     let h = if short { SHORT } else { ROW + extra };
     let cell = Rect::new(c.x, top, c.w, h);
-    if v.hover == Some(Hit::Player(c.enemy, i)) || v.open == Some((c.enemy, i)) {
+    // Under the tier in a two-line row. A single-line row has no stats grid, so use the space after the name.
+    let reach = 2.0 + NAME_BLOCK;
+    let copy = Hit::CopyStats(c.enemy, i);
+    let over_copy = v.hover == Some(copy);
+    let copy_at = if short { (c.w - PULL_W - c.middle() - 24.0).min(reach + 16.0) } else { 6.0 + TIER_W / 2.0 };
+    let (copy_y, copy_h) = if short { (3.0, 20.0) } else if compact_reason { (16.0, 15.0) } else { (23.0, 20.0) };
+    let button = Rect::new(c.place(PULL_W + copy_at) - 13.0, top + copy_y, 26.0, copy_h);
+    if over_copy || v.hover == Some(Hit::Player(c.enemy, i)) || v.open == Some((c.enemy, i)) {
         pen.fill(cell.x, cell.y, cell.w, cell.h, 5.0, HOVER);
     } else if p.is_self {
         pen.fill(cell.x, cell.y, cell.w, cell.h, 6.0, ME);
         pen.item(Kind::Border { rect: cell, radius: 6.0, color: Color { a: 0.45, ..US }, width: 1.5 });
     }
+    // Hit testing takes the first match. A copy must never open the player drawer.
+    pen.hit(button, copy);
     pen.hit(cell, Hit::Player(c.enemy, i));
     let account_first = !c.ranked && v.prefs.shown(c.has_did) == FIGS;
     pen.tip(cell, if account_first { "roster_account" } else { "roster" });
@@ -773,7 +782,6 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
 
     // tier, ship and name one block on the ground of his grade, the tier and the name in its dark (A 主次, user
     // 2026-12-17: "前面需要整体染色"; "色块不加框线"); a sunk player's fades
-    let reach = 2.0 + NAME_BLOCK;
     let ground = ground(m, p);
     let dark = |ink: u32| if dead { SUNK_NAME } else { Color::hex(ink, 1.0) };
     let r = Rect::new(if c.mirror { c.place(reach) } else { c.place(2.0) }, top + 3.0, NAME_BLOCK, h - extra - 6.0);
@@ -790,7 +798,9 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
     }
     let tier = roman(p.ship.tier);
     let tier_ink = ground.map_or((12.0, 600, or_dead(TIER)), |g| (13.0, 700, dark(g.1)));
-    pen.text(tier, c.place(6.0 + TIER_W / 2.0), top + (h - extra - 20.0) / 2.0 + base(20.0, tier_ink.0), Align::Center, tier_ink);
+    let tier_x = c.place(6.0 + TIER_W / 2.0 + if chip.is_some() { 5.0 } else { 0.0 });
+    let tier_y = if compact_reason { top + if note.is_some() { 3.0 } else { 1.0 } } else { y };
+    pen.text(tier, tier_x, tier_y + base(20.0, tier_ink.0), Align::Center, tier_ink);
     if ground.is_some() && !random(m) {
         pen.tip(Rect::new(if c.mirror { c.place(6.0 + TIER_W) } else { c.place(6.0) }, top, TIER_W, h), "pull");
     }
@@ -806,7 +816,8 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
     }
     // the ship and its marks, then the player
     // one line has the figures' room too: the ship, then his name after it
-    let names = reach - (6.0 + TIER_W + 6.0);
+    let from = 6.0 + TIER_W + 6.0;
+    let names = if short { reach.min(copy_at - 15.0) } else { reach } - from;
     let chip_w = |pen: &Pen, t: &str| pen.width(t, (11.0, 600, INK)) + 6.0;
     let ink = (15.0, if p.is_self { 700 } else { 400 }, if dead && ground.is_some() { SUNK_NAME } else { or_dead(INK) });
     // the ship keeps three characters; marks that do not fit beside it go after his name on line two, which is cut
@@ -840,7 +851,6 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
     }
     let room = if short { names * 0.55 } else { names - marked };
     let ship = ellipsis(pen.measure, p.ship_name(pen.zh), room, Style::face(Font::Ui), ink.0, ink.1);
-    let from = 6.0 + TIER_W + 6.0;
     let (ship_y, name_y) = if compact_reason {
         (top + 1. + base(17., 15.), top + 16. + base(14., 13.))
     } else { (one, two) };
@@ -1040,6 +1050,15 @@ fn seat(pen: &mut Pen, m: &Model, v: &View, note: Option<(&Note, Option<&str>)>,
         let at = (c.ends(k % 3) - c.text_room(k % 3) / 2.).clamp(c.grid() + half, right - half);
         pen.text(text, at, top + 31. + base(13., ink_hint.0), Align::Center, ink_hint);
     }
+    let color = if over_copy { LINK } else { ground.map_or(MUTE, |g| dark(g.1)) };
+    if over_copy {
+        pen.fill(button.x, button.y, button.w, button.h, 5.0, WHITE);
+    }
+    let side = if compact_reason { 14.0 } else { 16.0 };
+    let rect = Rect::new(button.x + (button.w - side) / 2.0, button.y + (button.h - side) / 2.0, side, side);
+    pen.item(Kind::Icon { icon: Icon::Copy, rect, color, rotation: 0.0 });
+    pen.next();
+    pen.tip(button, "copy_stats");
     top + h
 }
 

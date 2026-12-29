@@ -8240,6 +8240,34 @@ fn feedback_reply_envelope_modal_and_four_langs() {
 }
 
 #[test]
+fn copy_stats_owns_only_its_button_on_both_teams() {
+    let m = Model { battle: Some(fixture()), ..Default::default() };
+    for width in [480., 720., 840., 1060., 1880.] {
+        for ape in [false, true] {
+            let v = View { tab: Tab::Roster, size: (width, 1600.), prefs: Prefs { ape, ..Default::default() }, ..view() };
+            let p = page(&m, &v);
+            let at = |x, y| p.hits.iter().find(|(r, _)| r.contains(x, y)).map(|h| h.1);
+            let b = m.battle.as_ref().unwrap();
+            let expected = b.allies.players.len() + b.enemies.players.len();
+            assert_eq!(p.hits.iter().filter(|h| matches!(h.1, Hit::CopyStats(..))).count(), expected);
+            for &(row, hit) in &p.hits {
+                let Hit::Player(enemy, i) = hit else { continue };
+                let copy = Hit::CopyStats(enemy, i);
+                let button = p.hits.iter().find(|h| h.1 == copy).unwrap().0;
+                let (x, y) = (button.x + button.w / 2., button.y + button.h / 2.);
+                assert!(row.contains(x, y));
+                assert_eq!(at(x, y), Some(copy));
+                // In a short row the button can straddle the row's midpoint. Both edges must still open the drawer.
+                assert_eq!(at(button.x - 1., y), Some(hit));
+                assert_eq!(at(button.right() + 1., y), Some(hit));
+                assert_eq!(p.tips.iter().rev().find(|t| t.0.contains(x, y)).unwrap().1, "copy_stats");
+                assert!(p.scene.items.iter().any(|item| matches!(item.kind, Kind::Icon { icon: Icon::Copy, rect, .. } if rect.contains(x, y))));
+            }
+        }
+    }
+}
+
+#[test]
 fn roster_layout_button_keeps_its_icon_and_hit_area_in_both_themes() {
     let m = Model { battle: Some(fixture()), ..Default::default() };
     for (dark, normal, hover, ink) in [(false, 0x154b73, 0x1a6795, 0xfafdff), (true, 0x9edcff, 0xbce9ff, 0x102b41)] {

@@ -852,6 +852,11 @@ impl Battle {
     pub fn player(&self, account: i64) -> Option<&Player> {
         self.everyone().find(|p| p.account_id.as_deref() == Some(account.to_string().as_str()))
     }
+    /// A roster hit carries the index in the team, even when divisions are displayed together.
+    pub fn player_at(&self, enemy: bool, row: usize) -> Option<&Player> {
+        let team = if enemy { &self.enemies } else { &self.allies };
+        team.players.get(row)
+    }
     /// The account whose view it is.
     pub fn viewer(&self) -> Option<&str> {
         self.allies.players.iter().find(|p| p.is_self)?.account_id.as_deref()

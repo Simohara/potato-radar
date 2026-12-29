@@ -2121,6 +2121,65 @@ fn review_notebook_section_beyond_128_cannot_be_opened() {
 }
 
 #[test]
+fn copy_stats_does_not_toggle_the_drawer_and_feedback_expires() {
+    // This headless test has no active window. Exercise the failure path without touching the user's clipboard.
+    assert_eq!(dialog::owner(), 0);
+    let (_, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 1500.0);
+    r.live.battle = Some(crate::view::tests::fixture());
+    r.go(Tab::Roster);
+    r.settle();
+    r.press(Hit::CopyStats(false, 0));
+    assert_eq!(r.view.open, None);
+    r.press(Hit::Player(true, 0));
+    r.press(Hit::CopyStats(true, 0));
+    assert_eq!(r.view.open, Some((true, 0)));
+    let (text, until) = r.view.copy_notice.unwrap();
+    assert_eq!(text, "复制失败，请重试");
+    assert!(r.next_wake().is_some());
+    r.tick(until + 0.1, r.view.size, 1.0);
+    assert!(r.view.copy_notice.is_none());
+    r.frame();
+    r.press(Hit::Player(true, 0));
+    assert_eq!(r.view.open, None);
+    let (x, y) = middle(&r, Hit::CopyStats(true, 0));
+    r.right_click(x, y);
+    assert!(r.quick.is_some() && r.view.copy_notice.is_none());
+}
+
+#[test]
+fn copy_stats_cancels_when_the_seat_changes_but_not_when_stats_arrive() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    r.view.size = (1060.0, 900.0);
+    r.live.battle = Some(b.clone());
+    r.go(Tab::Roster);
+    r.settle();
+    let (x, y) = middle(&r, Hit::CopyStats(true, 0));
+    r.pointer(Pointer::Down, x, y);
+    b.enemies.players[0].ship_stats = None;
+    tell.send(News::Update(r.live_starts(), b.clone())).unwrap();
+    r.woken();
+    assert_eq!(r.pressed, Some(Hit::CopyStats(true, 0)));
+    b.enemies.players.swap(0, 1);
+    tell.send(News::Update(r.live_starts(), b.clone())).unwrap();
+    r.woken();
+    assert_eq!(r.pressed, None);
+    r.pointer(Pointer::Up, x, y);
+    assert!(r.view.copy_notice.is_none());
+
+    r.settle();
+    let (x, y) = middle(&r, Hit::CopyStats(false, 0));
+    r.pointer(Pointer::Down, x, y);
+    tell.send(News::Battle(r.live_starts(), b, vec![])).unwrap();
+    r.woken();
+    r.pointer(Pointer::Up, x, y);
+    assert!(r.view.copy_notice.is_none());
+}
+
+#[test]
 fn review2_roster_note_mutation_collapses_note_all() {
     let (_tell, news) = channel();
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());

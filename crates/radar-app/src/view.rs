@@ -106,6 +106,7 @@ pub enum Icon {
     /// The top quarter of the spinner's ring.
     Spin,
     Tick,
+    Copy,
     /// The shackle of a padlock: closed, and swung up out of one side. The body is a `Fill` under it.
     Locked,
     Unlocked,
@@ -155,6 +156,7 @@ impl Look for Style {
         match icon {
             Icon::Spin => "M2.611 2.611A5.5 5.5 0 0 1 10.389 2.611",
             Icon::Tick => "M3.8 10.1L8.1 14.2L16 4.2",
+            Icon::Copy => "M15 7V3H3V16H7M8 8H21V21H8Z",
             Icon::Locked => "M4.6 8V5A3.4 3.4 0 0 1 11.4 5V8",
             Icon::Unlocked => "M4.6 8V4.2A3.4 3.4 0 0 1 11.2 3.1",
             Icon::Chevron => "M6 4L10 8L6 12",
@@ -173,7 +175,7 @@ impl Look for Style {
         let (side, stroke) = match icon {
             Icon::Spin => (13.0, 2.0),
             Icon::Tick => (20.0, 2.8),
-            Icon::Gear | Icon::Moon | Icon::Sun => (24.0, 2.0),
+            Icon::Gear | Icon::Moon | Icon::Sun | Icon::Copy => (24.0, 2.0),
             Icon::Locked | Icon::Unlocked | Icon::Chevron => (16.0, 1.8),
         };
         IconStyle { view_box: (side, side), stroke, filled: false, miter: true }
@@ -914,6 +916,7 @@ pub enum Hit {
     NavTheme,
     /// A player: enemy or not, and the row.
     Player(bool, usize),
+    CopyStats(bool, usize),
     /// The menu of a right click on one (`tags::menu`): the tag offered in this place, put on him or taken off.
     QuickTag(usize),
     Retry,
@@ -1084,6 +1087,8 @@ pub enum Update {
 pub struct View {
     pub tab: Tab,
     pub open: Option<(bool, usize)>,
+    /// Short clipboard feedback and the time to dismiss it, even in an idle window.
+    pub copy_notice: Option<(&'static str, f64)>,
     /// 胜率解读: the page of its details that is open, and what is tracked. Both are of one battle.
     pub why: Option<WhyTab>,
     pub pin: Option<u8>,
@@ -1361,6 +1366,14 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     update::share(&mut pen, v);
     notebook::ask_mod(&mut pen, d, v);
     pen.bubble(v);
+    if let Some((text, _)) = v.copy_notice {
+        pen.section("copy-notice");
+        let ink = (14.0, 600, WHITE);
+        let width = pen.width(text, ink) + 30.0;
+        let x = (pane_left + w) / 2.0;
+        pen.fill(x - width / 2.0, NAV + 4.0, width, 32.0, 8.0, parts::SAY);
+        pen.text(text, x, NAV + 4.0 + base(32.0, ink.0), Align::Center, ink);
+    }
     if v.prefs.dark {
         dark::apply(&mut pen.items[content_start..]);
     }

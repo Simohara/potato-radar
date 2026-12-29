@@ -1,5 +1,6 @@
 //! The window's state: what the server has said, and what the user has done to the page. Drawing is in view.rs.
 mod client;
+mod clipboard;
 mod dialog;
 mod input;
 mod mini_win;
@@ -1247,8 +1248,7 @@ impl Radar {
 
     /// 近7天 and on-demand per-ship division modes of the live battle's opened player; bots have no account.
     fn ask_seven(&mut self, enemy: bool, row: usize) {
-        let team = self.live.battle.as_ref().map(|b| if enemy { &b.enemies } else { &b.allies });
-        let Some(p) = team.and_then(|t| t.players.get(row)) else { return };
+        let Some(p) = self.live.battle.as_ref().and_then(|b| b.player_at(enemy, row)) else { return };
         if p.status == "hidden" { return; }
         let Some(id) = p.account_id.clone() else { return };
         let ship_id = (!p.ship.id.is_empty()).then(|| p.ship.id.clone());
@@ -2283,6 +2283,14 @@ impl Radar {
                 self.open_layout_if_ready();
             }
             Hit::Tab(tab) => self.switch_tab(tab),
+            Hit::CopyStats(enemy, row) => {
+                let m = self.model();
+                crate::battle::streamer(m, self.view.prefs.streamer);
+                crate::lang::set(self.view.prefs.lang);
+                let Some(p) = m.battle.as_ref().and_then(|b| b.player_at(enemy, row)) else { return };
+                let copied = clipboard::write(&clipboard::summary(p, self.view.prefs.zh)).is_ok();
+                self.view.copy_notice = Some((if copied { "已复制" } else { "复制失败，请重试" }, self.now + 1.6));
+            }
             Hit::Player(enemy, row) => {
                 let this = Some((enemy, row));
                 self.view.open = if self.view.open == this { None } else { this };
@@ -3543,6 +3551,10 @@ impl App for Radar {
     fn tick(&mut self, now: f64, size: (f32, f32), scale: f32) {
         let moved = size != self.view.size || scale != self.view.scale;
         self.now = now;
+        if self.view.copy_notice.is_some_and(|(_, until)| now >= until) {
+            self.view.copy_notice = None;
+            self.bump_scene();
+        }
         let fed = *self.fed.get_or_insert(now);
         if !self.live.stalled && self.running() && now - fed >= STALL {
             self.live.stalled = true;
@@ -3721,6 +3733,9 @@ impl App for Radar {
         if let Some(at) = self.dirty_save_at {
             want(at + 0.4 - self.now);
         }
+        if let Some((_, until)) = self.view.copy_notice {
+            want(until - self.now);
+        }
         if let Some(at) = self.fed.filter(|_| self.running() && !self.live.stalled) {
             want(at + STALL - self.now);
         }
@@ -3762,12 +3777,23 @@ impl App for Radar {
                     if self.opened.is_none() {
                         // the battle is what the page is for: a letter or release log left open does not stand over it
                         (self.view.open, self.view.foot) = (None, None);
+                        // A button pressed in the previous lineup must not copy the new occupant of that seat.
+                        self.pressed.take_if(|hit| matches!(hit, Hit::CopyStats(..)));
+                        self.view.copy_notice = None;
                         self.quick = None;
                     }
                 }
                 News::Update(starts, b) => {
                     if starts != self.live_starts() {
                         continue;
+                    }
+                    // A refresh can reorder the team between mouse down and up. Keep a stats-only refresh.
+                    if self.opened.is_none() && let Some(Hit::CopyStats(enemy, row)) = self.pressed {
+                        let old = self.live.battle.as_ref().and_then(|b| b.player_at(enemy, row));
+                        let new = b.player_at(enemy, row);
+                        if !old.zip(new).is_some_and(|(a, b)| a.account_id == b.account_id && a.name == b.name && a.ship.id == b.ship.id) {
+                            self.pressed = None;
+                        }
                     }
                     self.live.battle = Some(b);
                     self.sevens_in();
@@ -4370,14 +4396,14 @@ impl App for Radar {
         }
         self.close_quick();
         self.view.nav_menu = false;
-        if !matches!(hit, Some(Hit::Player(..) | Hit::NavDismiss)) || self.notes.offered().next().is_none() {
+        if !matches!(hit, Some(Hit::Player(..) | Hit::CopyStats(..) | Hit::NavDismiss)) || self.notes.offered().next().is_none() {
             return;
         }
         // past the backdrop of an open menu: on to the next player with one click. A window over the page leaves none
         let player = self.hits.borrow().iter().find_map(|(r, h)| if let Hit::Player(enemy, row) = *h && r.contains(x, y) { Some((enemy, row)) } else { None });
         if let Some((enemy, row)) = player
             && let Some(b) = self.model().battle.as_ref()
-            && let Some(p) = if enemy { &b.enemies } else { &b.allies }.players.get(row)
+            && let Some(p) = b.player_at(enemy, row)
             && let Some(account) = p.account_id.clone()
         {
             self.quick = Some(view::Quick { account, name: p.name.clone(), at: (x, y) });

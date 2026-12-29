@@ -159,6 +159,13 @@ fn han(c: char) -> bool {
 
 /// New headings and 小本本 copy merged into `TABLE` so `assets/lang.json` stays untouched.
 const EXTRA: &[(&str, [&str; 3])] = &[
+    ("复制这名玩家的本船和账号战绩", ["Copy this player's ship and account stats", "このプレイヤーの艦艇とアカウントの戦績をコピー", "複製這名玩家的本艦與帳號戰績"]),
+    ("已复制", ["Copied", "コピーしました", "已複製"]),
+    ("复制失败，请重试", ["Copy failed. Try again.", "コピーに失敗しました。再試行してください。", "複製失敗，請重試"]),
+    ("暂无数据", ["No data", "データなし", "暫無資料"]),
+    ("账号暂无数据", ["Account: No data", "アカウント データなし", "帳號暫無資料"]),
+    ("{}场 胜率{} 场均{}", ["{} battles, WR {}, avg dmg {}", "{}戦 勝率{} 平均ダメージ{}", "{}場 勝率{} 場均{}"]),
+    ("账号{}场 胜率{}", ["Account: {} battles, WR {}", "アカウント{}戦 勝率{}", "帳號{}場 勝率{}"]),
     ("支援有功", ["Key Support", "支援で貢献", "支援有功"]),
     ("战术贡献突出", ["Tactical contribution", "戦術面での貢献", "戰術貢獻突出"]),
     ("对驱逐侦察伤害 {}", ["Spotting damage against destroyers {}", "駆逐艦への観測ダメージ {}", "對驅逐艦的偵察傷害 {}"]),
