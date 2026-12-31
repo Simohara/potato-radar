@@ -270,11 +270,6 @@ impl<const N: usize> Key<N> {
 /// What the user has done to the 战绩 page; it outlives a look at a battle and a change of day.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Stats {
-    pub personal_open: bool,
-    pub personal_days: Option<u8>,
-    pub performance_pr: bool,
-    pub personal_local: bool,
-    pub goal_error: Option<recent::goals::Metric>,
     /// The day picked, None for the 7-day total; `shown` follows it once the old one has faded.
     pub day: Option<Day>,
     pub shown: Option<Day>,
@@ -285,6 +280,11 @@ pub struct Stats {
     pub pick: Option<Id>,
     pub rows: Scroll,
     pub ships: Scroll,
+    pub personal_open: bool,
+    pub personal_days: Option<u8>,
+    pub performance_pr: bool,
+    pub personal_local: bool,
+    pub goal_error: Option<recent::goals::Metric>,
     /// The row a battle was opened from: it lights up on the way back.
     pub flash: Option<Id>,
 }
@@ -928,6 +928,10 @@ pub enum Hit {
     Back,
     /// A row of the day list: a day, or the 7-day total.
     Day(Option<Day>),
+    /// A day's heading in the history: to that day's stats.
+    DayLink(Day),
+    /// A column of the day chart.
+    Pick(Id),
     Personal,
     PersonalSource,
     PersonalGoal(recent::goals::Metric, i16),
@@ -936,10 +940,6 @@ pub enum Hit {
     PersonalPeriod(u8),
     PerformancePr(bool),
     PrFormula,
-    /// A day's heading in the history: to that day's stats.
-    DayLink(Day),
-    /// A column of the day chart.
-    Pick(Id),
     Fold(Table),
     /// A ship table header: sort by it, or back to the default order.
     Sort(Option<By>),

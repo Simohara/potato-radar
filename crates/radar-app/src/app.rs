@@ -2320,6 +2320,18 @@ impl Radar {
                 }
             }
             Hit::Back => self.leave(Go::Back, -1.0),
+            Hit::Day(day) => self.pick_day(day),
+            Hit::DayLink(day) => {
+                let s = &mut self.view.stats;
+                (s.day, s.shown, s.pick) = (Some(day), Some(day), None);
+                self.leave(Go::Tab(Tab::Stats), 1.0);
+            }
+            Hit::Pick(id) => {
+                let s = &mut self.view.stats;
+                s.pick = if s.pick == Some(id) { None } else { Some(id) };
+                self.reset_bar_hint();
+                self.marks.pick = Some(self.now);
+            }
             Hit::Personal => self.view.stats.personal_open ^= true,
             Hit::PersonalDay(_) => {} // Hover selects the column.
             Hit::PersonalPeriod(n) => self.view.stats.personal_days = Some(n),
@@ -2343,18 +2355,6 @@ impl Radar {
                     self.saved.goals.entry(p.key).or_default().change(metric, p.record, delta);
                     self.save();
                 }
-            }
-            Hit::Day(day) => self.pick_day(day),
-            Hit::DayLink(day) => {
-                let s = &mut self.view.stats;
-                (s.day, s.shown, s.pick) = (Some(day), Some(day), None);
-                self.leave(Go::Tab(Tab::Stats), 1.0);
-            }
-            Hit::Pick(id) => {
-                let s = &mut self.view.stats;
-                s.pick = if s.pick == Some(id) { None } else { Some(id) };
-                self.reset_bar_hint();
-                self.marks.pick = Some(self.now);
             }
             Hit::Fold(table) => {
                 let i = usize::from(table == Table::Ships);
@@ -3935,6 +3935,12 @@ impl App for Radar {
                     {
                         self.fetch_history(answer.history_revision);
                     }
+                    if let Some(p) = answer.personal(false).filter(|p| !p.local && p.profile.career_at > 0) {
+                        let point = crate::recent::goals::Snapshot::capture(p.profile.career_at, p.record);
+                        if self.saved.goals.entry(p.key).or_default().observe(point) {
+                            self.save();
+                        }
+                    }
                     if let Some((id, m)) = detail(&mut self.opened, &mut self.replay_return)
                         && let Some(line) = answer.battles.get(self.history.iter().flatten().find(|p| p.id == *id).map_or(id.as_str(), Past::recent_id))
                         && (m.brief.is_none() || (line.support.is_some() && m.brief.as_ref().is_some_and(|b| b.support.is_none())))
@@ -3947,16 +3953,22 @@ impl App for Radar {
                             self.fetch_of(&id, "review", News::Review);
                         }
                     }
-                    if let Some(p) = answer.personal(false).filter(|p| !p.local && p.profile.career_at > 0) {
-                        let point = crate::recent::goals::Snapshot::capture(p.profile.career_at, p.record);
-                        if self.saved.goals.entry(p.key).or_default().observe(point) {
-                            self.save();
-                        }
-                    }
                     self.recent = Some(Got { answer, down: false });
                     self.brief_live();
                     self.refresh_hist_days();
                     self.sync_mode();
+                }
+                News::GoalEdited(key, metric, text) => {
+                    self.noting.store(false, Ordering::Release);
+                    self.pressed = None;
+                    if let Some(p) = self.recent.as_ref().and_then(|g| g.answer.personal(self.view.stats.personal_local))
+                        && p.key == key
+                    {
+                        let valid = self.saved.goals.entry(key).or_default().set_target(metric, p.record, &text);
+                        self.view.stats.goal_error = (!valid).then_some(metric);
+                        if valid { self.save(); }
+                        self.bump_scene();
+                    }
                 }
                 News::Curve(id, curve) => {
                     if let Some(m) = self.opened_as(&id) {
@@ -4103,18 +4115,6 @@ impl App for Radar {
                     self.bump_scene();
                 }
                 News::GameDir(dir) => self.take_game(dir),
-                News::GoalEdited(key, metric, text) => {
-                    self.noting.store(false, Ordering::Release);
-                    self.pressed = None;
-                    if let Some(p) = self.recent.as_ref().and_then(|g| g.answer.personal(self.view.stats.personal_local))
-                        && p.key == key
-                    {
-                        let valid = self.saved.goals.entry(key).or_default().set_target(metric, p.record, &text);
-                        self.view.stats.goal_error = (!valid).then_some(metric);
-                        if valid { self.save(); }
-                        self.bump_scene();
-                    }
-                }
                 News::Noted(account, name, what, typed) => {
                     self.noting.store(false, Ordering::Release);
                     self.pressed = None;

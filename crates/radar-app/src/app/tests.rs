@@ -1622,75 +1622,6 @@ fn account_first_is_for_new_installs_only() {
 }
 
 #[test]
-fn dark_mode_and_custom_roster_survive_each_others_updates() {
-    let layout: Layout = serde_json::from_str(
-        r#"{"ape":false,"group":false,"figs":["Win",null,"Pr"],"figs_live":["Hp"],"mini":["Goal"],"mini_opacity":41}"#,
-    ).unwrap();
-    let mut r = radar(900.0);
-    r.click(Hit::Toggle(Toggle::Dark));
-    r.apply_layout(None, Some(layout));
-    assert!(r.view.prefs.dark);
-    r.click(Hit::Toggle(Toggle::Dark));
-    let p = r.view.prefs;
-    assert!(!p.dark);
-    assert_eq!(p.shown(false), layout.figs);
-    assert_eq!(p.shown(true), layout.figs_live.unwrap());
-    assert_eq!((p.ape, p.group, p.mini, p.mini_opacity), (layout.ape, layout.group, layout.mini, layout.mini_opacity));
-}
-
-#[test]
-fn ape_default_migration_runs_once_and_preserves_custom_layout() {
-    use crate::view::{Band, Fig};
-    // fresh install defaults to 海猴式 with divisions grouped (`ape: true, group: None`, `together() == true`)
-    let fresh = Saved::default();
-    assert!(fresh.ape_default_v1 && fresh.prefs.ape && fresh.prefs.group.is_none() && fresh.prefs.together());
-    let fresh_layout = Layout::default();
-    assert!(fresh_layout.ape && fresh_layout.group.is_none());
-
-    // existing user (`ape_default_v1` absent -> false) with custom layout (`ape: false, group: Some(true)`)
-    let old: Saved = serde_json::from_str(r#"{"prefs": {"personal": true}}"#).unwrap();
-    assert!(!old.ape_default_v1);
-    let mut r = radar(900.0);
-    r.saved = old.upgraded();
-    r.view.prefs.ape = false;
-    r.view.prefs.group = Some(true);
-    r.view.prefs.figs = [Some(Fig::Pr), Some(Fig::Dealt), None, None, None, None];
-    r.view.prefs.figs_live = Some([Some(Fig::Hp), None, None, None, None, None]);
-    r.view.prefs.mini = [Some(Band::Goal), None, None, None, None, None, None];
-    r.migrate_ape_default();
-    assert!(r.saved.ape_default_v1);
-    assert!(r.view.prefs.ape);
-    assert_eq!(r.view.prefs.group, Some(true));
-    assert!(r.view.prefs.together());
-    assert_eq!(r.view.prefs.figs, [Some(Fig::Pr), Some(Fig::Dealt), None, None, None, None]);
-    assert_eq!(r.view.prefs.figs_live, Some([Some(Fig::Hp), None, None, None, None, None]));
-    assert_eq!(r.view.prefs.mini, [Some(Band::Goal), None, None, None, None, None, None]);
-
-    // existing user with `ape: false, group: None` gets `ape: true, group: None, together() == true`
-    let mut r_none = radar(900.0);
-    r_none.saved = serde_json::from_str::<Saved>(r#"{"prefs": {"personal": true}}"#).unwrap().upgraded();
-    r_none.view.prefs.ape = false;
-    r_none.view.prefs.group = None;
-    r_none.migrate_ape_default();
-    assert!(r_none.view.prefs.ape && r_none.view.prefs.group.is_none() && r_none.view.prefs.together());
-
-    // existing user who explicitly unticked grouping (`ape: false, group: Some(false)`) keeps it ungrouped
-    let mut r_apart = radar(900.0);
-    r_apart.saved = serde_json::from_str::<Saved>(r#"{"prefs": {"personal": true}}"#).unwrap().upgraded();
-    r_apart.view.prefs.ape = false;
-    r_apart.view.prefs.group = Some(false);
-    r_apart.migrate_ape_default();
-    assert!(r_apart.view.prefs.ape && r_apart.view.prefs.group == Some(false) && !r_apart.view.prefs.together());
-
-    // user switches back to 自定义 (`ape: false`): subsequent restart keeps it
-    r.view.prefs.ape = false;
-    r.view.prefs.group = Some(true);
-    r.migrate_ape_default();
-    assert!(!r.view.prefs.ape);
-    assert_eq!(r.view.prefs.group, Some(true));
-}
-
-#[test]
 fn personal_goals_load_old_settings_and_preserve_separate_sources() {
     let mut old = serde_json::to_value(Saved::default()).unwrap();
     old.as_object_mut().unwrap().remove("goals");
@@ -1795,6 +1726,75 @@ fn personal_goals_follow_the_visible_account_and_source() {
     r.recent.as_mut().unwrap().answer.account = None;
     r.click(Hit::PersonalGoal(Metric::Win, 10));
     assert_eq!(r.saved.goals.len(), 1);
+}
+
+#[test]
+fn dark_mode_and_custom_roster_survive_each_others_updates() {
+    let layout: Layout = serde_json::from_str(
+        r#"{"ape":false,"group":false,"figs":["Win",null,"Pr"],"figs_live":["Hp"],"mini":["Goal"],"mini_opacity":41}"#,
+    ).unwrap();
+    let mut r = radar(900.0);
+    r.click(Hit::Toggle(Toggle::Dark));
+    r.apply_layout(None, Some(layout));
+    assert!(r.view.prefs.dark);
+    r.click(Hit::Toggle(Toggle::Dark));
+    let p = r.view.prefs;
+    assert!(!p.dark);
+    assert_eq!(p.shown(false), layout.figs);
+    assert_eq!(p.shown(true), layout.figs_live.unwrap());
+    assert_eq!((p.ape, p.group, p.mini, p.mini_opacity), (layout.ape, layout.group, layout.mini, layout.mini_opacity));
+}
+
+#[test]
+fn ape_default_migration_runs_once_and_preserves_custom_layout() {
+    use crate::view::{Band, Fig};
+    // fresh install defaults to 海猴式 with divisions grouped (`ape: true, group: None`, `together() == true`)
+    let fresh = Saved::default();
+    assert!(fresh.ape_default_v1 && fresh.prefs.ape && fresh.prefs.group.is_none() && fresh.prefs.together());
+    let fresh_layout = Layout::default();
+    assert!(fresh_layout.ape && fresh_layout.group.is_none());
+
+    // existing user (`ape_default_v1` absent -> false) with custom layout (`ape: false, group: Some(true)`)
+    let old: Saved = serde_json::from_str(r#"{"prefs": {"personal": true}}"#).unwrap();
+    assert!(!old.ape_default_v1);
+    let mut r = radar(900.0);
+    r.saved = old.upgraded();
+    r.view.prefs.ape = false;
+    r.view.prefs.group = Some(true);
+    r.view.prefs.figs = [Some(Fig::Pr), Some(Fig::Dealt), None, None, None, None];
+    r.view.prefs.figs_live = Some([Some(Fig::Hp), None, None, None, None, None]);
+    r.view.prefs.mini = [Some(Band::Goal), None, None, None, None, None, None];
+    r.migrate_ape_default();
+    assert!(r.saved.ape_default_v1);
+    assert!(r.view.prefs.ape);
+    assert_eq!(r.view.prefs.group, Some(true));
+    assert!(r.view.prefs.together());
+    assert_eq!(r.view.prefs.figs, [Some(Fig::Pr), Some(Fig::Dealt), None, None, None, None]);
+    assert_eq!(r.view.prefs.figs_live, Some([Some(Fig::Hp), None, None, None, None, None]));
+    assert_eq!(r.view.prefs.mini, [Some(Band::Goal), None, None, None, None, None, None]);
+
+    // existing user with `ape: false, group: None` gets `ape: true, group: None, together() == true`
+    let mut r_none = radar(900.0);
+    r_none.saved = serde_json::from_str::<Saved>(r#"{"prefs": {"personal": true}}"#).unwrap().upgraded();
+    r_none.view.prefs.ape = false;
+    r_none.view.prefs.group = None;
+    r_none.migrate_ape_default();
+    assert!(r_none.view.prefs.ape && r_none.view.prefs.group.is_none() && r_none.view.prefs.together());
+
+    // existing user who explicitly unticked grouping (`ape: false, group: Some(false)`) keeps it ungrouped
+    let mut r_apart = radar(900.0);
+    r_apart.saved = serde_json::from_str::<Saved>(r#"{"prefs": {"personal": true}}"#).unwrap().upgraded();
+    r_apart.view.prefs.ape = false;
+    r_apart.view.prefs.group = Some(false);
+    r_apart.migrate_ape_default();
+    assert!(r_apart.view.prefs.ape && r_apart.view.prefs.group == Some(false) && !r_apart.view.prefs.together());
+
+    // user switches back to 自定义 (`ape: false`): subsequent restart keeps it
+    r.view.prefs.ape = false;
+    r.view.prefs.group = Some(true);
+    r.migrate_ape_default();
+    assert!(!r.view.prefs.ape);
+    assert_eq!(r.view.prefs.group, Some(true));
 }
 
 #[test]
