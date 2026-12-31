@@ -3488,6 +3488,138 @@ fn two_accounts(got: &mut Got, of: Option<usize>) {
     got.answer.account = of.map(|i| got.answer.accounts[i].id);
 }
 
+#[test]
+fn personal_panel_hides_identity_in_streamer_mode_and_handles_missing_data() {
+    let (mut got, _) = super::shots::personal_fixture();
+    got.answer.accounts[0].name = "PrivateName".into();
+    let draw = |got: &Got, streamer| {
+        let d = Lists { recent: Some(got), ..Default::default() };
+        let v = View {
+            tab: Tab::Stats, size: (1060., 3000.),
+            prefs: Prefs { streamer, ..Default::default() },
+            stats: Stats { personal_open: true, ..Default::default() }, ..view()
+        };
+        super::page(&Model::default(), &d, &v, &Flat)
+    };
+    assert!(texts(&draw(&got, false)).iter().any(|s| s.contains("PrivateName")));
+    assert!(!texts(&draw(&got, true)).iter().any(|s| s.contains("PrivateName")));
+    got.answer.profile = Some(Default::default());
+    let empty = draw(&got, false);
+    assert!(!empty.hits.iter().any(|(_, h)| matches!(h, Hit::PersonalDay(_) | Hit::PersonalSource)));
+    assert!(!texts(&empty).iter().any(|s| s.contains("NaN") || s.contains("inf%")));
+    got.answer.profile = None;
+    assert!(!draw(&got, false).hits.iter().any(|(_, h)| *h == Hit::Personal));
+}
+
+#[test]
+fn personal_periods_keep_every_chart_point_selectable_across_layouts() {
+    let (got, goals) = super::shots::personal_fixture();
+    let d = Lists { recent: Some(&got), goals: &goals, ..Default::default() };
+    for (lang, _) in Lang::ALL {
+        crate::lang::set(lang);
+        for dark in [false, true] {
+            for (width, scale) in [(480., 1.), (480., 1.25), (720., 0.8), (1060., 1.)] {
+                for n in [1, 7, 14, 30, 90] {
+                    let points = match n {
+                        30 => 5,
+                        90 => 14,
+                        _ => n,
+                    };
+                    let v = View {
+                        tab: Tab::Stats, size: (width, 3000.), scale,
+                        prefs: Prefs { lang, dark, ..Default::default() },
+                        stats: Stats { personal_open: true, personal_days: Some(n), ..Default::default() },
+                        hover: Some(Hit::PersonalDay(points - 1)), ..view()
+                    };
+                    let p = super::page(&Model::default(), &d, &v, &Flat);
+                    let mut days = 0;
+                    let mut right = 0.;
+                    for (rect, hit) in &p.hits {
+                        if let Hit::PersonalDay(i) = hit {
+                            let skipped = matches!(n, 7 | 14) && days >= n - 5;
+                            assert_eq!(*i, days + u8::from(skipped));
+                            assert!(rect.w > 0. && rect.x >= right - 0.001);
+                            right = rect.x + rect.w;
+                            days += 1;
+                        }
+                    }
+                    assert_eq!(days, points - u8::from(matches!(n, 7 | 14)), "width={width} period={n}");
+                    if points != n {
+                        assert!(texts(&p).iter().any(|s| s.contains("12-08–12-11")));
+                    }
+                    assert!(right <= width);
+                    for period in [1, 7, 14, 30, 90] {
+                        assert!(p.hits.iter().any(|(_, hit)| *hit == Hit::PersonalPeriod(period)));
+                    }
+                }
+            }
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn performance_switch_shows_only_the_selected_goal_even_with_overview_closed() {
+    use recent::goals::Metric;
+    let (got, goals) = super::shots::personal_fixture();
+    let d = Lists { recent: Some(&got), goals: &goals, ..Default::default() };
+    for performance_pr in [false, true] {
+        let v = View { tab: Tab::Stats, size: (480., 3000.),
+            stats: Stats { performance_pr, personal_days: Some(30), ..Default::default() }, ..view() };
+        let p = super::page(&Model::default(), &d, &v, &Flat);
+        let labels = texts(&p);
+        assert_eq!(labels.iter().filter(|s| **s == "每周表现").count(), 1);
+        assert!(labels.contains(&"目标线"));
+        assert_eq!(labels.contains(&"PR 目标"), performance_pr);
+        assert_eq!(labels.contains(&"胜率目标（百分点）"), !performance_pr);
+        let controls: Vec<_> = p.hits.iter().filter_map(|(_, hit)| match hit {
+            Hit::PersonalGoal(m, _) => Some(*m), _ => None
+        }).collect();
+        assert_eq!(controls, vec![if performance_pr { Metric::Pr } else { Metric::Win }; 5]);
+        assert_eq!(p.hits.iter().filter(|(_, h)| matches!(h, Hit::PersonalDay(_))).count(), 5);
+    }
+}
+
+#[test]
+fn integrated_performance_keeps_weekly_tips_and_day_navigation() {
+    let mut got = answer();
+    two_accounts(&mut got, Some(0));
+    let day = got.answer.summary.days.keys().last().unwrap().clone();
+    let rooms = recent::Lean { spread: 0.27, net: 0.14, expected: 6.4, wins: 8, sd: 1.8, ..Default::default() };
+    got.answer.summary.periods.get_mut("7d").unwrap().as_mut().unwrap().lean = Some(rooms);
+    let mut profile = radar_core::recent::profile::Profile::default();
+    got.answer.summary.days.get_mut(&day).unwrap().lean = Some(recent::Lean { spread: 0.35, punish: 1., carry: 2., ..Default::default() });
+    profile.days.resize_with(7, Default::default);
+    profile.days[6].0 = day.clone();
+    profile.days[6].1.total.battles = 10;
+    profile.days[6].1.total.wins = 6;
+    got.answer.profile = Some(profile);
+    let d = Lists { recent: Some(&got), ..Default::default() };
+    let draw = |shown| super::page(&Model::default(), &d, &View {
+        tab: Tab::Stats, size: (1060., 3000.), stats: Stats { personal_open: true, shown, day: shown, ..Default::default() }, ..view()
+    }, &Flat);
+    let page = draw(None);
+    let labels = texts(&page);
+    for name in recent::DAILY_LEGEND {
+        assert!(labels.contains(&name), "missing {name}");
+    }
+    for ((label, _), figure) in recent::LEAN_TILES.iter().zip(recent::lean_figures(&rooms)) {
+        assert!(labels.contains(label) && labels.contains(&figure.as_str()), "missing {label} or {figure}");
+    }
+    assert_eq!(page.tips.iter().filter(|(_, key)| *key == "lean_tile").count(), 4);
+    assert!(labels.contains(&"35%"));
+    let personal = page.hits.iter().find(|(_, hit)| *hit == Hit::PersonalDay(6)).unwrap().0;
+    let weekly = page.tips.iter().find(|(_, key)| *key == "daily_win").unwrap().0;
+    assert!(personal.contains(weekly.x + 10., weekly.y + 10.));
+    assert!(texts(&page).contains(&"每日表现"));
+    assert!(!texts(&page).contains(&"每日胜率"));
+    assert!(page.hits.iter().any(|(_, h)| *h == Hit::PerformancePr(true)));
+    assert!(page.tips.iter().any(|(_, k)| *k == "daily_win"));
+    assert!(page.tips.iter().any(|(_, k)| *k == "daily_wo"));
+    assert!(page.hits.iter().filter(|(_, hit)| *hit == Hit::Day(Some(Day::of(&day)))).count() >= 2);
+    assert!(!draw(Some(Day::of(&day))).tips.iter().any(|(_, k)| *k == "daily_win"));
+}
+
 /// The switch between accounts is under the tab bar, not in it (user, 2026-12-25: 上面太拥挤了,换行且让视觉中心对齐一下): on
 /// 历史 beside the title with their middles on one line, on 战绩 the day list's head; none with a single account.
 #[test]

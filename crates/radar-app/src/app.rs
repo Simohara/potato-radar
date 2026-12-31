@@ -59,6 +59,9 @@ fn tab_order(tab: Tab) -> i32 {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Saved {
+    goal_local: bool,
+    goal_pr: bool,
+    goals: std::collections::BTreeMap<String, crate::recent::goals::Goals>,
     #[serde(default = "legacy_prefs")]
     prefs: Prefs,
     /// The install chosen in 设置; None: the one played last.
@@ -120,10 +123,14 @@ fn legacy_prefs() -> Prefs {
 
 impl Default for Saved {
     fn default() -> Self {
-        Self { prefs: Prefs::default(), game: None, mini: false, locked: false, mini_pos: None, mini_width: None, mini_scale: None, width: SIZE.0, height: None, ui_scale: 1.0, hotkey_toggle: None, hotkey_switch: None, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false, seen: String::new(), ape_default_v1: true, sink_band_v1: true }
+        Self { goal_local: false, goal_pr: false, goals: Default::default(), prefs: Prefs::default(), game: None, mini: false, locked: false, mini_pos: None, mini_width: None, mini_scale: None, width: SIZE.0, height: None, ui_scale: 1.0, hotkey_toggle: None, hotkey_switch: None, wide: true, counted: Vec::new(), personal_on: true, mod_purged: false, mod_told: false, seen: String::new(), ape_default_v1: true, sink_band_v1: true }
     }
 }
 impl Saved {
+    fn read(dir: &std::path::Path) -> Option<Self> {
+        kit::platform::read(dir, "ui", |text| serde_json::from_str(text).ok())
+    }
+
     fn mini_width(&self) -> f32 {
         self.mini_width.map_or(MINI.0, clamp_mini_width)
     }
@@ -535,6 +542,8 @@ pub struct Radar {
     asking_modes: std::collections::HashSet<(String, String)>,
     view: View,
     saved: Saved,
+    #[cfg(test)]
+    test_ui_dir: Option<PathBuf>,
     /// The window started the server itself, and restarts it on another install.
     own: bool,
     /// When `layout.json` was last changed as this window knows, and when it was last looked at (`kit::motion`'s clock).
@@ -691,7 +700,7 @@ impl Radar {
             })
         });
         // a first start speaks the system's language; a ui.json from before the setting stays in Chinese
-        let read: Option<Saved> = kit::platform::read(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok());
+        let read = Saved::read(&radar_core::data::dir());
         // a ui.json from before 个人修正 was on by default: ticked now, and said so once
         let told = read.as_ref().is_some_and(|s| !s.personal_on);
         let had = read.is_some();
@@ -1040,6 +1049,8 @@ impl Radar {
 
     fn bare(port: u16, measure: Box<dyn TextMeasure>, news: Receiver<News>, post: Option<(Sender<News>, Waker)>, saved: Saved) -> Self {
         Self {
+            #[cfg(test)]
+            test_ui_dir: None,
             port,
             news,
             post,
@@ -1100,6 +1111,7 @@ impl Radar {
             asking_modes: Default::default(),
             view: View {
                 prefs: saved.prefs,
+                stats: view::Stats { personal_local: saved.goal_local, performance_pr: saved.goal_pr, ..Default::default() },
                 mini_open: saved.mini,
                 size: (saved.width.max(MIN.0), saved.height.unwrap_or(SIZE.1).max(MIN.1)),
                 scale: 1.0,
@@ -1478,8 +1490,11 @@ impl Radar {
     fn save(&mut self) {
         self.saved.prefs = self.view.prefs;
         // a setting that cannot be written is only forgotten
-        if let (Ok(text), true) = (serde_json::to_string(&self.saved), self.post.is_some()) {
-            let _ = kit::platform::write_atomic(&radar_core::data::dir(), "ui", &text);
+        let dir = self.post.is_some().then(radar_core::data::dir);
+        #[cfg(test)]
+        let dir = self.test_ui_dir.clone().or(dir);
+        if let Some(dir) = dir && let Ok(text) = serde_json::to_string(&self.saved) {
+            let _ = kit::platform::write_atomic(&dir, "ui", &text);
         }
     }
 
@@ -1545,7 +1560,7 @@ impl Radar {
     /// 设置 as an imported backup left them on a machine that had none: in use at once, as if read at the start. The
     /// window stays as it is (its width, the mini panel).
     fn adopt_settings(&mut self) {
-        let Some(theirs) = kit::platform::read::<Saved>(&radar_core::data::dir(), "ui", |text| serde_json::from_str(text).ok()) else { return };
+        let Some(theirs) = Saved::read(&radar_core::data::dir()) else { return };
         let (was, used) = (self.view.prefs, self.in_use());
         (self.view.prefs, self.saved.prefs, self.saved.game) = (theirs.prefs, theirs.prefs, theirs.game);
         self.word_games();
@@ -2305,6 +2320,30 @@ impl Radar {
                 }
             }
             Hit::Back => self.leave(Go::Back, -1.0),
+            Hit::Personal => self.view.stats.personal_open ^= true,
+            Hit::PersonalDay(_) => {} // Hover selects the column.
+            Hit::PersonalPeriod(n) => self.view.stats.personal_days = Some(n),
+            Hit::PerformancePr(pr) => {
+                self.view.stats.performance_pr = pr;
+                self.saved.goal_pr = pr;
+                self.view.stats.goal_error = None;
+                self.save();
+            }
+            Hit::PersonalSource => {
+                self.view.stats.personal_local ^= true;
+                self.saved.goal_local = self.view.stats.personal_local;
+                self.view.stats.goal_error = None;
+                self.save();
+            }
+            Hit::EditGoal(metric) => self.edit_goal(metric),
+            Hit::PrFormula => self.open_url("https://wows-numbers.com/personal/rating/"),
+            Hit::PersonalGoal(metric, delta) => {
+                self.view.stats.goal_error = None;
+                if let Some(p) = self.recent.as_ref().and_then(|g| g.answer.personal(self.view.stats.personal_local)) {
+                    self.saved.goals.entry(p.key).or_default().change(metric, p.record, delta);
+                    self.save();
+                }
+            }
             Hit::Day(day) => self.pick_day(day),
             Hit::DayLink(day) => {
                 let s = &mut self.view.stats;
@@ -3193,6 +3232,28 @@ impl Radar {
         });
     }
 
+    fn edit_goal(&mut self, metric: recent::goals::Metric) {
+        let Some((post, waker)) = self.post.clone() else { return };
+        let Some(p) = self.recent.as_ref().and_then(|g| g.answer.personal(self.view.stats.personal_local)) else { return };
+        let Some(mut at) = self.hits.borrow().iter().find(|h| h.1 == Hit::EditGoal(metric)).map(|h| h.0) else { return };
+        if self.noting.swap(true, Ordering::AcqRel) { return; }
+        let key = p.key;
+        let initial = self.saved.goals.get(&key).and_then(|g| g.get(metric)).map(|t| metric.show(t.end)).unwrap_or_default();
+        at.w = at.w.max(126.);
+        self.view.stats.goal_error = None;
+        input::arm_multiline(&self.note_hwnd);
+        let (owner, scale, noting, hwnd) = (dialog::owner(), self.view.scale.max(0.5), self.noting.clone(), self.note_hwnd.clone());
+        std::thread::spawn(move || {
+            if let Some(text) = input::ask(owner, at, scale, &initial, 32, hwnd).filter(|s| *s != initial)
+                && post.send(News::GoalEdited(key, metric, text)).is_ok()
+            {
+                waker.wake();
+            } else {
+                noting.store(false, Ordering::Release);
+            }
+        });
+    }
+
     fn dismiss_note_input(&self) {
         input::dismiss_multiline(&self.note_hwnd);
     }
@@ -3473,7 +3534,8 @@ impl Radar {
             Some(o) => o.0 == *id,
             None => self.ended_id().as_ref() == Some(id),
         });
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, battle_replay_err: battle_replay_err.map_or("", |e| e.1.as_str()), notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
+        let goals = self.recent.as_ref().and_then(|g| g.answer.personal(self.view.stats.personal_local)).and_then(|p| self.saved.goals.get(&p.key)).unwrap_or_default();
+        Lists { goals, history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, battle_replay_err: battle_replay_err.map_or("", |e| e.1.as_str()), notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
     }
 
     fn cycle_account(&mut self) {
@@ -3885,6 +3947,12 @@ impl App for Radar {
                             self.fetch_of(&id, "review", News::Review);
                         }
                     }
+                    if let Some(p) = answer.personal(false).filter(|p| !p.local && p.profile.career_at > 0) {
+                        let point = crate::recent::goals::Snapshot::capture(p.profile.career_at, p.record);
+                        if self.saved.goals.entry(p.key).or_default().observe(point) {
+                            self.save();
+                        }
+                    }
                     self.recent = Some(Got { answer, down: false });
                     self.brief_live();
                     self.refresh_hist_days();
@@ -4035,6 +4103,18 @@ impl App for Radar {
                     self.bump_scene();
                 }
                 News::GameDir(dir) => self.take_game(dir),
+                News::GoalEdited(key, metric, text) => {
+                    self.noting.store(false, Ordering::Release);
+                    self.pressed = None;
+                    if let Some(p) = self.recent.as_ref().and_then(|g| g.answer.personal(self.view.stats.personal_local))
+                        && p.key == key
+                    {
+                        let valid = self.saved.goals.entry(key).or_default().set_target(metric, p.record, &text);
+                        self.view.stats.goal_error = (!valid).then_some(metric);
+                        if valid { self.save(); }
+                        self.bump_scene();
+                    }
+                }
                 News::Noted(account, name, what, typed) => {
                     self.noting.store(false, Ordering::Release);
                     self.pressed = None;

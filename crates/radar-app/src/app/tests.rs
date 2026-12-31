@@ -1691,6 +1691,113 @@ fn ape_default_migration_runs_once_and_preserves_custom_layout() {
 }
 
 #[test]
+fn personal_goals_load_old_settings_and_preserve_separate_sources() {
+    let mut old = serde_json::to_value(Saved::default()).unwrap();
+    old.as_object_mut().unwrap().remove("goals");
+    assert!(serde_json::from_value::<Saved>(old.clone()).unwrap().goals.is_empty());
+    old["goals"] = serde_json::json!({
+        "EU:1:career": {"win":{"start":50.0,"end":51.0}},
+        "EU:1:local": {"pr":{"start":900.0,"end":1000.0}}
+    });
+    let saved: Saved = serde_json::from_value(old).unwrap();
+    let restored: Saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(restored.goals["EU:1:career"].history.is_empty());
+    assert_eq!(restored.goals["EU:1:career"].win.unwrap().end, 51.);
+    assert_eq!(restored.goals["EU:1:local"].pr.unwrap().end, 1000.);
+    assert!(restored.goals["EU:1:local"].win.is_none());
+}
+
+#[test]
+fn personal_goals_survive_disk_restart_and_clear() {
+    use recent::goals::Metric;
+    let dir = note_dir("goal-restart");
+    let mut r = radar(1600.);
+    r.test_ui_dir = Some(dir.clone());
+    let (got, _) = view::shots::personal_fixture();
+    r.recent = Some(got);
+    r.click(Hit::PersonalSource);
+    r.click(Hit::PersonalGoal(Metric::Win, 10));
+    r.click(Hit::PerformancePr(true));
+    r.click(Hit::PersonalGoal(Metric::Pr, 100));
+    let (post, news) = channel();
+    r.news = news;
+    r.frame();
+    assert!(r.at(Hit::EditGoal(Metric::Pr)).is_some());
+    let edit = |key: &str, metric, text: &str| post.send(News::GoalEdited(key.into(), metric, text.into())).unwrap();
+    edit("ASIA:1:local", Metric::Pr, "2400");
+    edit("ASIA:2:local", Metric::Pr, "3000");
+    edit("ASIA:1:career", Metric::Pr, "2600");
+    r.woken();
+    r.frame();
+    assert_eq!(r.lists().goals.pr.unwrap().end, 2400.);
+    edit("ASIA:1:local", Metric::Pr, "2100.5");
+    r.woken();
+    r.frame();
+    assert_eq!(r.view.stats.goal_error, Some(Metric::Pr));
+    assert_eq!(r.lists().goals.pr.unwrap().end, 2400.);
+    r.click(Hit::PerformancePr(false));
+    edit("ASIA:1:local", Metric::Win, "58.25%");
+    r.woken();
+    r.frame();
+    assert!(r.at(Hit::EditGoal(Metric::Win)).is_some());
+    assert_eq!(r.lists().goals.win.unwrap().end, 58.25);
+    r.click(Hit::PerformancePr(true));
+    let before = r.lists().goals.clone();
+    let recent = r.recent.take();
+    drop(r);
+    let saved = Saved::read(&dir).unwrap().upgraded();
+    let mut restored = Radar::bare(0, Box::new(Flat), channel().1, None, saved);
+    restored.test_ui_dir = Some(dir.clone());
+    restored.recent = recent;
+    assert!(restored.view.stats.personal_local && restored.view.stats.performance_pr);
+    assert_eq!(restored.lists().goals.win.unwrap().end, before.win.unwrap().end);
+    assert_eq!(restored.lists().goals.pr.unwrap().end, before.pr.unwrap().end);
+    restored.click(Hit::PersonalGoal(Metric::Pr, 0));
+    let saved = Saved::read(&dir).unwrap();
+    let g = &saved.goals["ASIA:1:local"];
+    assert!(g.pr.is_none() && g.win.is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn personal_goals_follow_the_visible_account_and_source() {
+    use recent::goals::Metric;
+    let mut r = radar(900.0);
+    let a = &mut r.recent.as_mut().unwrap().answer;
+    a.accounts = [1,2].map(|id| recent::Account { id, region: "EU".into(), name: "Test".into() }).to_vec();
+    a.account = Some(1);
+    let mut profile = radar_core::recent::profile::Profile::default();
+    profile.local.total.battles = 100;
+    profile.local.total.wins = 52;
+    profile.career = Some(profile.local);
+    a.profile = Some(profile);
+    r.view.tab = Tab::Stats;
+    r.frame();
+    r.press(Hit::Personal);
+    r.press(Hit::PersonalGoal(Metric::Win, 10));
+    assert_eq!(r.lists().goals.win.unwrap().end, 53.);
+    r.press(Hit::PerformancePr(true));
+    assert!(r.view.stats.performance_pr);
+    r.press(Hit::PerformancePr(false));
+    assert!(!r.view.stats.performance_pr);
+    for n in [1,14,30,90,7] {
+        r.press(Hit::PersonalPeriod(n));
+        assert_eq!(r.view.stats.personal_days, Some(n));
+        assert_eq!(r.lists().goals.win.unwrap().end, 53.);
+    }
+    r.press(Hit::PersonalSource);
+    assert!(r.lists().goals.win.is_none());
+    r.press(Hit::PersonalSource);
+    let saved: Saved = serde_json::from_str(&serde_json::to_string(&r.saved).unwrap()).unwrap();
+    assert_eq!(saved.goals["EU:1:career"].win.unwrap().start, 52.);
+    r.recent.as_mut().unwrap().answer.account = Some(2);
+    assert!(r.lists().goals.win.is_none());
+    r.recent.as_mut().unwrap().answer.account = None;
+    r.click(Hit::PersonalGoal(Metric::Win, 10));
+    assert_eq!(r.saved.goals.len(), 1);
+}
+
+#[test]
 fn clicking_account_switch_cycles_accounts_and_resets_stats_day() {
     let mut r = radar(900.0);
     let got = r.recent.as_mut().unwrap();

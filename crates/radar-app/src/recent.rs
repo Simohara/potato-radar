@@ -2,6 +2,7 @@
 //! number, level and order the page shows, ported from the approved prototype (`mock4.template.html`, the last
 //! `<script>`). Widths are what the prototype's container queries measure: the right pane less its left padding
 //! (window width − 306); heights are the window's. The section titles' tips are in assets/tips.json.
+pub mod goals;
 mod format;
 mod levels;
 mod page;
@@ -81,6 +82,7 @@ impl BattleMode {
 #[serde(default)]
 pub struct Answer {
     pub history_revision: u64,
+    pub profile: Option<radar_core::recent::profile::Profile>,
     pub summary: Summary,
     /// Per-mode summaries keyed by `"pvp"`, `"ranked"`, `"clan"`; omitted by older backends.
     pub summaries: BTreeMap<String, Summary>,

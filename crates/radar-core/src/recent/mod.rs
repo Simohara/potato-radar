@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 pub mod digest;
 pub mod log;
 pub mod portrait;
+pub mod profile;
 pub mod store;
 pub mod summary;
 pub mod verdict;

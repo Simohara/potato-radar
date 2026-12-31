@@ -1,7 +1,7 @@
 //! The window's content as a draw list: a `Model` in, a `Scene` out, no window needed. Every size and colour was ported
 //! from the web UI (removed on 2026-12-15; it is in Git history); where CSS laid text out, the arithmetic is written out here.
 #[cfg(test)]
-mod shots;
+pub(crate) mod shots;
 #[cfg(test)]
 pub(crate) mod tests;
 mod after;
@@ -14,6 +14,7 @@ mod notebook;
 mod parts;
 mod pen;
 mod playback;
+mod personal;
 mod review;
 mod roster;
 mod settings;
@@ -269,6 +270,11 @@ impl<const N: usize> Key<N> {
 /// What the user has done to the 战绩 page; it outlives a look at a battle and a change of day.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Stats {
+    pub personal_open: bool,
+    pub personal_days: Option<u8>,
+    pub performance_pr: bool,
+    pub personal_local: bool,
+    pub goal_error: Option<recent::goals::Metric>,
     /// The day picked, None for the 7-day total; `shown` follows it once the old one has faded.
     pub day: Option<Day>,
     pub shown: Option<Day>,
@@ -922,6 +928,14 @@ pub enum Hit {
     Back,
     /// A row of the day list: a day, or the 7-day total.
     Day(Option<Day>),
+    Personal,
+    PersonalSource,
+    PersonalGoal(recent::goals::Metric, i16),
+    EditGoal(recent::goals::Metric),
+    PersonalDay(u8),
+    PersonalPeriod(u8),
+    PerformancePr(bool),
+    PrFormula,
     /// A day's heading in the history: to that day's stats.
     DayLink(Day),
     /// A column of the day chart.

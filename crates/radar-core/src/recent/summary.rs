@@ -131,7 +131,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// `yyyy-mm-dd` of a day number.
-fn civil(z: i64) -> String {
+pub(super) fn civil(z: i64) -> String {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -234,16 +234,49 @@ fn cell(spread: f64, bias: f64) -> [u8; 2] {
     [row, col]
 }
 
+/// Add the logged battles before computing spread and standard deviation for a period.
+#[derive(Clone, Copy, Default, Debug, Serialize, serde::Deserialize)]
+pub struct Rooms {
+    n: usize,
+    against: f64,
+    for_: f64,
+    expected: f64,
+    wins: usize,
+    variance: f64,
+}
+
+impl Rooms {
+    pub(super) fn add(&mut self, row: &Row) {
+        let Some(p) = row.log.without.filter(|_| !row.draw) else { return };
+        let l = 2.0 * p - 1.0;
+        if l < 0.0 { self.against += l * l } else { self.for_ += l * l }
+        self.n += 1;
+        self.expected += p;
+        self.wins += usize::from(row.win);
+        self.variance += p * (1.0 - p);
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.n += other.n;
+        self.against += other.against;
+        self.for_ += other.for_;
+        self.expected += other.expected;
+        self.wins += other.wins;
+        self.variance += other.variance;
+    }
+
+    pub(super) fn empty(&self) -> bool { self.n == 0 }
+}
+
 pub fn lean(rows: &[&Row]) -> Option<Lean> {
-    let ps: Vec<(f64, bool)> = rows.iter().filter(|b| !b.draw).filter_map(|b| Some((b.log.without?, b.win))).collect();
-    let n = ps.len();
+    let mut rooms = Rooms::default();
+    for row in rows { rooms.add(row); }
+    room_figures(rooms)
+}
+
+pub fn room_figures(Rooms { n, against, for_, expected, wins, variance }: Rooms) -> Option<Lean> {
     if n == 0 {
         return None;
-    }
-    let (mut against, mut for_) = (0.0, 0.0);
-    for &(p, _) in &ps {
-        let l = 2.0 * p - 1.0;
-        if l < 0.0 { against += l * l } else { for_ += l * l }
     }
     let m = n as f64;
     let spread = ((against + for_) / m).sqrt();
@@ -256,9 +289,9 @@ pub fn lean(rows: &[&Row]) -> Option<Lean> {
         bias,
         net: bias * spread,
         cell: (n >= LEAN_MIN).then(|| cell(spread, bias)),
-        expected: ps.iter().map(|p| p.0).sum(),
-        wins: ps.iter().filter(|p| p.1).count(),
-        sd: ps.iter().map(|p| p.0 * (1.0 - p.0)).sum::<f64>().sqrt(),
+        expected,
+        wins,
+        sd: variance.sqrt(),
     })
 }
 

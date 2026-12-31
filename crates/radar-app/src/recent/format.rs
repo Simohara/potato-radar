@@ -55,7 +55,7 @@ fn day_number(s: &str) -> i64 {
     let n = |a: usize, b: usize| s.get(a..b).and_then(|x| x.parse().ok()).unwrap_or(0);
     days_from_civil(n(0, 4), n(5, 7), n(8, 10))
 }
-fn parse_day(s: &str) -> Option<i64> {
+pub(crate) fn parse_day(s: &str) -> Option<i64> {
     let n = |a: usize, b: usize| s.get(a..b)?.parse().ok();
     Some(days_from_civil(n(0, 4)?, n(5, 7)?, n(8, 10)?))
 }

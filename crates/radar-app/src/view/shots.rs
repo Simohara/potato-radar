@@ -102,6 +102,73 @@ fn render_settlement_recovery() {
     shoot(&dir, "recovery-detail", &opened, &d, View { tab: Tab::Focus, from: Tab::History, ..v }, Some(440.0));
 }
 
+pub(crate) fn personal_fixture() -> (Got, recent::goals::Goals) {
+    use recent::goals::{Goals, Target};
+    let mut got = answer();
+    got.answer.account = Some(1);
+    got.answer.accounts = vec![recent::Account { id: 1, region: "ASIA".into(), name: "Player_02".into() }];
+    let record = |n: u64, wins: u64, damage: u64| serde_json::json!({
+        "total": {"battles":n, "wins":wins, "damage":damage*n, "frags":n, "survived":n/3},
+        "xp": 1500*n, "rated": n, "actual":[damage*n,n,wins], "expected":[50000*n,n,n/2]
+    });
+    got.answer.profile = Some(serde_json::from_value(serde_json::json!({
+        "career": record(1000,520,60000), "local": record(80,45,68000),
+        "month": record(50,30,70000), "age_hours": 2,
+        "days": [["2026-12-05",record(5,2,42000)],["2026-12-06",record(6,4,66000)],["2026-12-07",record(0,0,0)],
+            ["2026-12-08",record(3,0,32000)],["2026-12-09",record(8,4,54000)],["2026-12-10",record(5,4,91000)],["2026-12-11",record(6,4,76000)]]
+    })).unwrap());
+    got.answer.summary.days.clear();
+    if let Some(Some(week)) = got.answer.summary.periods.get_mut("7d") {
+        week.lean = Some(recent::Lean { n: 33, spread: 0.31, net: 0.08, expected: 17.2, wins: 18, sd: 2.7, ..Default::default() });
+    }
+    for (i,(date,r)) in got.answer.profile.as_ref().unwrap().days.iter().enumerate() {
+        let Some(win) = r.win() else { continue };
+        let mut card = recent::Card::default();
+        card.total.win = win;
+        card.total.battles = r.total.battles as u32;
+        card.total.wins = r.total.wins as u32;
+        card.lean = Some(recent::Lean { spread: [0.31,0.42,0.,0.18,0.36,0.29,0.45][i], punish: 8.+i as f64, carry: 12., ..Default::default() });
+        got.answer.summary.days.insert(date.clone(),card);
+    }
+    let goals = Goals { win: Some(Target { start: 51.5, end: 52.5 }), pr: Some(Target { start: 1350., end: 1500. }),
+        history: (0..7).map(|i| recent::goals::Snapshot {
+            at: 1796472000 + i as u64 * 86400,
+            win: Some([51.5,51.71,51.71,51.55,51.53,51.89,52.][i]),
+            pr: Some([1350.,1364.,1364.,1354.,1352.,1388.,1403.][i]),
+        }).collect(),
+    };
+    let profile = got.answer.profile.as_mut().unwrap();
+    let mut goals = goals;
+    for i in 1..=83_u64 {
+        let at = 1796472000 - i*86400;
+        let day = serde_json::from_value(record(8, 2+(i*3)%6, 42000+(i*11791)%40000)).unwrap();
+        profile.days.insert(0,(recent::local_date(at),day));
+        goals.history.insert(0,recent::goals::Snapshot { at, win: Some(51.5-i as f64*0.02), pr: Some(1350.-i as f64*2.) });
+    }
+    (got, goals)
+}
+
+#[test]
+#[ignore = "writes personal stats PNGs"]
+fn render_personal_goals() {
+    let (got, goals) = personal_fixture();
+    let d = Lists { recent: Some(&got), goals: &goals, ..Lists::default() };
+    for w in [480., 1060.] {
+        let v = View { tab: Tab::Stats, stats: Stats { personal_open: true, ..Default::default() }, size: (w,800.), scale: 1., ..Default::default() };
+        for dark in [false,true] {
+            let suffix = if dark { "-dark" } else { "" };
+            let v = View { prefs: Prefs { dark, ..v.prefs }, ..v };
+            shoot(&shots_dir(), &format!("personal-{w}{suffix}"), &Model::default(), &d, v, Some(2050.));
+            for n in [1,14,30,90] {
+                let period = View { stats: Stats { personal_days: Some(n), ..v.stats }, ..v };
+                shoot(&shots_dir(), &format!("personal-{n}d-{w}{suffix}"), &Model::default(), &d, period, Some(2050.));
+                let pr = View { stats: Stats { performance_pr: true, ..period.stats }, ..period };
+                shoot(&shots_dir(), &format!("personal-pr-{n}d-{w}{suffix}"), &Model::default(), &d, pr, Some(2050.));
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "writes PNGs; run by hand to compare with the prototype"]
 fn render_the_recent_pages() {
