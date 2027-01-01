@@ -10,9 +10,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Once;
 use std::sync::mpsc::Sender;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PtInRect, ScreenToClient, ValidateRect,
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PtInRect, ScreenToClient,
+    ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -23,6 +24,8 @@ use windows::core::{PCWSTR, w};
 /// OBS's 自动 takes a window whose class has "Chrome" in it by Windows Graphics Capture; any other by BitBlt, which gets
 /// only black from a window without a redirection bitmap. It then finds the window again by its title alone: keep that fixed.
 const CLASS: PCWSTR = w!("PotatoRadarMiniChromeless");
+/// The padlock's invisible hit window, a separate top-level window so it is never click-through.
+const LOCK_CLASS: PCWSTR = w!("PotatoRadarMiniLock");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_THROUGH: usize = 1;
 const TIMER_TOP: usize = 2;
@@ -184,6 +187,8 @@ struct MiniState {
     refresh_text: bool,
     /// Milliseconds between two pictures of what moves on it; 0 = nothing does.
     every: u32,
+    /// The invisible padlock-sized window that takes the padlock's clicks while locked.
+    lock: Option<HWND>,
 }
 
 impl MiniState {
@@ -244,6 +249,7 @@ impl MiniState {
 
 pub(super) struct MiniWin {
     hwnd: HWND,
+    lock: Option<HWND>,
     state: Rc<RefCell<MiniState>>,
 }
 
@@ -274,6 +280,7 @@ impl MiniWin {
         };
         renderer.set_translucent(true);
         renderer.set_ui_scale(global_ui_scale * scale);
+        let lock = create_lock();
 
         let state = Rc::new(RefCell::new(MiniState {
             renderer,
@@ -293,14 +300,18 @@ impl MiniWin {
             tracking: false,
             refresh_text: true,
             every: 0,
+            lock,
         }));
         let raw = Rc::as_ptr(&state) as isize;
         // SAFETY: `MiniWin` keeps `state` alive and clears `GWLP_USERDATA` before drop/destroy.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw);
+            if let Some(lock) = lock {
+                SetWindowLongPtrW(lock, GWLP_USERDATA, raw);
+            }
             let _ = SetTimer(Some(hwnd), TIMER_TOP, 1000, None);
         }
-        Some(Self { hwnd, state })
+        Some(Self { hwnd, lock, state })
     }
 
     pub(super) fn show(&self, locked: bool) {
@@ -404,6 +415,12 @@ impl Drop for MiniWin {
                 let _ = KillTimer(Some(self.hwnd), TIMER_TRIM);
                 let _ = KillTimer(Some(self.hwnd), TIMER_RETRY);
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                if let Some(lock) = self.lock
+                    && IsWindow(Some(lock)).as_bool()
+                {
+                    SetWindowLongPtrW(lock, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(lock);
+                }
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -419,8 +436,124 @@ fn create() -> Option<HWND> {
         REGISTER.call_once(|| {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(mini_wndproc), hInstance: instance, lpszClassName: CLASS, ..Default::default() });
         });
-        // no WS_THICKFRAME: with it Windows 11 rounds the corners, adds a shadow, and snaps it to the screen's edges
-        CreateWindowExW(WINDOW_EX_STYLE(BASE_EX), CLASS, w!("海猴通鉴 小窗"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None).ok()
+        // no WS_THICKFRAME: with it Windows 11 rounds the corners, adds a shadow, and snaps it to the screen's edges.
+        // WS_SYSMENU draws nothing without WS_CAPTION, but Wine's X11 driver only makes a popup managed when it has
+        // it: that is what keeps this window above other applications and lets KWin deliver the padlock's click
+        // while another application has the focus.
+        CreateWindowExW(WINDOW_EX_STYLE(BASE_EX), CLASS, w!("海猴通鉴 小窗"), WINDOW_STYLE(WS_POPUP.0 | WS_SYSMENU.0), 0, 0, 0, 0, None, None, Some(instance), None).ok()
+    }
+}
+
+/// An unshown, nearly invisible window exactly over the padlock. Not `WS_EX_TRANSPARENT`: while the mini window
+/// itself is click-through, a click on the padlock still lands here, even when the game or another application
+/// has the focus.
+fn create_lock() -> Option<HWND> {
+    static REGISTER: Once = Once::new();
+    // SAFETY: the class and the window are made from static strings, with the procedure below.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        REGISTER.call_once(|| {
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(lock_wndproc), hInstance: instance, lpszClassName: LOCK_CLASS, ..Default::default() });
+        });
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0),
+            LOCK_CLASS,
+            w!("海猴通鉴 小窗锁"),
+            WINDOW_STYLE(WS_POPUP.0 | WS_SYSMENU.0),
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()?;
+        // 1/255 opacity: invisible, but a layered window lets clicks through only where alpha is zero.
+        if SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA).is_err() {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        }
+        Some(hwnd)
+    }
+}
+
+extern "system" fn lock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: standard Win32 message handling on our own tiny hit window.
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_NCHITTEST => return LRESULT(HTCLIENT as i32 as isize),
+            WM_PAINT => {
+                let _ = ValidateRect(Some(hwnd), None);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                with_state(hwnd, |s| {
+                    if s.hover != Some(Hit::Lock) {
+                        s.hover = Some(Hit::Lock);
+                        s.emit(MiniEvent::Hover(Some(Hit::Lock)));
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                with_state(hwnd, |s| {
+                    if s.locked {
+                        s.emit(MiniEvent::Click(Hit::Lock));
+                    }
+                });
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+/// Keeps the padlock's hit window over the padlock while the mini window is locked, and hidden otherwise.
+fn sync_lock_overlay(hwnd: HWND, s: &MiniState) {
+    let Some(lock) = s.lock else { return };
+    // SAFETY: queries the cursor and places our own overlay window; both windows outlive the state.
+    unsafe {
+        let visible = IsWindowVisible(lock).as_bool();
+        let target = s
+            .locked
+            .then(|| s.hits.iter().find(|(_, h)| *h == Hit::Lock).map(|(r, _)| *r))
+            .flatten()
+            .map(|rect| {
+                let scale = s.renderer.scale().max(0.25);
+                let mut origin = POINT::default();
+                let _ = ClientToScreen(hwnd, &mut origin);
+                (
+                    origin.x + (rect.x * scale).round() as i32,
+                    origin.y + (rect.y * scale).round() as i32,
+                    ((rect.w * scale).round() as i32).max(1),
+                    ((rect.h * scale).round() as i32).max(1),
+                )
+            });
+        let Some((x, y, w, h)) = target else {
+            if visible {
+                let _ = ShowWindow(lock, SW_HIDE);
+            }
+            return;
+        };
+        let mut cur = RECT::default();
+        let _ = GetWindowRect(lock, &mut cur);
+        if visible && (cur.left, cur.top, cur.right - cur.left, cur.bottom - cur.top) == (x, y, w, h) {
+            return;
+        }
+        let flags = if visible { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
+        let _ = SetWindowPos(lock, Some(HWND_TOPMOST), x, y, w, h, flags);
     }
 }
 
@@ -556,6 +689,7 @@ fn apply_through(hwnd: HWND, locked: bool) {
             if locked && !ans && s.hover.take().is_some() {
                 s.emit(MiniEvent::Hover(None));
             }
+            sync_lock_overlay(hwnd, s);
             (ans, s.renderer.layered())
         })
         .unwrap_or_default();
