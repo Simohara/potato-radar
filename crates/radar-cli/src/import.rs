@@ -256,9 +256,21 @@ fn begin(data: &Path, new: i64, recent: &Recent) -> std::io::Result<i64> {
 
 fn begin_range(data: &Path, new: i64, recent: &Recent, replace: bool) -> std::io::Result<i64> {
     let fresh = radar_core::own::absent(&marker(data));
+    // A rejected range change must not alter the request resumed at next startup.
+    let previous = if replace && !fresh && radar_core::own::file(&marker(data)) {
+        Some(std::fs::read(marker(data))?)
+    } else {
+        None
+    };
     let since = ensure_marker(data, new, replace)?;
     let cutoff = history::format_battle_time(since);
     let bound = cutoff.as_deref().map_or(Ok(()), |c| store::move_unread_earlier(data, c));
+    if bound.is_err() {
+        if let Some(previous) = previous {
+            cache::replace(&marker(data), previous)?;
+            return bound.map(|()| since);
+        }
+    }
     if fresh && bound.is_err() {
         match radar_core::own::remove_file(&marker(data)) {
             // nothing waits: what `recent` held before stands, nothing at all for who never imported
@@ -4079,5 +4091,27 @@ mod tests {
         let own = viewing_relay(&dir, Some(&base), false).unwrap();
         assert_eq!(own.is_ask_only(), cfg!(feature = "msix"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refused_range_cannot_expand_a_waiting_import() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (cfg, bytes) = lesta_folder("refused-expand");
+        let id = days_ago(45);
+        std::fs::write(cfg.replays[0].join(format!("{id}_x.korablireplay")), bytes).unwrap();
+        let (recent, status, _) = started(&cfg);
+        let original = request(&cfg.data, &status, &recent, Some(7)).unwrap();
+        // The old request was left pending. The next explicit request cannot move the bound.
+        let bound = cfg.data.join(store::UNREAD_BEFORE);
+        let lock = std::fs::File::options().read(true).share_mode(0).open(bound).unwrap();
+        let status = Status::default();
+        assert_eq!(request(&cfg.data, &status, &recent, Some(90)), None);
+        assert_eq!(status.last_json(), json!({"refused":true}));
+        drop(lock);
+        assert_eq!(marked(&cfg.data).unwrap(), Some(original));
+        let (reopened, _, _) = started(&cfg);
+        reopened.sync_now(&cfg.replays, &cfg.data.join("live-log"));
+        assert!(ids(&reopened).is_empty());
     }
 }
