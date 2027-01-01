@@ -32,6 +32,19 @@ pub fn cached(cache: &Path) -> Result<ExpectedMap> {
     parse(&std::fs::read_to_string(cache)?)
 }
 
+// Serialize the compare-and-replace step, never the network request.
+static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn timestamp(text: &str) -> Option<f64> {
+    serde_json::from_str::<serde_json::Value>(text).ok()?.get("time")?.as_f64()
+}
+
+fn usable(text: &str) -> Result<ExpectedMap> {
+    let map = parse(text)?;
+    anyhow::ensure!(!map.is_empty(), "期望值数据为空");
+    Ok(map)
+}
+
 /// The table the release's zip carries beside the exe (`from`) into the data folder (`cache`), unless the one there is
 /// as new (by the table's own `time`); `from` is removed unless writing it failed (it is tried again at the next start).
 /// The file taken is dated by that `time`, so `load` still downloads a newer one when it is older than a day. True when
@@ -41,10 +54,11 @@ pub fn adopt(from: &Path, cache: &Path) -> Result<bool> {
         anyhow::bail!("{} 不是普通文件", from.display());
     }
     let text = std::fs::read_to_string(from)?;
-    let time = |t: &str| serde_json::from_str::<serde_json::Value>(t).ok().and_then(|v| v["time"].as_f64());
+    let _guard = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     let parsed = parse(&text);
-    let made = time(&text);
-    if !(parsed.as_ref().is_ok_and(|m| !m.is_empty()) && std::fs::read_to_string(cache).ok().and_then(|t| time(&t)) < made) {
+    let made = timestamp(&text);
+    let current = std::fs::read_to_string(cache).ok().filter(|s| usable(s).is_ok()).and_then(|s| timestamp(&s));
+    if !(parsed.as_ref().is_ok_and(|m| !m.is_empty()) && current < made) {
         // a broken one too: it would only be read and refused again at every start
         crate::own::remove_file(from).ok();
         return parsed.map(|_| false);
@@ -65,22 +79,31 @@ pub fn adopt(from: &Path, cache: &Path) -> Result<bool> {
 pub async fn load(http: &Http, cache: &Path) -> Result<ExpectedMap> {
     let age = std::fs::metadata(cache).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
     if age.is_some_and(|a| a < Duration::from_secs(86_400)) {
-        if let Ok(map) = cached(cache) {
+        if let Some(map) = cached(cache).ok().filter(|map| !map.is_empty()) {
             return Ok(map);
         }
     }
-    match http.json(URL, &[], false).await {
-        Ok(value) => {
-            let text = value.to_string();
-            let map = parse(&text)?;
-            if let Some(dir) = cache.parent() {
-                std::fs::create_dir_all(dir).ok();
-            }
-            crate::cache::replace(cache, text).ok();
-            Ok(map)
+    let downloaded = http.json(URL, &[], false).await.and_then(|value| {
+        let text = value.to_string();
+        let map = usable(&text)?;
+        Ok((value["time"].as_f64(), text, map))
+    });
+    let _guard = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    let local = std::fs::read_to_string(cache).ok().and_then(|s| usable(&s).ok().map(|map| (timestamp(&s), map)));
+    let (made, text, map) = match downloaded {
+        Ok(update) => update,
+        Err(e) => return local.map(|(_, map)| map).ok_or(e).context("下载 wows-numbers 期望值失败且没有缓存"),
+    };
+    if let Some((time, previous)) = local {
+        if time > made {
+            return Ok(previous);
         }
-        Err(e) => cached(cache).map_err(|_| e).context("下载 wows-numbers 期望值失败且没有缓存"),
     }
+    if let Some(dir) = cache.parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    crate::cache::replace(cache, text).ok();
+    Ok(map)
 }
 
 #[cfg(test)]
@@ -112,5 +135,58 @@ mod tests {
         std::fs::write(&from, "not json").unwrap();
         assert!(super::adopt(&from, &cache).is_err() && held() == 3.0 && !from.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    async fn expected_case(tag: &str, reply: Option<serde_json::Value>) -> (Option<f64>, Option<f64>, u32) {
+        let path = std::env::temp_dir().join(format!("expect-{}-{}.json", tag, std::process::id()));
+        let previous = serde_json::json!({"time":200,"data":{"42":{"average_damage_dealt":60000.0,"average_frags":1.0,"win_rate":52.0}}});
+        std::fs::write(&path, previous.to_string()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(90000))
+            .unwrap();
+        let mut http =
+            crate::api::Http::new(crate::api::ApiConfig { spacing: std::time::Duration::ZERO, retry_attempts: 0, ..Default::default() })
+                .unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let h = hits.clone();
+        http.answer = Some(std::sync::Arc::new(move |_| {
+            h.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (std::time::Duration::ZERO, reply.clone())
+        }));
+        let returned = super::load(&http, &path).await.ok().and_then(|m| m.get("42").map(|x| x.damage));
+        let disk = super::cached(&path).ok().and_then(|m| m.get("42").map(|x| x.damage));
+        let _ = super::load(&http, &path).await;
+        let n = hits.load(std::sync::atomic::Ordering::Relaxed);
+        (returned, disk, n)
+    }
+
+    #[tokio::test]
+    async fn expected_control() {
+        let (r, d, _) = expected_case("timeout", None).await;
+        assert_eq!((r, d), (Some(60000.), Some(60000.)));
+        let newer = serde_json::json!({"time":201,"data":{"42":{"average_damage_dealt":70000.0,"average_frags":1.0,"win_rate":52.0}}});
+        assert_eq!(expected_case("new", Some(newer)).await, (Some(70000.), Some(70000.), 1));
+    }
+
+    #[tokio::test]
+    async fn empty_expected_cannot_replace_good_table() {
+        let (r, d, _) = expected_case("empty", Some(serde_json::json!({"time":201,"data":{"42":[]}}))).await;
+        assert_eq!((r, d), (Some(60000.), Some(60000.)));
+    }
+
+    #[tokio::test]
+    async fn expected_missing_data_keeps_fallback() {
+        let (r, d, _) = expected_case("no-data", Some(serde_json::json!({"status":"not_ready"}))).await;
+        assert_eq!((r, d), (Some(60000.), Some(60000.)));
+    }
+
+    #[tokio::test]
+    async fn older_expected_cannot_replace_newer_table() {
+        let older = serde_json::json!({"time":100,"data":{"42":{"average_damage_dealt":30000.0,"average_frags":1.0,"win_rate":50.0}}});
+        let (r, d, _) = expected_case("old", Some(older)).await;
+        assert_eq!((r, d), (Some(60000.), Some(60000.)));
     }
 }
