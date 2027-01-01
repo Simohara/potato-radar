@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 mod ab02;
-pub use ab02::{Fact, Summary};
+pub use ab02::Fact;
 
 /// At most this many pennants a battle, one a player, the rarer award first (user, 2026-12-23: "放宽到 6 面").
 const MOST: usize = 6;
@@ -85,8 +85,10 @@ pub struct Awards {
     /// The settlement may reach the open review before the recorder's /recent row.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub personal_support: bool,
-    /// Independent of the award list. Each item has a corresponding settlement value.
-    pub summary: Option<Summary>,
+    /// The user's own spotting damage; None where the settlement does not tell it, or is of somebody else's replay.
+    pub spotting: Option<f64>,
+    /// What the user did, for the line beside his verdict; empty where `spotting` is None for want of his own row.
+    pub facts: Vec<Fact>,
 }
 
 /// A player's figures.
@@ -502,23 +504,14 @@ pub fn with_expected(log: &[u8], expected: &ExpectedMap) -> Option<Awards> {
     let eligible: Vec<_> = kinds.iter().copied().filter(|k| !matches!(*k, "sail" | "tank" | "miss" | "sudden")
         || (complete && ab02::complete(k, players, kills_checked))).collect();
     let mut given = given(&men, low, &eligible);
-    let summary = (winner == -1 || won.is_some()).then(|| {
-        let reversal = won.filter(|_| complete).map_or(0, |w| ab02::reversal(&frames, &men, w));
-        let facts = recorder.and_then(|id| {
-            if self_bad || self_id.is_some_and(|own| own != id) || won.is_none() {
-                return None;
-            }
-            let me = men.iter().find(|m| m.account == id && m.ally)?;
-            let mut mine = players.iter().filter(|p| p["account_id"].as_i64() == Some(id));
-            let p = mine.next()?;
-            if mine.next().is_some() {
-                return None;
-            }
-            let rank = (complete && players.iter().all(|x| x["raw_exp"].as_f64().is_some_and(|v| v >= 0.0))).then_some(me.team_rank);
-            Some(ab02::facts(p, rank, r["quality"]["interaction_check"]["kills"] != false))
-        }).unwrap_or_default();
-        Summary { won, reversal, facts }
-    });
+    let me = recorder.filter(|id| !self_bad && self_id.is_none_or(|own| own == *id)).and_then(|id| men.iter().find(|m| m.account == id && m.ally));
+    let spotting = me.and_then(|m| m.spotting);
+    let facts = me.and_then(|m| {
+        let mut mine = players.iter().filter(|p| p["account_id"].as_i64() == Some(m.account));
+        let p = mine.next().filter(|_| mine.next().is_none())?;
+        let rank = (complete && players.iter().all(|x| x["raw_exp"].as_f64().is_some_and(|v| v >= 0.0))).then_some(m.team_rank);
+        Some(ab02::facts(p, rank, r["quality"]["interaction_check"]["kills"] != false))
+    }).unwrap_or_default();
     let contributions = support::contributions(&head, &r);
     let personal_support = crate::history::battle_owner(&head["battle"]).0.and_then(|id| contributions.get(&id)).is_some_and(support::Support::notable);
     if !contributions.is_empty() {
@@ -532,7 +525,8 @@ pub fn with_expected(log: &[u8], expected: &ExpectedMap) -> Option<Awards> {
         peak: curve.iter().map(|c| c.1).max_by(f64::total_cmp),
         partial: lesta,
         personal_support,
-        summary,
+        spotting,
+        facts,
     })
 }
 
@@ -815,15 +809,23 @@ mod tests {
     }
 
     #[test]
-    fn ab02_summary_uses_the_recorder_not_the_award_winner() {
+    fn spotting_is_the_recorders_own_and_never_a_guess() {
         let mut h = support_head();
         h["battle"]["allies"]["players"][1]["is_self"] = true.into();
-        let summary = |h: &Value| of(&support_log(h)).unwrap().summary.unwrap();
-        assert_eq!(summary(&h), Summary { won: Some(false), reversal: 0, facts: vec![Fact::Rank(3), Fact::Cap(60.0), Fact::Defend(40.0)] });
+        let spotting = |h: &Value| of(&support_log(h)).unwrap().spotting;
+        let me = h["battle"]["allies"]["players"][1]["account_id"].clone();
+        let me = me.as_i64().or_else(|| me.as_str()?.parse().ok()).unwrap();
+        for (told, want) in [(json!(82_000), Some(82_000.0)), (json!(0), Some(0.0)), (Value::Null, None)] {
+            for p in h.pointer_mut("/research/labels/results/players").unwrap().as_array_mut().unwrap() {
+                p["spotting"] = if p["account_id"].as_i64() == Some(me) { told.clone() } else { json!(5) };
+            }
+            assert_eq!(spotting(&h), want);
+        }
+        let facts = |h: &Value| of(&support_log(h)).unwrap().facts;
+        assert_eq!(facts(&h), [Fact::Rank(3), Fact::Cap(60.0), Fact::Defend(40.0)]);
+        // two seats marked as the user's: nobody's figure is taken for his
         h["battle"]["allies"]["players"][0]["is_self"] = true.into();
-        assert!(summary(&h).facts.is_empty());
-        h["research"]["labels"]["results"]["winner_team"] = (-1).into();
-        assert_eq!(summary(&h), Summary { won: None, reversal: 0, facts: Vec::new() });
+        assert_eq!((spotting(&h), facts(&h)), (None, vec![]));
     }
 
     #[test]

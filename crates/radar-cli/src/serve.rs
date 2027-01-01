@@ -8,7 +8,7 @@ use radar_core::history::{self, Settler};
 use radar_core::recent::store::{self, Progress, Store};
 use radar_core::recent::{summary, Log, Row};
 use radar_core::{arena, expected, fetch, game, live, relay, seen, ships, upload};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +43,7 @@ pub(crate) struct Served {
 }
 
 /// POST /recent7's answer for one account: `{"recent": …, "ship_modes": …}`, or `{"error": …}`.
-/// Accepts either plain `"<id>"` or JSON `{"id": "...", "ship_id": "...", "yuyuko": true}`.
+/// Accepts either plain `"<id>"` or JSON `{"id": "...", "ship_id": "...", "region": "ASIA", "yuyuko": true}`.
 /// Shared cache first; Yuyuko where it has no week of the account, its answer handed back to the cache when it asks
 fn seven_days(
     file: &Path,
@@ -67,12 +67,13 @@ fn seven_days(
     let modes_file = file.with_file_name("ship_modes.json");
     let fetch_modes = || async {
         let sid = ship_id.as_deref()?;
-        let (modes_file, id_owned, sid_owned, vortex_http, rt_inner) = (modes_file.clone(), id.clone(), sid.to_string(), vortex.clone(), rt.clone());
+        let (modes_file, id_owned, sid_owned, vortex_http, rt_inner, cached) = (modes_file.clone(), id.clone(), sid.to_string(), vortex.clone(), rt.clone(), cached.clone());
         tokio::time::timeout(
-            Duration::from_secs(12),
+            // `of_ship`: up to 3 s of the shared cache, 6 of Yuyuko, and Vortex after them
+            Duration::from_secs(20),
             tokio::task::spawn_blocking(move || {
                 radar_core::cache::ship_modes(&modes_file, region, &id_owned, &sid_owned, || {
-                    rt_inner.block_on(fetch::ship_modes_with(&vortex_http, region, &id_owned, &sid_owned))
+                    rt_inner.block_on(one_battle::ship_modes::of_ship(cached.as_deref(), &vortex_http, region, &id_owned, &sid_owned))
                 })
                 .ok()
             }),
@@ -153,6 +154,14 @@ fn seven_days(
         Err(e) => serde_json::json!({ "error": format!("{e:#}"), "ship_modes": ship_modes }),
     }
     .to_string()
+}
+
+/// The server POST /recent7 asks at: the one the body names (a battle of the past may be another server's), the battle on
+/// show's, or else the one the account id belongs to.
+fn seven_region(body: &str, served: Option<game::Region>) -> Option<game::Region> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let id = v["id"].as_str().unwrap_or(body).trim();
+    serde_json::from_value(v["region"].clone()).ok().or(served).or_else(|| game::Region::from_account(id.parse().ok()?))
 }
 
 static LAYOUT_LOCK: Mutex<()> = Mutex::new(());
@@ -503,6 +512,15 @@ fn split_account_query(path: &str) -> (&str, Option<i64>) {
     (base, account)
 }
 
+fn stats_days(path: &str) -> i64 {
+    path.split_once('?')
+        .and_then(|(_, query)| query.split('&').find_map(|kv| kv.strip_prefix("days=")))
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .filter(|d| (1..=summary::MAX_DAYS).contains(d))
+        .unwrap_or(summary::DAYS)
+}
+
 fn write_local_key(data: &Path, key: &str) -> std::io::Result<()> {
     radar_core::cache::replace(&data.join(http::KEY_FILE), key)
 }
@@ -588,16 +606,26 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                     }
                 }
                 let _open = Open(gate);
+                let sync_start = std::time::Instant::now();
                 let already_checked = !radar_core::own::absent(&logs.with_file_name(history::MODES_CHECKED));
                 // held over both: a sync_now of the personal correction's lookups must not take rows the recheck drops
+                let t_lock = std::time::Instant::now();
                 let mut held = store.store.lock().unwrap();
+                let lock_wait_ms = t_lock.elapsed().as_secs_f64() * 1000.0;
                 // once: what an older version kept by the header alone, before the sync reads the stats from it
+                let t_recheck = std::time::Instant::now();
                 let report = history::recheck_modes(&logs, &replays, &table);
+                let recheck_ms = t_recheck.elapsed().as_secs_f64() * 1000.0;
+                let t_sync = std::time::Instant::now();
                 store.sync(&mut held, &replays, &logs);
+                let sync_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
                 drop(held);
+                let t_rec = std::time::Instant::now();
                 store.recovery.sync(&store, &data_dir, &replays, &models_dir.join("defs"), crate::recovery::Scan::Startup);
+                let recovery_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
                 store.ready.store(true, Ordering::Release);
                 // slow (replays decoded again): after the stats lock is let go; marker waits until this finishes too
+                let t_pers = std::time::Instant::now();
                 if !already_checked {
                     let fix = || learn::recheck_personal(&data_dir, &replays, &models_dir, &report.removed, &table);
                     match &learner {
@@ -606,6 +634,11 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                     }
                     history::mark_modes_checked(&logs, &report);
                 }
+                let personal_ms = if already_checked { 0.0 } else { t_pers.elapsed().as_secs_f64() * 1000.0 };
+                let total_ms = sync_start.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "启动同步完成: startup_sync_done lock_wait_ms={lock_wait_ms:.1} recheck_ms={recheck_ms:.1} sync_ms={sync_ms:.1} recovery_ms={recovery_ms:.1} personal_ms={personal_ms:.1} total_ms={total_ms:.1} already_checked={already_checked}"
+                );
             });
         }
         let (import_data, learns, held_by) = (data.to_path_buf(), learner.clone(), store.clone());
@@ -661,7 +694,6 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 return Some(Box::new(move || save_layout_if_match(&dir, &text, expected.as_deref())));
             }
             let import = match path {
-                // the body is the account id; the server is the battle's, or else the one its id belongs to
                 "/recent7" => {
                     let (file, body, cached, expected, vortex, rt) = (
                         seven_file.clone(),
@@ -671,12 +703,7 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                         vortex_http.clone(),
                         serve_rt.clone(),
                     );
-                    let id = if body.trim().starts_with('{') {
-                        serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).unwrap_or_default()
-                    } else {
-                        body.trim().to_string()
-                    };
-                    let region = served.lock().unwrap().region.or_else(|| game::Region::from_account(id.trim().parse().ok()?))?;
+                    let region = seven_region(&body, served.lock().unwrap().region)?;
                     return Some(Box::new(move || seven_days(&file, region, &body, cached, &expected, &vortex, &rt)));
                 }
                 // 胜率解读 off, on, or on with its details open: from the next line on, the battle goes on as it is
@@ -711,12 +738,14 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
         };
         // read from disk on every call: the past battles with their results, or one battle's win-rate curve or players
         let history = move |path: &str| {
+            let query = RecentQuery::new;
             let (base, account) = split_account_query(path);
             if base == http::LAYOUT {
                 return std::fs::read_to_string(data.join("layout.json")).ok();
             }
+            let query = |now, account| RecentQuery { days: stats_days(path), ..query(now, account) };
             if base == "/recent" {
-                return Some(recent(&store, &importing, &replays, &data, &local_now(), account).to_string());
+                return recent_json(&store, &importing, &replays, &data, query(&local_now(), account)).ok();
             }
             // how far the POST of the same name is, in percent
             if base == "/replay-view" {
@@ -901,8 +930,15 @@ pub(crate) async fn serve(game_dir: &Path, forced_region: Option<game::Region>, 
                 if last.as_ref() == Some(&stamp) { continue; }
                 let (cfg, recent) = (watch.clone(), recent.clone());
                 if tokio::task::spawn_blocking(move || {
+                    let t_all = std::time::Instant::now();
+                    let t_sync = std::time::Instant::now();
                     recent.sync_now(&cfg.replays,&cfg.data.join("live-log"));
+                    let sync_ms = t_sync.elapsed().as_secs_f64() * 1000.0;
+                    let t_rec = std::time::Instant::now();
                     recent.recovery.sync(&recent,&cfg.data,&cfg.replays,&cfg.models.join("defs"), crate::recovery::Scan::Login);
+                    let recovery_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
+                    let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!("登录巡检完成: login_scan_done sync_ms={sync_ms:.1} recovery_ms={recovery_ms:.1} total_ms={total_ms:.1}");
                 }).await.is_ok() { last = Some(stamp); }
             }
         });
@@ -1027,6 +1063,35 @@ fn tick_refresh(
     refresher.tick(relay, cfg);
 }
 
+// Keep only references in the sorted index. Each brief can be dropped as soon as it
+// has been written, even if the account has thousands of battles.
+struct RecentBattle<'a> {
+    row: &'a Row,
+    verdict: &'static str,
+    expected: &'a expected::ExpectedMap,
+}
+
+impl serde::Serialize for RecentBattle<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Entry {
+            #[serde(flatten)]
+            brief: summary::Brief,
+            // In period cards Brief omits the default mode. The battle index always includes it.
+            #[serde(rename = "mode", skip_serializing_if = "Option::is_none")]
+            pvp_mode: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mistakes: Option<radar_core::recent::Mistakes>,
+        }
+        Entry {
+            brief: summary::brief(self.row, self.verdict, self.expected),
+            pvp_mode: (self.row.mode == "pvp").then_some("pvp"),
+            mistakes: self.row.log.mistakes.filter(|_| self.row.mode == "clan"),
+        }
+        .serialize(serializer)
+    }
+}
+
 /// `recent.jsonl`, and a copy of its rows that a request reads without waiting for a sync: the HTTP loop serves one
 /// connection at a time, so /battle and /live would hang behind it.
 pub(crate) struct Recent {
@@ -1118,12 +1183,47 @@ impl Recent {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RecentQuery<'a> {
+    now: &'a str,
+    account: Option<i64>,
+    days: i64,
+}
+
+impl<'a> RecentQuery<'a> {
+    fn new(now: &'a str, account: Option<i64>) -> Self {
+        Self { now, account, days: summary::DAYS }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct RecentReply<'a, B> {
+    profile: Option<radar_core::recent::profile::Profile>,
+    history_revision: u64,
+    summary: &'a summary::Summary,
+    summaries: BTreeMap<&'static str, &'a summary::Summary>,
+    battles: B,
+    ships: serde_json::Map<String, serde_json::Value>,
+    portrait: radar_core::recent::portrait::Portrait,
+    accounts: Vec<serde_json::Value>,
+    account: Option<i64>,
+    now: &'a str,
+    syncing: bool,
+    sync: Option<serde_json::Value>,
+    import: serde_json::Value,
+    import_last: serde_json::Value,
+    unread_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats_days: Option<i64>,
+}
+
 /// The body of /recent as of `now` (`2026-12-12T04:30:00`, local time): new replays first unless a sync is already
 /// running, then the random summary, per-mode `summaries` (`pvp`, `ranked`, `clan`), battles of all three modes with
 /// their mode and verdict, and the ships in them. Expected values and ships only from disk: no download here. Of the
 /// account last played; `account` asks for another one, or for `ALL` together (in time order through their ids). Legacy
 /// rows without an account belong to the one last played.
-fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
+fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, query: RecentQuery<'_>) -> serde_json::Result<String> {
+    let RecentQuery { now, account, days } = query;
     let store = if recent.ready.load(Ordering::Acquire) { recent.store.try_lock().ok() } else { None };
     let syncing = store.is_none();
     if let Some(mut store) = store {
@@ -1167,58 +1267,53 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
     let mut accounts: Vec<(i64, String, Option<game::Region>, String)> = by_acc.into_iter().map(|(id, (last, reg, name))| (id, last, reg, name)).collect();
     accounts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let default_id = accounts.first().map(|a| a.0);
+    let summarize = summary::summary_of;
     let selected = if account == Some(ALL) { None } else { account.filter(|id| accounts.iter().any(|a| a.0 == *id)).or(default_id) };
+    let summarize = |rows: &[Row], now: &str, expected: &expected::ExpectedMap, mode: &str| {
+        if days == summary::DAYS { summarize(rows, now, expected, mode) }
+        else { summary::summary_for_days(rows, now, expected, mode, days) }
+    };
     let rows: Vec<Row> = match selected {
         Some(sel) => all_rows.into_iter().filter(|r| r.account == Some(sel) || (r.account.is_none() && Some(sel) == default_id)).collect(),
         None => all_rows,
     };
     let expected = expected::cached(&data.join("expected.json")).unwrap_or_default();
-    let summary = summary::summary(&rows, now, &expected);
-    let mut summaries = serde_json::Map::new();
+    let summary = summarize(&rows, now, &expected, "pvp");
+    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summarize(&rows, now, &expected, "ranked"));
+    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summarize(&rows, now, &expected, "clan"));
+
+    // Index every mode for history, even when the current summary has no battles.
+    let mut summaries = BTreeMap::new();
     let mut verdicts: HashMap<&str, &'static str> = HashMap::new();
-    if rows.iter().any(|r| r.mode == "pvp") {
-        for (id, &v) in &summary.verdicts {
-            verdicts.insert(id.as_str(), v);
+    let pvp = rows.iter().any(|r| r.mode == "pvp").then_some(&summary);
+    for (mode, card) in [("pvp", pvp), ("ranked", ranked.as_ref()), ("clan", clan.as_ref())] {
+        if let Some(card) = card {
+            verdicts.extend(card.verdicts.iter().map(|(id, &v)| (id.as_str(), v)));
+            summaries.insert(mode, card);
         }
-        summaries.insert("pvp".into(), serde_json::json!(&summary));
     }
-    let ranked = rows.iter().any(|r| r.mode == "ranked").then(|| summary::summary_of(&rows, now, &expected, "ranked"));
-    if let Some(s) = &ranked {
-        for (id, &v) in &s.verdicts {
-            verdicts.insert(id.as_str(), v);
-        }
-        summaries.insert("ranked".into(), serde_json::json!(s));
-    }
-    let clan = rows.iter().any(|r| r.mode == "clan").then(|| summary::summary_of(&rows, now, &expected, "clan"));
-    if let Some(s) = &clan {
-        for (id, &v) in &s.verdicts {
-            verdicts.insert(id.as_str(), v);
-        }
-        summaries.insert("clan".into(), serde_json::json!(s));
-    }
-    let battles: serde_json::Map<String, serde_json::Value> = rows
+    let battles = rows
         .iter()
         .filter(|r| matches!(r.mode.as_str(), "pvp" | "ranked" | "clan"))
         .map(|r| {
-            let mut v = serde_json::json!(summary::brief(r, verdicts.get(r.id.as_str()).copied().unwrap_or(""), &expected));
-            v["mode"] = serde_json::json!(r.mode);
-            if let Some(m) = r.log.mistakes.filter(|_| r.mode == "clan") {
-                v["mistakes"] = serde_json::json!(m);
-            }
-            (r.id.clone(), v)
+            let verdict = verdicts.get(r.id.as_str()).copied().unwrap_or("");
+            (r.id.as_str(), RecentBattle { row: r, verdict, expected: &expected })
         })
-        .collect();
+        .collect::<BTreeMap<_, _>>();
     // each row's ship in its realm's table, by the client version it was played on (an id can be two ships)
     let tables = [false, true].map(|lesta| ships::Catalog::load_for(Some(data.join("ships-extra.json")), lesta));
-    let ships: serde_json::Map<String, serde_json::Value> = rows
-        .iter()
-        .map(|r| (r, &tables[radar_core::live::lesta::is_client(&r.version) as usize]))
-        .filter(|(r, catalog)| catalog.tier(&r.ship).is_some())
-        .map(|(r, catalog)| {
+    let mut ships = serde_json::Map::new();
+    for r in &rows {
+        let key = r.ship_key();
+        if ships.contains_key(key.as_ref()) {
+            continue;
+        }
+        let catalog = &tables[radar_core::live::lesta::is_client(&r.version) as usize];
+        if catalog.tier(&r.ship).is_some() {
             let s = catalog.get(&r.ship);
-            (r.ship_key().into_owned(), serde_json::json!({ "name": s.name, "tier": s.tier, "kind": s.kind, "nation": s.nation, "lesta": s.lesta }))
-        })
-        .collect();
+            ships.insert(key.into_owned(), serde_json::json!({ "name": s.name, "tier": s.tier, "kind": s.kind, "nation": s.nation, "lesta": s.lesta }));
+        }
+    }
     let (p, n) = (&recent.progress, Ordering::Relaxed);
     let sync = syncing.then(|| serde_json::json!({ "done": p.done.load(n), "total": p.total.load(n) }));
     let portrait = radar_core::recent::portrait::portrait(&rows);
@@ -1233,7 +1328,14 @@ fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data
             serde_json::json!({ "id": id, "region": reg, "name": label })
         })
         .collect();
-    serde_json::json!({ "history_revision": recent.recovery.revision.load(Ordering::Acquire), "profile": profile, "summary": summary, "summaries": summaries, "battles": battles, "ships": ships, "portrait": portrait, "accounts": accounts_json, "account": selected, "now": now, "syncing": syncing, "sync": sync, "import": importing.json(p), "import_last": importing.last_json(), "unread_before": store::unread_prompt(data) })
+    serde_json::to_string(&RecentReply {
+        profile,
+        history_revision: recent.recovery.revision.load(Ordering::Acquire),
+        summary: &summary, summaries, battles, ships, portrait, accounts: accounts_json,
+        account: selected, now, syncing, sync, import: importing.json(p),
+        import_last: importing.last_json(), unread_before: store::unread_prompt(data),
+        stats_days: (days != summary::DAYS).then_some(days),
+    })
 }
 
 /// This moment in the machine's local time, as recent.jsonl stamps battles: `2026-12-12T04:30:00`.
@@ -1270,7 +1372,9 @@ impl Settle {
         if let Some(r) = self.settler.results.clone() {
             let file = self.settler.log(&id);
             tokio::spawn(async move {
-                let read = tokio::task::spawn_blocking(move || upload::settled(&std::fs::read(file).ok()?)).await;
+                // the ship table lies beside the folder of logs
+                let ships = file.parent().map(|logs| logs.with_file_name("ships-extra.json"));
+                let read = tokio::task::spawn_blocking(move || upload::settled_to_send(&std::fs::read(file).ok()?, &ships::Catalog::load_for(ships, false))).await;
                 if let Some(mut settled) = read.ok().flatten() {
                     settled.players.iter_mut().for_each(|p| p.rec = None); // the server takes those from the packs only
                     r.put_result(settled).await;
@@ -1359,6 +1463,9 @@ pub(crate) fn parse_replay_stamp(date_time: &str) -> Option<String> {
 pub(crate) fn replay_stamp(date_time: &str) -> String {
     parse_replay_stamp(date_time).unwrap_or_else(|| local_now().replace(['-', ':'], "").replace('T', "_"))
 }
+
+#[cfg(all(test, windows))]
+mod recent_bench;
 
 #[cfg(test)]
 mod tests {
@@ -1540,6 +1647,11 @@ mod tests {
         assert_eq!(syncing.held().lock().unwrap().as_deref(), Some("20261123_100000"));
     }
 
+    fn recent(recent: &Recent, importing: &import::Status, replays: &[PathBuf], data: &Path, now: &str, account: Option<i64>) -> serde_json::Value {
+        let body = recent_json(recent, importing, replays, data, RecentQuery::new(now, account)).unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
     /// /recent over a temp data folder holding `files`, after the startup sync, with the store's lock held or not.
     fn recent_in(name: &str, files: &[(&str, String)], held: bool) -> serde_json::Value {
         let data = std::env::temp_dir().join(format!("potato-radar-recent-{name}-{}", std::process::id()));
@@ -1564,6 +1676,28 @@ mod tests {
     fn fixture_rows() -> (String, String) {
         let fixture: serde_json::Value = serde_json::from_str(include_str!("../../radar-core/tests/fixtures/recent_rows.json")).unwrap();
         (fixture["rows"].as_array().unwrap().iter().map(|r| format!("{r}\n")).collect(), fixture["expected"].to_string())
+    }
+
+    #[test]
+    fn recent_keeps_the_current_history_revision_even_during_sync() {
+        let data = std::env::temp_dir().join(format!("radar-recent-revision-{}", std::process::id()));
+        std::fs::create_dir(&data).unwrap();
+        let store = Recent::open(Store::open(data.join("recent.jsonl")));
+        let get = || recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", None);
+        assert_eq!(get()["history_revision"].as_u64(), Some(0));
+        store.ready.store(true, Ordering::Release);
+        let revision = u64::from(u32::MAX) + 2;
+        store.recovery.revision.store(revision, Ordering::Release);
+        let lock = store.store.lock().unwrap();
+        let busy = get();
+        assert_eq!(busy["syncing"], true);
+        assert_eq!(busy["history_revision"].as_u64(), Some(revision));
+        drop(lock);
+        store.recovery.revision.fetch_add(1, Ordering::Release);
+        let ready = get();
+        assert_eq!(ready["syncing"], false);
+        assert_eq!(ready["history_revision"].as_u64(), Some(revision + 1));
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -1711,6 +1845,12 @@ mod tests {
             row("20261211_234000", "ranked", made.clone()),
         ];
         let got = recent_in("mistakes", &[("recent.jsonl", rows.concat()), ("expected.json", expected)], false);
+        assert_eq!(got["summary"], got["summaries"]["pvp"]);
+        for (id, mode) in [("20261211_230000", "clan"), ("20261211_233000", "pvp"), ("20261211_234000", "ranked")] {
+            assert_eq!(got["battles"][id]["mode"], mode);
+            let card = &got["summaries"][mode]["periods"]["today"]["rows"][0];
+            assert_eq!(card.get("mode").and_then(|v| v.as_str()), (mode != "pvp").then_some(mode));
+        }
         let of = |id: &str| got["battles"][id].get("mistakes").cloned();
         // the three counts and nothing else; not known is left out, as an older backend leaves it
         assert_eq!((of("20261211_230000"), of("20261211_231000"), of("20261211_232000")), (Some(made), Some(none), None));
@@ -1825,6 +1965,70 @@ mod tests {
         std::fs::remove_file(&log_path).unwrap();
         assert_eq!(startup_region(&game, &rows), (game::Region::Asia, None));
         std::fs::remove_dir_all(&game).unwrap();
+    }
+
+    #[test]
+    fn recent_days_query_is_bounded_and_independent_of_account() {
+        for q in ["", "?", "?account=all", "?days=", "?days=7", "?days=-1", "?days=0", "?days=366", "?days=1.5", "?days=99999999999999999999"] {
+            assert_eq!(stats_days(&format!("/recent{q}")), 7, "{q}");
+        }
+        for days in [1, 13, 90, 365] {
+            for path in [format!("/recent?days={days}&account=all"), format!("/recent?account=all&days={days}")] {
+                assert_eq!(stats_days(&path), days);
+                assert_eq!(split_account_query(&path), ("/recent", Some(ALL)));
+            }
+        }
+    }
+
+    #[test]
+    fn recent_custom_days_change_the_cards_without_truncating_history() {
+        let data = std::env::temp_dir().join(format!("potato-radar-stats-days-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let (text, _) = fixture_rows();
+        let base: Row = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let rows = [
+            ("2026-11-27", "pvp", 500_000_901),  // outside 14 days
+            ("2026-11-28", "pvp", 500_000_901),
+            ("2026-11-29", "ranked", 500_000_901),
+            ("2026-12-01", "clan", 500_000_901),
+            ("2026-12-11", "pvp", 2_000_000_910),
+        ].into_iter().map(|(date, mode, id)| {
+            let row = Row {
+                id: format!("{}_120000", date.replace('-', "")), start: format!("{date}T12:00:00"),
+                mode: mode.into(), account: Some(id), ..base.clone()
+            };
+            format!("{}\n", serde_json::to_string(&row).unwrap())
+        }).collect::<String>();
+        std::fs::write(data.join("recent.jsonl"), rows).unwrap();
+        let store = Recent::open(Store::open(data.join("recent.jsonl")));
+        let ask = |path: &str| {
+            let (_, account) = split_account_query(path);
+            let query = RecentQuery { now: "2026-12-12T04:30:00", account, days: stats_days(path) };
+            let body = recent_json(&store, &import::Status::default(), &[], &data, query).unwrap();
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        let week = ask("/recent?account=all");
+        assert_eq!(week, ask("/recent?account=all&days=7"));
+        assert!(week.get("stats_days").is_none());
+        assert!(week["summary"]["periods"].get("selected").is_none());
+        let all = ask("/recent?days=14&account=all");
+        assert_eq!(all["stats_days"], 14);
+        assert_eq!(all["summary"], all["summaries"]["pvp"]);
+        for (mode, count) in [("pvp", 2), ("ranked", 1), ("clan", 1)] {
+            let summary = &all["summaries"][mode];
+            assert_eq!(summary["periods"]["selected"]["battles"], count);
+            assert_eq!(summary["days"].as_object().unwrap().len(), count);
+            assert_eq!(summary["periods"]["7d"], week["summaries"][mode]["periods"]["7d"]);
+        }
+        for key in ["accounts", "account", "battles", "portrait", "ships", "history_revision"] {
+            assert_eq!(all[key], week[key], "{key}");
+        }
+        assert_eq!(all["battles"].as_object().unwrap().len(), 5);
+        let eu = ask("/recent?account=500000901&days=14");
+        assert_eq!(eu["account"], 500_000_901);
+        assert_eq!(eu["summary"]["periods"]["selected"]["battles"], 1);
+        assert!(eu["summary"]["periods"]["7d"].is_null());
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -2537,6 +2741,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(data.join(http::KEY_FILE)).unwrap(), "new-key");
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "secret");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_opened_row_is_looked_up_on_its_own_battles_server() {
+        use game::Region::{Asia, Eu, Na};
+        let body = |region| serde_json::json!({"id": "500000001", "ship_id": "7", "region": region}).to_string();
+        assert_eq!(seven_region(&body(Some("NA")), Some(Asia)), Some(Na));
+        assert_eq!(seven_region(&body(None), Some(Asia)), Some(Asia));
+        assert_eq!((seven_region(&body(None), None), seven_region(" 500000001 ", None), seven_region("", None)), (Some(Eu), Some(Eu), None));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

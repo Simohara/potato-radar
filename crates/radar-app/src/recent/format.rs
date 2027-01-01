@@ -51,7 +51,7 @@ pub fn local_date(secs: u64) -> String {
     civil((secs as i64 + *OFFSET).div_euclid(86_400))
 }
 /// `2026-12-11` or `2026-12-11T06:09:57` -> days since 1970-01-01 of its date.
-fn day_number(s: &str) -> i64 {
+pub(super) fn day_number(s: &str) -> i64 {
     let n = |a: usize, b: usize| s.get(a..b).and_then(|x| x.parse().ok()).unwrap_or(0);
     days_from_civil(n(0, 4), n(5, 7), n(8, 10))
 }

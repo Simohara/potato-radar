@@ -1,22 +1,34 @@
 //! The window's content as a draw list: a `Model` in, a `Scene` out, no window needed. Every size and colour was ported
 //! from the web UI (removed on 2026-12-15; it is in Git history); where CSS laid text out, the arithmetic is written out here.
 #[cfg(test)]
+mod dump;
+#[cfg(test)]
 pub(crate) mod shots;
 #[cfg(test)]
 pub(crate) mod tests;
 mod after;
+mod contribution;
+pub use contribution::Pick as ContributionPick;
+pub(crate) use contribution::accepts as accepts_contribution;
 mod dark;
+pub mod feel;
 mod focus;
+mod grid;
+use grid::*;
 mod help;
 mod history;
+mod history_filter;
+pub use history_filter::ShipFilter;
 mod letter;
 mod notebook;
+mod order;
 mod parts;
 mod pen;
 mod playback;
 mod personal;
 mod review;
 mod roster;
+mod row;
 mod settings;
 mod side;
 pub mod stats;
@@ -36,19 +48,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 pub use focus::SINK_GLOW;
-pub(crate) use help::privacy_url;
+pub(crate) use help::{privacy_url, site_url};
+pub use order::{next as next_order, Order, SortBy};
 #[cfg(test)]
 pub use parts::account_label;
 /// How long 局势易变 stays lit, and unlit, while it is high.
 pub const BLINK: f32 = 0.5;
-pub use side::{ALERT_PULSE, mini, pressing, side_color, sinker};
+pub use row::{Card, Cells, Dyes, Names, Row, Set, Slot};
+pub use side::{ALERT_PULSE, LOCK_ASKS, lock_asks, lock_wait, mini, pressing, side_color, sinker};
 pub use stats::{AuthorReplyView, FeedbackStatus, FeedbackView, GameRow, Got, Lists};
 pub use tags::Quick;
 pub use why::WhyTab;
 #[cfg(test)]
 pub use why::WHY_GLOW;
 pub(crate) use why::{fade as why_fade, fades_in as why_fades_in, news as why_news, trackable};
-pub(crate) use tags::landing as tag_landing;
+pub(crate) use tags::{TAG as TAG_ROW, landing as tag_landing};
 
 /// The mini window as it comes, and how far its edges and corners can be dragged: the width in DIPs, and the scale.
 pub const MINI: (f32, f32) = (260.0, 202.0);
@@ -91,9 +105,6 @@ const WARN: Color = Color::hex(0xbd4312, 1.0);
 const GOLD: Color = Color::hex(0xffc94d, 1.0);
 /// 有新版 in the tab bar.
 const LINK: Color = Color::hex(0x1f6feb, 1.0);
-/// Dealt against due, from far below to far above: red, orange, yellow, green, blue, purple, deep purple. Above
-/// that the ground is the rainbow picture.
-const BANDS: [u32; 7] = [0xcf3030, 0xe7781b, 0xd9a800, 0x2f9a56, 0x2a7bd6, 0x8a4ed6, 0x47208c];
 /// A side with less than this share of its known damage named is drawn faint: much of it cannot be seen from here.
 const FAINT: f64 = 0.8;
 /// Swings listed before the rest is summed up in one line.
@@ -115,11 +126,18 @@ pub enum Icon {
     Moon,
     Sun,
 }
-/// The interface's own face, and the hand the pennants are written in.
+/// The interface's own face, the same with its own narrower figures, and the hand the pennants are written in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Font {
     Ui,
+    Big,
     Pennant,
+}
+impl Font {
+    /// Inter's figures are easier to tell apart small, but a fifth wider: the big ones, as the left column's 66, stay Barlow's.
+    pub(crate) fn of(size: f32) -> Font {
+        if size < 24.0 { Font::Ui } else { Font::Big }
+    }
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Style;
@@ -134,6 +152,9 @@ impl Look for Style {
             include_bytes!("../assets/barlow-500.ttf"),
             include_bytes!("../assets/barlow-600.ttf"),
             include_bytes!("../assets/barlow-700.ttf"),
+            // Barlow as it is
+            include_bytes!("../assets/barlow-big-600.ttf"),
+            include_bytes!("../assets/barlow-big-700.ttf"),
             include_bytes!("../assets/pennant-zh.ttf"),
             include_bytes!("../assets/pennant-tw.ttf"),
         ]
@@ -145,12 +166,12 @@ impl Look for Style {
             let family = if crate::lang::now() == Lang::Tw { "LXGW ZhenKai Slab GB" } else { "Ma Shan Zheng" };
             return Face { family, max_weight: 400, fallback: None };
         }
-        let cjk = match crate::lang::now() {
+        let cjk = crate::misans::family().unwrap_or(match crate::lang::now() {
             Lang::Ja => "Yu Gothic UI",
             Lang::Tw => "Microsoft JhengHei UI",
             _ => "Microsoft YaHei UI",
-        };
-        Face { family: "Barlow", max_weight: 700, fallback: Some((|c| c >= '\u{2e80}', cjk)) }
+        });
+        Face { family: if font == Font::Big { "Barlow Big" } else { "Barlow" }, max_weight: 700, fallback: Some((|c| c >= '\u{2e80}', cjk)) }
     }
     fn icon(icon: Icon) -> &'static str {
         match icon {
@@ -233,6 +254,19 @@ pub enum HelpTab {
     Sponsor,
 }
 
+/// A category of 全部设置 (`settings.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Topic {
+    Display,
+    Replays,
+    Game,
+    Share,
+    Model,
+    Update,
+    Keys,
+    Lab,
+}
+
 /// Where a playback was asked for: from 设置, or from a battle, over just now or opened from the history.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ReplayFrom {
@@ -270,9 +304,13 @@ impl<const N: usize> Key<N> {
 /// What the user has done to the 战绩 page; it outlives a look at a battle and a change of day.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Stats {
-    /// The day picked, None for the 7-day total; `shown` follows it once the old one has faded.
+    /// The day picked, None for the selected period; `shown` follows it once the old one has faded.
     pub day: Option<Day>,
     pub shown: Option<Day>,
+    /// Pages of active days, newest first. The total stays on every page.
+    pub day_page: usize,
+    pub period_open: bool,
+    pub invalid_days: bool,
     /// The per-battle table and the ship table unfolded.
     pub open: [bool; 2],
     pub sort: Option<(By, bool)>,
@@ -289,7 +327,8 @@ pub struct Stats {
     pub flash: Option<Id>,
 }
 
-/// Pre-parsed GSAP ease curves and durations for Scheme A (Snappy Spring).
+/// (feedback), something takes its new state (state), something new comes in (entrance), what was held or thrown comes to
+/// rest (settle). The table has no motion of a length of its own but the few that play a sequence.
 pub(crate) mod anim {
     use kit::motion::{Ease, parse_ease};
     use std::sync::LazyLock;
@@ -298,52 +337,67 @@ pub(crate) mod anim {
         parse_ease(name).expect("valid GSAP ease")
     }
 
-    pub static PAGE_SLIDE: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(1.15)"));
-    pub static PAGE_FADE: LazyLock<Ease> = LazyLock::new(|| parsed("power2.out"));
-    pub static PAGE_LEAVE: LazyLock<Ease> = LazyLock::new(|| parsed("power2.in"));
-    pub static INDICATOR: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(1.4)"));
-    pub static DAY_MARKER: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(1.35)"));
-    pub static DRAWER_OPEN: LazyLock<Ease> = LazyLock::new(|| parsed("power3.out"));
-    pub static DRAWER_CLOSE: LazyLock<Ease> = LazyLock::new(|| parsed("power2.inOut"));
-    pub static MODAL_BG: LazyLock<Ease> = LazyLock::new(|| parsed("power2.out"));
-    pub static MODAL_CARD: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(1.35)"));
-    pub static TIP_IN: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(1.25)"));
-    pub static DATA_CARD: LazyLock<Ease> = LazyLock::new(|| parsed("power3.out"));
-    pub static DATA_BAR: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(1.2)"));
-    pub static DATA_COUNT: LazyLock<Ease> = LazyLock::new(|| parsed("power2.out"));
-    pub static DAY_OUT: LazyLock<Ease> = LazyLock::new(|| parsed("power2.in"));
-    pub static SIDE_COLOR: LazyLock<Ease> = LazyLock::new(|| parsed("power2.out"));
-    pub static ALERT_PULSE: LazyLock<Ease> = LazyLock::new(|| parsed("power3.out"));
+    pub const FEEDBACK_D: f32 = 0.12;
+    pub const STATE_D: f32 = 0.20;
+    pub const ENTER_D: f32 = 0.28;
+    pub const SETTLE_D: f32 = 0.45;
 
-    pub static PODIUM_OUT: LazyLock<Ease> = LazyLock::new(|| parsed("power2.in"));
+    /// Colours and opacity.
+    pub static FADE: LazyLock<Ease> = LazyLock::new(|| parsed("power2.out"));
+    /// Coming to a place without going past it.
+    pub static COME: LazyLock<Ease> = LazyLock::new(|| parsed("power3.out"));
+    /// Coming to a place a little past it and back.
+    pub static LAND: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(1.35)"));
+    pub static GO: LazyLock<Ease> = LazyLock::new(|| parsed("power2.in"));
+
+    // feedback
+    pub use self::{GO as DAY_OUT, GO as PAGE_LEAVE, LAND as TIP_IN};
+    pub const PAGE_LEAVE_D: f32 = 0.06;
+    pub const DAY_OUT_D: f32 = 0.07;
+    pub const TIP_D: f32 = FEEDBACK_D;
+
+    // state
+    pub use self::{COME as DRAWER_OPEN, LAND as DAY_MARKER};
+    pub static DRAWER_CLOSE: LazyLock<Ease> = LazyLock::new(|| parsed("power2.inOut"));
+    pub const DAY_MARKER_D: f32 = STATE_D;
+    pub const DRAWER_OPEN_D: f32 = STATE_D;
+    pub const DRAWER_CLOSE_D: f32 = STATE_D;
+    pub const MODAL_BG_D: f32 = STATE_D;
+    pub const PAGE_FADE_D: f32 = STATE_D;
+
+    // entrance
+    pub use self::{COME as DATA_CARD, FADE as DATA_COUNT, FADE as MODAL_BG, FADE as PAGE_FADE, FADE as SIDE_COLOR, LAND as DATA_BAR, LAND as MODAL_CARD};
+    pub static PAGE_SLIDE: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(1.15)"));
+    pub const PAGE_SLIDE_D: f32 = ENTER_D;
+    pub const MODAL_CARD_D: f32 = ENTER_D;
+    pub const DATA_CARD_D: f32 = ENTER_D;
+    pub const DATA_BAR_D: f32 = ENTER_D;
+    pub const DATA_COUNT_D: f32 = ENTER_D;
+    pub const SIDE_COLOR_D: f32 = ENTER_D;
+    /// A page's lines come in one after the other, those from the eighth on together.
+    pub const STAGGER: f32 = 0.012;
+    pub const STAGGERED: f32 = 7.0;
+    pub const ARRIVE_D: f32 = PAGE_SLIDE_D + STAGGERED * STAGGER;
+
+    // settle
+    pub static ALERT_PULSE: LazyLock<Ease> = LazyLock::new(|| parsed("power3.out"));
+    /// 阵容 sorted anew (user, 2026-12-31: "动画用gasp"): `Flip.from(rows, { duration: .32, ease: 'power3.out', stagger: .012 })`.
+    pub use self::COME as ROWS;
+    pub const ROW_D: f32 = 0.32;
+    pub const ROW_STAGGER: f32 = 0.012;
+    /// Until the last of twelve is there.
+    pub const ROWS_D: f32 = ROW_D + 11.0 * ROW_STAGGER;
+
+    pub use self::{COME as PODIUM_WORDS, FADE as PODIUM_BEAM, GO as PODIUM_OUT};
     pub static PODIUM_HEIGHT: LazyLock<Ease> = LazyLock::new(|| parsed("power3.inOut"));
     pub static PODIUM_HALL: LazyLock<Ease> = LazyLock::new(|| parsed("power1.inOut"));
     pub static PODIUM_DROP: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(1.5)"));
     pub static PODIUM_SPRING: LazyLock<Ease> = LazyLock::new(|| parsed("back.out(2)"));
     pub static PODIUM_FADE: LazyLock<Ease> = LazyLock::new(|| parsed("power1.out"));
-    pub static PODIUM_BEAM: LazyLock<Ease> = LazyLock::new(|| parsed("power2.out"));
-    pub static PODIUM_WORDS: LazyLock<Ease> = LazyLock::new(|| parsed("power3.out"));
-
     /// Until the words under the last of six pennants are in.
     pub const PODIUM_D: f32 = 1.25;
-    pub const PAGE_SLIDE_D: f32 = 0.24;
-    pub const PAGE_FADE_D: f32 = 0.18;
-    pub const PAGE_LEAVE_D: f32 = 0.06;
-    pub const INDICATOR_D: f32 = 0.22;
-    pub const FIGS_PRESS_D: f32 = 0.18;
-    pub const DAY_MARKER_D: f32 = 0.22;
-    pub const DRAWER_OPEN_D: f32 = 0.22;
-    pub const DRAWER_CLOSE_D: f32 = 0.18;
-    pub const MODAL_BG_D: f32 = 0.16;
-    pub const MODAL_CARD_D: f32 = 0.22;
-    pub const TIP_D: f32 = 0.16;
-    pub const DATA_CARD_D: f32 = 0.24;
-    pub const DATA_BAR_D: f32 = 0.28;
-    pub const DATA_COUNT_D: f32 = 0.32;
-    pub const DAY_OUT_D: f32 = 0.07;
-    pub const SIDE_COLOR_D: f32 = 0.28;
 
-    /// then the new one comes, the lowest of them `WHY_STAGGER` after the first; the card's edge keeps up with them.
+    /// place goes, then the new one comes, the lowest of them `WHY_STAGGER` after the first; the card's edge keeps up with them.
     pub const WHY_OUT_D: f32 = 0.08;
     pub const WHY_IN_D: f32 = 0.24;
     pub const WHY_STAGGER: f32 = 0.12;
@@ -380,21 +434,21 @@ pub struct Fx {
     pub leave: f32,
     pub arrive: f32,
     pub dir: f32,
-    /// Active nav underline glide: seconds since the switch and starting `(x, w)`.
-    pub nav: f32,
-    pub nav_from: Option<(f32, f32)>,
-    pub figs_press: f32,
-    /// Segmented mode switch pill glide.
-    pub mode: f32,
-    pub mode_from: usize,
+    /// What the pointer and a choice set moving.
+    pub feel: feel::Feel,
     /// Help / Sponsor sub-page switch and FAQ category switch.
     pub help_tab: f32,
     pub help_tab_dir: f32,
     pub help_cat: f32,
-    pub help_cat_from: usize,
     pub help_cat_dir: f32,
     /// Drawers: roster player detail, FAQ answer, feedback card, notebook tag fold, notebook person panel, release fold.
     pub roster_open: f32,
+    pub section: (Option<usize>, f32),
+    /// Since the rows of the roster were put in another order, where each was (infinite: not on show), and whether the
+    /// divisions came together or apart with it.
+    pub order: f32,
+    pub order_from: [[f32; 12]; 2],
+    pub regrouped: bool,
     pub help_open: f32,
     pub feedback_open: f32,
     pub book_fold: (Option<usize>, f32),
@@ -421,6 +475,9 @@ pub struct Fx {
     pub why_from: (Option<WhyTab>, f32),
     /// Since 局势易变 turned high; infinite while it is not.
     pub volatile: f32,
+    /// Since the mini window's open padlock began to ask to be shut; infinite while it does not. Not part of `moving`:
+    /// the big window has no part in it.
+    pub lock: f32,
     /// Since 领奖台 was switched to the look it has now.
     pub podium: f32,
 }
@@ -439,15 +496,10 @@ impl Default for Fx {
             leave: done,
             arrive: done,
             dir: 1.0,
-            nav: done,
-            nav_from: None,
-            figs_press: done,
-            mode: done,
-            mode_from: 0,
+            feel: feel::Feel::default(),
             help_tab: done,
             help_tab_dir: 1.0,
             help_cat: done,
-            help_cat_from: 0,
             help_cat_dir: 1.0,
             roster_open: done,
             help_open: done,
@@ -455,6 +507,10 @@ impl Default for Fx {
             book_fold: (None, done),
             book_open: done,
             release_fold: (None, done),
+            section: (None, done),
+            order: done,
+            order_from: [[done; 12]; 2],
+            regrouped: false,
             modal: done,
             side: done,
             side_from: 0,
@@ -467,6 +523,7 @@ impl Default for Fx {
             why_turn: done,
             why_from: (None, 0.0),
             volatile: done,
+            lock: done,
             podium: done,
         }
     }
@@ -475,6 +532,18 @@ impl Fx {
     /// 局势易变 on yellow now: half a second on, half a second off. Not part of `moving`: two frames a second, over a game.
     pub fn blink(&self) -> bool {
         self.volatile % (2.0 * BLINK) < BLINK
+    }
+    /// How far the row of a player is still from its new place at `y`, the `nth` from the top.
+    pub fn slide(&self, enemy: bool, i: usize, nth: u8, y: f32) -> f32 {
+        let from = self.order_from[usize::from(enemy)][i.min(11)];
+        if self.order >= anim::ROWS_D || !from.is_finite() {
+            return 0.0;
+        }
+        (from - y) * (1.0 - anim::ease_at(&anim::ROWS, self.order - f32::from(nth.min(11)) * anim::ROW_STAGGER, anim::ROW_D))
+    }
+    /// How much there is of what names the divisions, which has another place now.
+    pub(crate) fn regrouping(&self) -> f32 {
+        if self.regrouped { anim::ease_at(&anim::PAGE_FADE, self.order, anim::ROW_D) } else { 1.0 }
     }
     /// Something is still on its way: the window needs frames.
     pub fn moving(&self) -> bool {
@@ -485,13 +554,13 @@ impl Fx {
             || self.fold.iter().any(|f| f.0 < anim::DRAWER_OPEN_D)
             || self.pick < 0.20
             || self.leave < anim::PAGE_LEAVE_D
-            || self.arrive < anim::PAGE_SLIDE_D
-            || (self.nav_from.is_some() && self.nav < anim::INDICATOR_D)
-            || self.figs_press < anim::FIGS_PRESS_D
-            || self.mode < anim::INDICATOR_D
-            || self.help_tab < anim::PAGE_SLIDE_D.max(anim::INDICATOR_D)
-            || self.help_cat < anim::PAGE_SLIDE_D.max(anim::INDICATOR_D)
+            || self.arrive < anim::ARRIVE_D
+            || self.feel.moving
+            || self.help_tab < anim::PAGE_SLIDE_D
+            || self.help_cat < anim::PAGE_SLIDE_D
             || self.roster_open < anim::DRAWER_OPEN_D
+            || self.section.1 < anim::DRAWER_OPEN_D
+            || self.order < anim::ROWS_D
             || self.help_open < anim::DRAWER_OPEN_D
             || self.feedback_open < anim::DRAWER_OPEN_D
             || self.book_fold.1 < anim::DRAWER_OPEN_D
@@ -511,6 +580,7 @@ impl Fx {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Toggle {
     Dark,
+    HardwareAcceleration,
     Zh,
     Karma,
     Yuyuko,
@@ -544,14 +614,20 @@ pub enum Fig {
     ShipWin,
     ShipSameDiv,
     ShipDamage,
+    ShipFrags,
+    ShipSurvival,
     Battles,
     Win,
     Xp,
     Pr,
+    Damage,
+    Survival,
     Solo,
     SameDiv,
     Karma,
     Score,
+    /// 综合实力, random battles only.
+    Strength,
     Pull,
     /// Known once the battle runs; a dash before.
     Dealt,
@@ -562,19 +638,24 @@ pub enum Fig {
 }
 impl Fig {
     /// In the order the layout page lists them (user, 2026-12-17: "该玩家能拿到的全部信息都作为备选字段").
-    pub const ALL: [Fig; 18] = [
+    pub const ALL: [Fig; 23] = [
         Fig::ShipBattles,
         Fig::ShipWin,
         Fig::ShipSameDiv,
         Fig::ShipDamage,
+        Fig::ShipFrags,
+        Fig::ShipSurvival,
         Fig::Battles,
         Fig::Win,
         Fig::Xp,
         Fig::Pr,
+        Fig::Damage,
+        Fig::Survival,
         Fig::Solo,
         Fig::SameDiv,
         Fig::Karma,
         Fig::Score,
+        Fig::Strength,
         Fig::Pull,
         Fig::Dealt,
         Fig::LiveXp,
@@ -591,14 +672,19 @@ impl Fig {
             Fig::ShipWin => "船胜率",
             Fig::ShipSameDiv => "船同排",
             Fig::ShipDamage => "船场均",
+            Fig::ShipFrags => "船击沉",
+            Fig::ShipSurvival => "船存活",
             Fig::Battles => "总场次",
             Fig::Win => "总胜率",
             Fig::Xp => "经验",
             Fig::Pr => "PR",
+            Fig::Damage => "总场均",
+            Fig::Survival => "总存活",
             Fig::Solo => "单排",
             Fig::SameDiv => "同排",
             Fig::Karma => "人品",
             Fig::Score => "评分",
+            Fig::Strength => "综合实力",
             Fig::Pull => "分量",
             Fig::Dealt => "伤害",
             Fig::LiveXp => "局经验",
@@ -614,14 +700,19 @@ impl Fig {
             Fig::ShipWin => "本船综合胜率",
             Fig::ShipSameDiv => "本船同排胜率",
             Fig::ShipDamage => "单船场均",
+            Fig::ShipFrags => "本船场均击沉",
+            Fig::ShipSurvival => "本船存活率",
             Fig::Battles => "账号场次",
             Fig::Win => "账号胜率",
             Fig::Xp => "平均经验",
             Fig::Pr => "账号PR",
+            Fig::Damage => "账号场均伤害",
+            Fig::Survival => "账号存活率",
             Fig::Solo => "账号单排胜率",
             Fig::SameDiv => "账号同排胜率",
             Fig::Karma => "人品",
             Fig::Score => "评分",
+            Fig::Strength => "综合实力",
             Fig::Pull => "分量",
             Fig::Dealt => "本局伤害",
             Fig::LiveXp => "本局经验",
@@ -670,8 +761,31 @@ pub fn mini_size(bands: &[Option<Band>; Band::MOST]) -> (f32, f32) {
     (MINI.0, 4.0 + 44.0 + bands.iter().flatten().map(|b| 2.0 + b.height()).sum::<f32>() + 4.0)
 }
 
+/// 评分来源: what the roster's 评分 is, on the centre line, in its column, in 均分 and when sorted by (user, 2026-12-30:
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Rating {
+    /// This ship's score, few battles on it leaning on the account's.
+    #[default]
+    Ship,
+    /// The account's PR, as in the PR column.
+    Account,
+    /// 综合实力, random battles only: the others keep `Ship`.
+    Strength,
+}
+impl Rating {
+    /// As the user named them (2026-12-31: "单船表现,账号表现,综合实力").
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ship => "单船表现",
+            Self::Account => "账号表现",
+            Self::Strength => "综合实力",
+        }
+    }
+}
+
 /// The roster's layout, in `layout.json` beside ui.json: the layout page (`/layout` of the local server, a plain web
-/// page, user 2026-12-17: "都不用写套壳了，就是一个网页") writes it, the window reads it and the 自定义 / 海猴式 tabs.
+/// page, user 2026-12-17: "都不用写套壳了，就是一个网页") writes it, the window reads it.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(default)]
 pub struct Layout {
@@ -691,11 +805,34 @@ pub struct Layout {
     /// Divisions together on top (`Prefs::together`); none in a layout.json from before, unpicked defaults to true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<bool>,
+    /// 单船表现 in a layout.json from before it, as that showed; `Radar::migrate_score` has the word on those never saved.
+    #[serde(default, deserialize_with = "any_rating")]
+    pub score: Rating,
+    /// 全部单行: everyone on one line, whatever `ape` says.
+    pub one: bool,
+    /// The parts of a row, and those once the battle runs. None in a layout.json from before 2026-12-30: `figs` and
+    /// `figs_live` (`Prefs::row`). The page goes on writing those, for an older version to read.
+    #[serde(deserialize_with = "row::some_row", skip_serializing_if = "Option::is_none")]
+    pub row: Option<Row>,
+    #[serde(deserialize_with = "row::some_row", skip_serializing_if = "Option::is_none")]
+    pub row_live: Option<Row>,
+    /// The parts once the battle is settled (`Prefs::row_settled`).
+    #[serde(deserialize_with = "row::some_row", skip_serializing_if = "Option::is_none")]
+    pub row_after: Option<Row>,
+    /// What has its colours off.
+    pub plain: Set<Dyes>,
+    pub card: Set<Card>,
+    /// What an opened player is shown without.
+    pub hide: Set<Cells>,
 }
 impl Default for Layout {
     fn default() -> Self {
-        Self { ape: true, figs: FIGS, figs_live: None, mini: BANDS_MINI, mini_opacity: 100, group: None }
+        Prefs::default().layout()
     }
+}
+/// A source this version does not know is 单船表现.
+fn any_rating<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rating, D::Error> {
+    Ok(Rating::deserialize(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 /// As `any_figs`; null (or anything not a list) is none picked.
 fn some_figs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[Option<Fig>; Fig::MOST]>, D::Error> {
@@ -724,11 +861,23 @@ impl Layout {
     }
 }
 
+/// Turning dark mode off keeps this choice for the next time it is turned on.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DarkStyle {
+    Graphite,
+    Fog,
+    #[default]
+    #[serde(other)]
+    Original,
+}
+
 /// The settings: Chinese ship names, and what an opened player shows.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(default)]
 pub struct Prefs {
     pub dark: bool,
+    pub hardware_acceleration: bool,
+    pub dark_style: DarkStyle,
     pub zh: bool,
     pub karma: bool,
     pub yuyuko: bool,
@@ -757,9 +906,8 @@ pub struct Prefs {
     /// with 收集对局信息帮助进行改进 only (user, 2026-12-17: "上传按各个模式区分，让玩家分别打勾选择"). All on in a
     /// ui.json from before them.
     pub uploads: [bool; 4],
-    /// The roster 海猴式: divisions where their classes put them, each marked by a numbered chip, everyone on two lines.
-    /// Off, it is 自定义: divisions together on top, the key players on two lines and the rest on one (user,
-    /// 2026-12-17: "就是简约那个开关，切换会海猴式还是自定义的自适应式面板").
+    /// 全部双行, 海猴式 until 2026-12-30. Off, 关键人双行 (自定义 until then): the key players on two lines and the rest on
+    /// one (user, 2026-12-17: "就是简约那个开关，切换会海猴式还是自定义的自适应式面板").
     /// Kept in `layout.json` (`Layout`); a ui.json from before it still has it, read once for the first layout.json.
     #[serde(skip_serializing)]
     pub ape: bool,
@@ -778,10 +926,46 @@ pub struct Prefs {
     /// `Layout::figs_live`, never in ui.json.
     #[serde(skip)]
     pub figs_live: Option<[Option<Fig>; Fig::MOST]>,
+    /// `Layout::score`, never in ui.json.
+    #[serde(skip)]
+    pub score: Rating,
+    /// `Layout::one`, `row`, `row_live`, `plain`, `card` and `hide`, never in ui.json.
+    #[serde(skip)]
+    pub one: bool,
+    #[serde(skip)]
+    pub row: Option<Row>,
+    #[serde(skip)]
+    pub row_live: Option<Row>,
+    #[serde(skip)]
+    pub row_after: Option<Row>,
+    #[serde(skip)]
+    pub plain: Set<Dyes>,
+    #[serde(skip)]
+    pub card: Set<Card>,
+    #[serde(skip)]
+    pub hide: Set<Cells>,
+    /// The head the roster is sorted by, from high to low or not; None: as in the game. Here and not in `layout.json`:
+    /// each click would tell a layout page left open that another one had saved.
+    #[serde(deserialize_with = "order::any_sort")]
+    pub sort: Option<(SortBy, bool)>,
     /// 主播模式: every name the streamer mod hides drawn as it shows it, `Player_007` (user, 2026-12-17: "对齐那个mod即可";
     pub streamer: bool,
 }
 impl Prefs {
+    /// What of these is kept in `layout.json`, and taken from it: the only two places that go through its fields, so that
+    /// no way of writing the file drops one.
+    pub fn layout(&self) -> Layout {
+        let Prefs { ape, figs, figs_live, mini, mini_opacity, group, score, one, row, row_live, row_after, plain, card, hide, .. } = *self;
+        Layout { ape, figs, figs_live, mini, mini_opacity, group, score, one, row, row_live, row_after, plain, card, hide }
+    }
+    pub fn set_layout(&mut self, l: Layout) {
+        let Layout { ape, figs, figs_live, mini, mini_opacity, group, score, one, row, row_live, row_after, plain, card, hide } = l;
+        *self = Prefs { ape, figs, figs_live, mini, mini_opacity, group, score, one, row, row_live, row_after, plain, card, hide, ..*self };
+    }
+    fn neutral_dark(&self) -> bool {
+        self.dark && self.dark_style != DarkStyle::Original
+    }
+
     /// The six beside each player: once the battle runs, those picked for it (user, 2026-12-17: "不能开打前和开打后显示
     /// 不同的信息吗"), or those for before it when none were.
     pub fn shown(&self, live: bool) -> [Option<Fig>; Fig::MOST] {
@@ -789,7 +973,7 @@ impl Prefs {
     }
     /// Divisions together on top with a bar in their colour, or where their classes put them with a numbered chip
     /// (user, 2026-12-17: "自选界面里还可以选择是否把组队的放在一起显示"); unpicked defaults to grouped (`true`) in
-    /// both 自定义 and 海猴式 (user, 2026-12-21: "海猴式默认车队还是放在一起显示的").
+    /// every kind of row (user, 2026-12-21: "海猴式默认车队还是放在一起显示的").
     pub fn together(&self) -> bool {
         self.group.unwrap_or(true)
     }
@@ -805,6 +989,8 @@ impl Default for Prefs {
         // user, 2026-12-12: "默认是请求军团的完整版,带勾选,去掉勾之后才不勾选"; 2026-12-16: "下版本发版默认把个人修正勾上吧"
         Self {
             dark: false,
+            hardware_acceleration: true,
+            dark_style: DarkStyle::Original,
             zh: true,
             karma: true,
             yuyuko: true,
@@ -829,6 +1015,15 @@ impl Default for Prefs {
             mini_opacity: 100,
             group: None,
             figs_live: None,
+            score: Rating::Strength,
+            one: false,
+            row: None,
+            row_live: None,
+            row_after: None,
+            plain: Set::default(),
+            card: Set::of(&row::CARD),
+            hide: Set::default(),
+            sort: None,
             streamer: false,
         }
     }
@@ -920,14 +1115,20 @@ pub enum Hit {
     NavTheme,
     /// A player: enemy or not, and the row.
     Player(bool, usize),
+    /// A section's title in the opened player, to unfold it or fold it again (`roster::SECTIONS`).
+    Section(usize),
     /// The menu of a right click on one (`tags::menu`): the tag offered in this place, put on him or taken off.
     QuickTag(usize),
     Retry,
     /// A battle of 战绩 or 历史, to open; and the way back from it.
     Open(Id),
     Back,
-    /// A row of the day list: a day, or the 7-day total.
+    /// A row of the day list: a day, or the period total.
     Day(Option<Day>),
+    PeriodToggle,
+    PeriodDays(u16),
+    PeriodCustom,
+    DayPage(usize),
     /// A day's heading in the history: to that day's stats.
     DayLink(Day),
     /// A column of the day chart.
@@ -943,6 +1144,12 @@ pub enum Hit {
     Fold(Table),
     /// A ship table header: sort by it, or back to the default order.
     Sort(Option<By>),
+    /// A head of the roster: sort both teams by it (`next_order`).
+    Order(SortBy),
+    /// Jump from a statistics row to the complete history of that ship.
+    ShipHistory(Id),
+    ShipDivision(Option<u8>),
+    ClearShip,
     /// Switches the active battle mode (随机 / 排位 / 军团战) on 战绩 and 历史.
     Mode(recent::BattleMode),
     /// Switches the active account on 战绩 and 历史 when rows from more than one account exist.
@@ -953,15 +1160,19 @@ pub enum Hit {
     /// 详情 of 胜率解读 and its pages; a ship or a zone (`story::Row::key`) to track, or to leave again.
     Why,
     WhyTab(WhyTab),
+    Contribution(Option<ContributionPick>),
     Pin(u8),
     /// 界面设置 by the roster's tabs: the layout page in the browser.
     Figs,
+    /// 设置: a category of 全部设置, or 快捷设置.
+    Topic(Option<Topic>),
     /// One of the three names a map goes by, in 设置.
     Maps(Maps),
+    DarkStyle(DarkStyle),
     /// One of the three languages, in 设置.
     Lang(Lang),
-    /// The project's page on GitHub, and its Privacy Policy page (Store edition), in 设置.
-    GitHub,
+    /// The project's website, and its Privacy Policy page (Store edition), in 设置.
+    Site,
     Privacy,
     /// Opens the staged manual friends-mod folder in Explorer (Store edition).
     OpenModFolder,
@@ -982,8 +1193,9 @@ pub enum Hit {
     Told,
     /// 确定 of the one-time window about what goes to the author's server.
     Shared,
-    /// 小窗 in the tab bar, and on the mini window its ×.
+    /// 小窗 in the tab bar.
     Mini,
+    /// The mini window told to close from outside the program: it has no button for it.
     MiniClose,
     /// One of the game installs in 设置, and the row under them that picks a folder by hand.
     Game(usize),
@@ -994,6 +1206,8 @@ pub enum Hit {
     /// drag along; one of its swings.
     Replay,
     ReplayBattle,
+    /// Battle id and the displayed second of a post-battle swing.
+    ReplayTurn(Id, u32),
     Scrub,
     Node(usize),
     /// the user's own, ＋记一条, one of his lines to say anew or take away (newest first), and 展开全部 / 收起.
@@ -1098,8 +1312,15 @@ pub enum Update {
 pub struct View {
     pub tab: Tab,
     pub open: Option<(bool, usize)>,
+    /// A bit for each section of the opened player that is unfolded; the same for the next player opened, until the program ends.
+    pub sections: u8,
+    /// The roster's order while `prefs.sort` says one.
+    pub order: Option<Order>,
     /// 胜率解读: the page of its details that is open, and what is tracked. Both are of one battle.
     pub why: Option<WhyTab>,
+    pub contribution: Option<ContributionPick>,
+    pub contribution_from: Scroll,
+    pub estimate: contribution::Calculation,
     pub pin: Option<u8>,
     /// 小本本's page: whether the opened player's lines are all on show (opened person and open sections live in `Radar` / `Lists`).
     pub note_all: bool,
@@ -1110,6 +1331,8 @@ pub struct View {
     pub help: Option<usize>,
     pub help_cat: usize,
     pub help_tab: HelpTab,
+    /// 设置: the category of 全部设置 on show; none: 快捷设置.
+    pub topic: Option<Topic>,
     /// 导入好友分组: the groups ticked, a bit each by their place in `Lists::found`; the window asking whether the
     /// mod may go into the game is open, and for which of the two that use it.
     pub pick: u32,
@@ -1125,6 +1348,9 @@ pub struct View {
     pub breath: f32,
     /// Where the unread author-reply envelope is in its bounce cycle, 0 to 1.
     pub envelope: f32,
+    /// 界面设置 has not been clicked since the update that brought its presets, and glints on the envelope's clock (user,
+    /// 2026-12-31: "更新后界面设置闪光，点击过后不闪").
+    pub figs_new: bool,
     /// Number of unread author replies shown as the bouncing golden envelope in the nav bar.
     pub replies_unread: usize,
     /// Whether the author replies modal is open (scrolls by `log`).
@@ -1138,7 +1364,10 @@ pub struct View {
     pub capturing_hotkey: Option<usize>,
     pub hotkeys: [Option<HotkeyBind>; 2],
     pub hotkey_conflict: [bool; 2],
+    /// Leave the previous numbers labelled with their actual window while loading.
+    pub pending_days: Option<u16>,
     pub stats: Stats,
+    pub ship_filter: Option<ShipFilter>,
     /// Active battle mode shared by 战绩 and 历史; session-only.
     pub mode: recent::BattleMode,
     pub fx: Fx,
@@ -1259,8 +1488,11 @@ pub struct Page {
     pub side: Option<Bar>,
     /// How tall the two tables of 战绩 are drawn, and 胜率解读 under its heading: an unfolding starts from there.
     pub heights: [f32; 3],
-    /// Drawn `(x, w)` of the active nav tab underline (if an underlined tab is active).
-    pub nav_bar: Option<(f32, f32)>,
+    /// What `feel` goes by from one page to the next: the marks of its rows of choices as drawn, its tick boxes, and
+    /// the numbers that move, where they are going.
+    pub marks: Vec<feel::Seen>,
+    pub boxes: Vec<(Hit, bool)>,
+    pub gauges: [Option<f32>; 2],
 }
 
 pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
@@ -1341,11 +1573,11 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
         pen.bar(bar, &at, Hit::PaneBar, Color::hex(0xc3c7cd, 1.0));
     }
     // the tab bar stays where it is
-    let (_, overflow, more_rect, nav_bar) = nav(&mut pen, m, d, v);
+    let (_, overflow, more_rect) = nav(&mut pen, m, d, v);
     // underneath: the ground and the left column (or compact top summary bar)
     let mut items = std::mem::take(&mut pen.items);
     pen.section("ground");
-    pen.fill(pane_left, 0.0, w - pane_left, h, 0.0, if v.prefs.dark { dark::CANVAS } else { GROUND });
+    pen.fill(pane_left, 0.0, w - pane_left, h, 0.0, if v.prefs.dark { dark::canvas(v.prefs.dark_style) } else { GROUND });
     let side_bar = if compact {
         side::compact_bar(&mut pen, m, w, NAV, v);
         None
@@ -1375,13 +1607,24 @@ pub fn page(m: &Model, d: &Lists, v: &View, measure: &dyn TextMeasure) -> Page {
     update::share(&mut pen, v);
     notebook::ask_mod(&mut pen, d, v);
     pen.bubble(v);
-    if v.prefs.dark {
-        dark::apply(&mut pen.items[content_start..]);
+    let scrolled = [&pane, &pen.list, &pen.rows, &pen.ships, &pen.log, &side_bar].map(|b| b.as_ref().map(|b| b.area));
+    for (area, dy) in scrolled.into_iter().zip(v.fx.feel.pull).filter(|p| p.1 != 0.0) {
+        area.into_iter().for_each(|area| feel::pull(&mut pen, area, dy));
     }
+    let (marks, boxes) = (feel::glides(&mut pen, v), feel::boxes(&pen.items, &pen.hits));
+    if v.prefs.dark {
+        dark::apply(&mut pen.items[content_start..], v.prefs.dark_style);
+    }
+    let (body, top) = pen.body.clone();
+    feel::arrive(&mut pen.items[content_start..][body], top, &v.fx);
+    feel::touched(&mut pen, v);
     let wanted = PAGE_H + strip;
     let has_bar = pane.is_some();
-    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, has_bar, list: pen.list, rows: pen.rows, ships: pen.ships, log: pen.log, side: side_bar, heights: pen.heights, nav_bar }
+    Page { scene: Scene { height: v.size.1, items: pen.items }, hits: pen.hits, tips: pen.tips, spinning: pen.spinning, wanted, pane, has_bar, list: pen.list, rows: pen.rows, ships: pen.ships, log: pen.log, side: side_bar, heights: pen.heights, marks, boxes, gauges: pen.gauges }
 }
+
+/// Seconds of context before a turn selected on the post-battle page.
+pub(super) const TURN_LEAD: u32 = 15;
 
 /// Whether the page is of a finished battle that 录像回放 can be asked for.
 pub(super) fn can_replay(m: &Model, d: &Lists, v: &View) -> bool {
@@ -1401,15 +1644,16 @@ fn replay_tip(pen: &mut Pen, r: Rect, d: &Lists) {
 }
 
 /// The tab bar over the right pane. A battle opened from 战绩 or 历史 has the way back at the left, and that page is
-/// not repeated at the right. Returns `(figs_here, overflow_links, more_button_rect, nav_bar)`.
-fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String)>, Option<Rect>, Option<(f32, f32)>) {
+/// not repeated at the right. Returns `(figs_here, overflow_links, more_button_rect)`.
+fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String)>, Option<Rect>) {
     pen.section("nav");
     let compact = is_compact(v.size);
     let narrow = compact || recent::narrow(f64::from(v.size.0 - SIDE - 26.0));
     let top = 16.0;
-    let (gap, right_gap) = if narrow { (10.0, 8.0) } else { (22.0, 14.0) };
-    let start_x = if compact { 26.0 } else { SIDE + 26.0 };
-    let right_edge = v.size.0 - 26.0;
+    let (gap, right_gap) = if narrow { (S3, S2) } else { (S6, S4) };
+    let (start_x, right_edge) = pen.edges();
+    // the pane narrows for its scrollbar, the tab bar over it does not
+    let right_edge = right_edge.max(v.size.0 - 26.0 - INSET);
     let avail = (right_edge - start_x).max(0.0);
     // where the way back leads: a playback asked for from a battle goes back to it, and hides no page's link
     let (back, from) = match (d.playback.is_some(), v.replay_from) {
@@ -1422,7 +1666,9 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String
             _ => "← 历史",
         }), Some(Hit::Tab(v.from))),
     };
-    let back = back.map(|text| (Hit::Back, text));
+    let back = if v.contribution.is_some_and(|s| contribution::accepts(m, s)) {
+        Some((Hit::Contribution(None), if v.tab == Tab::Roster { "← 阵容" } else { "← 重点" }))
+    } else { back.map(|text| (Hit::Back, text)) };
     let tabs = [(Hit::Tab(Tab::Focus), "重点"), (Hit::Tab(Tab::Roster), "阵容"), (Hit::Tab(Tab::Numbers), "数据")];
     let allies_only = m.battle.as_ref().is_some_and(Battle::allies_only);
     let left_items: Vec<_> = back.into_iter().chain(tabs.into_iter().filter(|(hit, _)| !allies_only || *hit == Hit::Tab(Tab::Roster))).collect();
@@ -1465,40 +1711,27 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String
         w
     };
     let figs = if v.tab == Tab::Roster { figs_width(pen) } else { 0.0 };
-    let min_gap = 12.0;
+    let min_gap = S3;
+    // Tabs and links, a step down at a time as the width goes: the links first, as they matter less.
+    const STEPS: [(f32, f32); 4] = [(HEAD, TEXT), (HEAD, NOTE), (TEXT, NOTE), (NOTE, MICRO)];
+    let smallest = STEPS[STEPS.len() - 1];
     // The replay button stands in the left column. A window without one has it here, in the longest words there is room
     // for once every link is in the menu.
-    const PLAY: (f32, u16, Color) = (13.0, 600, WARN);
+    const PLAY: (f32, u16, Color) = (NOTE, 600, WARN);
     let play = (compact && can_replay(m, d, v)).then(|| {
         let words = match d.replay_at {
             Some(done) => [crate::lang::fmt("补算中 {}%", &[&done.to_string()]), format!("{done}%")],
             None => [crate::lang::t(if d.battle_replay_err.is_empty() { "▶ 复盘" } else { "没打开" }).into_owned(), "▶".into()],
         };
         let [long, short] = words.map(|t| (pen.wide(&t, PLAY) + 18.0, t));
-        if tabs_width(13.5) + 10.0 + long.0 + min_gap + right_width(&[], true, 12.5) <= avail { long } else { short }
+        if tabs_width(smallest.0) + S3 + long.0 + min_gap + right_width(&[], true, smallest.1) <= avail { long } else { short }
     });
-    let left_width = |tab_sz: f32| tabs_width(tab_sz) + play.as_ref().map_or(0.0, |p| 10.0 + p.0);
-    // Shrink font smoothly (15 -> 12.5 for right links, 18 -> 13.5 for left tabs) as width narrows.
-    let mut tab_sz = 18.0f32;
-    let mut link_sz = 15.0f32;
-    let need_full = left_width(tab_sz) + figs + if figs > 0.0 { 12.0 } else { 0.0 } + min_gap + right_width(&shown_links, false, link_sz);
-    if need_full > avail {
-        let need_no_figs = left_width(tab_sz) + min_gap + right_width(&shown_links, false, link_sz);
-        if need_no_figs > avail && need_no_figs > 0.0 {
-            let ratio = (avail / need_no_figs).clamp(0.75, 1.0);
-            tab_sz = (18.0 * ratio).clamp(13.5, 18.0);
-            link_sz = (15.0 * ratio).clamp(12.5, 15.0);
-        } else {
-            tab_sz = 15.0;
-            link_sz = 14.0;
-        }
-    }
-    // The proportional estimate also scales fixed gaps. Try the minimum font
-    // sizes before moving any real link into the menu.
-    if left_width(tab_sz) + min_gap + right_width(&shown_links, false, link_sz) > avail {
-        tab_sz = 13.5;
-        link_sz = 12.5;
-    }
+    let left_width = |tab_sz: f32| tabs_width(tab_sz) + play.as_ref().map_or(0.0, |p| S3 + p.0);
+    // The largest step with room for every link; only at the smallest do links move into the menu. 界面设置 does not count:
+    // the bar would change size from tab to tab.
+    let (tab_sz, link_sz) = STEPS.into_iter().find(|s| left_width(s.0) + min_gap + right_width(&shown_links, false, s.1) <= avail).unwrap_or(smallest);
+    // one baseline for both
+    let line = top + 24.0;
     let mut overflow: Vec<(Hit, String)> = Vec::new();
     for drop_hit in collapse_order {
         if left_width(tab_sz) + min_gap + right_width(&shown_links, !overflow.is_empty(), link_sz) <= avail {
@@ -1518,32 +1751,20 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String
         overflow.insert(0, (Hit::NavTheme, theme.to_string()));
     }
     let mut x = start_x;
-    let mut nav_bar = None;
     for (hit, text) in &left_items {
         let on = *hit == Hit::Tab(v.tab);
         let ink = choice(tab_sz, on, v.hover == Some(*hit));
         let w = pen.width(text, ink);
-        pen.text(text, x, top + 4.0 + base(27.0, tab_sz), Align::Left, ink);
+        pen.text(text, x, line, Align::Left, ink);
         if on {
-            nav_bar = Some((x, w));
+            pen.fill(x, top + 35.0, w, 2.0, 0.0, INK);
         }
         pen.hit(Rect::new(x, top, w, 37.0), *hit);
         x += w + gap;
     }
     let mut left_end = x - gap;
-    if let Some((tx, tw)) = nav_bar {
-        let (bx, bw) = match v.fx.nav_from {
-            Some((fx, fw)) if v.fx.nav < anim::INDICATOR_D => {
-                let t = anim::ease_at(&anim::INDICATOR, v.fx.nav, anim::INDICATOR_D);
-                (fx + (tx - fx) * t, (fw + (tw - fw) * t).max(0.0))
-            }
-            _ => (tx, tw),
-        };
-        nav_bar = Some((bx, bw));
-        pen.fill(bx, top + 35.0, bw, 2.0, 0.0, INK);
-    }
     if let Some((w, words)) = &play {
-        let r = Rect::new(left_end + 10.0, top + 7.0, *w, 24.0);
+        let r = Rect::new(left_end + S3, top + 7.0, *w, 24.0);
         let hover = v.hover == Some(Hit::ReplayBattle);
         let color = if let Some(done) = d.replay_at {
             pen.fill(r.x, r.y, r.w, r.h, 6.0, Color::hex(0xdce8fa, 1.0));
@@ -1566,9 +1787,9 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String
         replay_tip(pen, r, d);
         left_end = r.right();
     }
-    let figs_here = figs > 0.0 && left_end + 10.0 + figs + min_gap + taken <= right_edge;
+    let figs_here = figs > 0.0 && left_end + S3 + figs + min_gap + taken <= right_edge;
     if v.tab == Tab::Roster && figs_here {
-        figs_button(pen, left_end + 10.0, top + 4.0, v);
+        figs_button(pen, left_end + S3, top + 4.0, v);
     }
     let mut rx = right_edge;
     let mut more_rect = None;
@@ -1579,7 +1800,7 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String
         if v.nav_menu || v.hover == Some(Hit::NavMore) {
             pen.fill(rect.x, rect.y, rect.w, rect.h, 5.0, HOVER);
         }
-        pen.text("···", rect.x + rect.w / 2.0, top + 7.25 + base(22.5, link_sz), Align::Center, ink);
+        pen.text("···", rect.x + rect.w / 2.0, line, Align::Center, ink);
         pen.hit(rect, Hit::NavMore);
         more_rect = Some(rect);
         rx -= w + right_gap;
@@ -1596,7 +1817,10 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String
             theme_icon(pen, v, rx - w / 2.0, rect.y + rect.h / 2.0);
             pen.tip(rect, "set_dark");
         } else {
-            pen.text(text, rx, top + 7.25 + base(22.5, link_sz), Align::Right, ink);
+            pen.text(text, rx, line, Align::Right, ink);
+            if on && v.prefs.neutral_dark() {
+                pen.fill(rect.x, top + 35.0, rect.w, 2.0, 0.0, INK);
+            }
         }
         pen.hit(rect, *hit);
         rx -= w + right_gap;
@@ -1606,7 +1830,7 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String
         let ink = (link_sz, 600, Color { a: lit, ..LINK });
         pen.spinning = true;
         let w = pen.width("有新版", ink);
-        pen.text("有新版", rx, top + 7.25 + base(22.5, link_sz), Align::Right, ink);
+        pen.text("有新版", rx, line, Align::Right, ink);
         let rect = Rect::new(rx - w, top + 7.25, w, 22.5);
         pen.hit(rect, Hit::Check);
         pen.tip(rect, "nav_update");
@@ -1615,7 +1839,7 @@ fn nav(pen: &mut Pen, m: &Model, d: &Lists, v: &View) -> (bool, Vec<(Hit, String
     if has_unread_reply {
         draw_envelope(pen, rx, top + 7.25, v);
     }
-    (figs_here, overflow, more_rect, nav_bar)
+    (figs_here, overflow, more_rect)
 }
 
 fn theme_icon(pen: &mut Pen, v: &View, cx: f32, cy: f32) {
@@ -1670,9 +1894,9 @@ fn nav_menu(pen: &mut Pen, anchor: Rect, items: &[(Hit, String)], v: &View) {
     let item_h = 36.0;
     let w = items
         .iter()
-        .map(|(hit, t)| pen.width(t, (14.0, 500, INK)) + if *hit == Hit::NavTheme { 26.0 } else { 0.0 })
+        .map(|(hit, t)| pen.width(t, (TEXT, 600, INK)) + if *hit == Hit::NavTheme { 26.0 } else { 0.0 })
         .fold(96.0f32, f32::max)
-        + 28.0;
+        + 2.0 * S4;
     let h = items.len() as f32 * item_h + 8.0;
     let x = (anchor.right() - w).max(8.0);
     let y = anchor.bottom() + 6.0;
@@ -1681,13 +1905,14 @@ fn nav_menu(pen: &mut Pen, anchor: Rect, items: &[(Hit, String)], v: &View) {
     for (i, (hit, text)) in items.iter().enumerate() {
         let ry = y + 4.0 + i as f32 * item_h;
         let r = Rect::new(x + 4.0, ry, w - 8.0, item_h);
-        if v.hover == Some(*hit) || *hit == Hit::Tab(v.tab) {
-            pen.fill(r.x, r.y, r.w, r.h, 5.0, HOVER);
+        let on = *hit == Hit::Tab(v.tab);
+        if v.hover == Some(*hit) || on {
+            pen.fill(r.x, r.y, r.w, r.h, 5.0, if on && v.prefs.neutral_dark() { dark::SELECTED } else { HOVER });
         }
         if *hit == Hit::NavTheme {
-            theme_icon(pen, v, x + w - 23.0, ry + item_h / 2.0);
+            theme_icon(pen, v, x + w - S4 - 9.0, ry + item_h / 2.0);
         }
-        pen.text(text, x + 14.0, ry + base(item_h, 14.0), Align::Left, choice(14.0, *hit == Hit::Tab(v.tab), v.hover == Some(*hit)));
+        pen.text(text, x + S4, ry + base(item_h, TEXT), Align::Left, choice(TEXT, on, v.hover == Some(*hit)));
         pen.hit(r, *hit);
     }
     // Backdrop hit after menu items (so menu items win first), and both prepended ahead of underlying page hits.
@@ -1695,22 +1920,39 @@ fn nav_menu(pen: &mut Pen, anchor: Rect, items: &[(Hit, String)], v: &View) {
     pen.hits.extend(before_hits);
 }
 
-const FIGS_INK: (f32, u16, Color) = (14.0, 700, Color::hex(0xfafdff, 1.0));
+const FIGS_INK: (f32, u16, Color) = (NOTE, 600, Color::hex(0xfafdff, 1.0));
 const FIGS_H: f32 = 30.0;
 
 fn figs_width(pen: &Pen) -> f32 {
     pen.width("界面设置", FIGS_INK) + 2.0 * 10.0 + 18.0 + 6.0
 }
 
+impl View {
+    /// 界面设置 is to be noticed: drawn, not clicked yet, and the pointer not on it already.
+    pub fn glints(&self) -> bool {
+        self.figs_new && self.tab == Tab::Roster && self.hover != Some(Hit::Figs)
+    }
+}
+
+/// How bright the ring around 界面设置 is: two flashes, then a rest.
+pub fn figs_glint(v: &View) -> f32 {
+    let p = v.envelope.rem_euclid(1.0);
+    if v.glints() && p < 0.28 { (p / 0.14 * std::f32::consts::PI).sin().abs() } else { 0.0 }
+}
+
 fn figs_button(pen: &mut Pen, x: f32, y: f32, v: &View) {
     let r = Rect::new(x, y, figs_width(pen), FIGS_H);
+    let glint = figs_glint(v);
+    if glint > 0.0 {
+        for (out, a) in [(4.0, 0.35), (2.0, 1.0)] {
+            let rect = Rect::new(x - out, y - out, r.w + 2.0 * out, r.h + 2.0 * out);
+            pen.item(Kind::Border { rect, radius: 6.0 + out, color: Color::hex(0xf4be37, a * glint), width: 2.0 });
+        }
+    }
     let bg = if v.hover == Some(Hit::Figs) { 0x1a6795 } else { 0x154b73 };
-    let t = anim::ease_at(&anim::PODIUM_SPRING, v.fx.figs_press, anim::FIGS_PRESS_D);
-    pen.with_group(0.0, 0.0, 0.96 + 0.04 * t, (x + r.w / 2.0, y + r.h / 2.0), 1.0, |pen| {
-        pen.fill(x, y, r.w, r.h, 6.0, Color::hex(bg, 1.0));
-        pen.item(Kind::Icon { icon: Icon::Gear, rect: Rect::new(x + 10.0, y + 6.0, 18.0, 18.0), color: FIGS_INK.2, rotation: 0.0 });
-        pen.text("界面设置", x + 34.0, y + base(r.h, FIGS_INK.0), Align::Left, FIGS_INK);
-    });
+    pen.fill(x, y, r.w, r.h, 6.0, Color::hex(bg, 1.0));
+    pen.item(Kind::Icon { icon: Icon::Gear, rect: Rect::new(x + 10.0, y + 6.0, 18.0, 18.0), color: FIGS_INK.2, rotation: 0.0 });
+    pen.text("界面设置", x + 34.0, y + base(r.h, FIGS_INK.0), Align::Left, FIGS_INK);
     pen.hit(r, Hit::Figs);
     pen.tip(r, "figs");
 }
@@ -1720,17 +1962,18 @@ fn body(pen: &mut Pen, m: &Model, d: &Lists, v: &View, mut y: f32) -> f32 {
     pen.section("page");
     let figs_here = v.tab != Tab::Roster || nav(&mut Pen::new(v, pen.measure), m, d, v).0;
     // going from page to page: the old one slides away and fades, the new one comes in from the other side
-    let (fx, dir) = (v.fx, v.fx.dir);
-    let (alpha, dx) = if fx.leave < anim::PAGE_LEAVE_D {
-        let t = anim::ease_at(&anim::PAGE_LEAVE, fx.leave, anim::PAGE_LEAVE_D);
-        (1.0 - t, -10.0 * dir * t)
-    } else {
-        let s = anim::ease_at(&anim::PAGE_SLIDE, fx.arrive, anim::PAGE_SLIDE_D);
-        let a = anim::ease_at(&anim::PAGE_FADE, fx.arrive, anim::PAGE_FADE_D);
-        (a, 14.0 * dir * (1.0 - s))
-    };
-    let mut bottom = y;
+    let (fx, top) = (v.fx, y);
+    let t = if fx.leave < anim::PAGE_LEAVE_D { anim::ease_at(&anim::PAGE_LEAVE, fx.leave, anim::PAGE_LEAVE_D) } else { 0.0 };
+    let (alpha, dx) = (1.0 - t, -10.0 * fx.dir * t);
+    let (mut bottom, first) = (y, pen.items.len());
     pen.with_group(dx, 0.0, 1.0, (0.0, 0.0), alpha, |pen| {
+        if v.contribution.is_some() && matches!(v.tab, Tab::Focus | Tab::Roster)
+            && let Some(b) = m.battle.as_ref()
+            && let Some(end) = contribution::draw(pen, m, b, v, y)
+        {
+            bottom = end;
+            return;
+        }
         // 界面设置 with no room in the tab bar: on a row of its own, at the right
         if v.tab == Tab::Roster && !figs_here {
             let w = figs_width(pen);
@@ -1751,17 +1994,18 @@ fn body(pen: &mut Pen, m: &Model, d: &Lists, v: &View, mut y: f32) -> f32 {
             },
         };
     });
+    pen.body = (first..pen.items.len(), top);
     bottom
 }
 
 /// A line in place of a page that has nothing to show yet.
 fn note(pen: &mut Pen, y: f32, text: &str, spin: bool) -> f32 {
-    let (x, line) = (pen.pane.0 + 2.0, y + 8.0 + 24.0 + base(24.0, 16.0));
+    let (x, line) = (pen.edges().0, y + S2 + S6 + base(LH, BODY));
     if spin {
         pen.spin(x, line);
     }
-    pen.text(text, x + if spin { 21.0 } else { 0.0 }, line, Align::Left, (16.0, 400, MUTE));
-    y + 8.0 + 72.0
+    pen.text(text, x + if spin { 21.0 } else { 0.0 }, line, Align::Left, (BODY, 400, MUTE));
+    y + S2 + 3.0 * LH
 }
 #[cfg(test)] mod mini_opacity_tests;
 

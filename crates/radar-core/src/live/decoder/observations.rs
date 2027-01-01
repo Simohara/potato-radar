@@ -205,6 +205,8 @@ mod quality;
 mod setup;
 mod signals;
 mod stock;
+mod sink_prefix;
+pub use sink_prefix::{SinkCursor, SinkEvent, SinkObservation};
 pub use joint_export::{JointCursor, JointWatermark};
 use properties::Buff;
 
@@ -252,7 +254,7 @@ impl Trace {
             }
             return;
         }
-        if !self.ships.contains_key(&id) && self.ships.len() >= MAX_SEATS {
+        if self.ships.len() >= MAX_SEATS && !self.ships.contains_key(&id) {
             for key in ["visibility", "health", "positions", "attitude", "motion"] {
                 self.channels.limit(key, "seat_limit", Some(clock), self.sec);
             }
@@ -339,21 +341,21 @@ impl Trace {
                 return;
             }
         }
-        let get = |key| ent.get(&d.defs, key);
-        let num = |key| get(key).and_then(number);
-        let int = |key| get(key).and_then(Value::int);
-        let hp = num("health").filter(|v| *v >= 0.0);
-        let alive = int("isAlive").filter(|v| matches!(v, 0 | 1));
+        // by their places among a ship's properties (`HotDefs`), not looked up by name for every packet
+        let (hot, placed) = (&d.hot, Some(ent.def) == d.hot.vehicle_def);
+        let at = |place: Option<usize>, name: &str| if placed { ent.get_at(place) } else { ent.get(&d.defs, name) };
+        let hp = at(hot.vehicle_health, "health").and_then(number).filter(|v| *v >= 0.0);
+        let alive = at(hot.vehicle_is_alive, "isAlive").and_then(Value::int).filter(|v| matches!(v, 0 | 1));
         if kind == 5 || last.health != Some((hp, alive)) {
             row!(self, clock, state.health, id, hp, alive);
             last.health = Some((hp, alive));
         }
         let motion = (
-            num("regeneratedHealth"),
-            num("regenCrewHpLimit"),
-            int("burningFlags"),
-            num("serverSpeedRaw"),
-            num("maxServerSpeedRaw"),
+            at(hot.vehicle_regen_used, "regeneratedHealth").and_then(number),
+            at(hot.vehicle_regen_limit, "regenCrewHpLimit").and_then(number),
+            at(hot.vehicle_burning, "burningFlags").and_then(Value::int),
+            at(hot.vehicle_speed, "serverSpeedRaw").and_then(number),
+            at(hot.vehicle_max_speed, "maxServerSpeedRaw").and_then(number),
         );
         let changed = last.motion.is_none_or(|m| (m.0, m.1, m.2) != (motion.0, motion.1, motion.2));
         let fast_regen = changed && last.motion.is_some_and(|m| m.2 == motion.2) && clock < last.motion_due;

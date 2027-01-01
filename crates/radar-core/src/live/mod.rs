@@ -7,13 +7,16 @@
 //! `due::Due` says what a player should have dealt by now, `alerts` who stands out against that right now
 pub mod alerts;
 pub mod away;
+mod checked;
 pub mod decoder;
 pub mod defs;
 pub mod divisions;
 pub mod due;
+pub mod ids;
 pub mod lesta;
 pub mod model;
 mod pickle;
+pub mod probe;
 pub mod replay;
 pub mod swings;
 mod value;

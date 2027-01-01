@@ -321,6 +321,7 @@ use std::{
 };
 
 mod results;
+pub mod contribution;
 pub(crate) use results::{blame_evidence, own_settlement_stats, parse_schema_layout, wg_potential_from_label, wg_potential_from_row, Potential};
 
 fn parse_client_major_minor(v: &Value) -> Option<(u16, u16)> {

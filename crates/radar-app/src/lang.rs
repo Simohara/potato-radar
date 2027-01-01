@@ -152,6 +152,12 @@ pub fn fmt(zh: &str, args: &[&str]) -> String {
     TABLE.fmt(zh, args, now())
 }
 
+/// How many characters of `zh` the language of this thread still says in Chinese; kanji are not counted for it.
+#[cfg(test)]
+pub(crate) fn left(zh: &str) -> usize {
+    TABLE.said(zh, now(), 3).1
+}
+
 /// Chinese and Japanese script, and their punctuation: what a Chinese text has and an English one has not.
 fn han(c: char) -> bool {
     c >= '\u{2e80}'
@@ -210,6 +216,7 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("进度", ["Progress", "進捗", "進度"]),
     ("需胜", ["Wins needed", "必要勝数", "需勝"]),
     ("预计", ["Projected", "予測", "預計"]),
+    ("现在查到的战绩，不是开局那时的。", ["Stats as of now, not from when the battle started.", "現在の戦績です。開戦時点のものではありません。", "現在查到的戰績，不是開局那時的。"]),
     ("支援有功", ["Key Support", "支援で貢献", "支援有功"]),
     ("战术贡献突出", ["Tactical contribution", "戦術面での貢献", "戰術貢獻突出"]),
     ("对驱逐侦察伤害 {}", ["Spotting damage against destroyers {}", "駆逐艦への観測ダメージ {}", "對驅逐艦的偵察傷害 {}"]),
@@ -235,11 +242,11 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("清除", ["Clear", "解除", "清除"]),
     ("快捷键冲突", ["Hotkey conflict", "キー競合", "快捷鍵衝突"]),
     (
-        "按 80% 到 110% 整体缩放界面文字与窗口大小，方便高分屏或小屏观看。",
+        "按 80% 到 200% 整体缩放界面文字与窗口大小，方便高分屏或小屏观看。",
         [
-            "Scale the entire UI and window from 80% to 110% for high-DPI or compact screens.",
-            "UI全体とウィンドウサイズを80%〜110%で拡大縮小します。",
-            "按 80% 到 110% 整體縮放介面文字與視窗大小，方便高分屏或小螢幕觀看。",
+            "Scale the entire UI and window from 80% to 200% for high-DPI or compact screens.",
+            "UI全体とウィンドウサイズを80%〜200%で拡大縮小します。",
+            "按 80% 到 200% 整體縮放介面文字與視窗大小，方便高分屏或小螢幕觀看。",
         ],
     ),
     ("最近", ["Recent", "最近", "最近"]),
@@ -247,15 +254,6 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("莱服暂不支持主播模式", ["Streamer mode is not supported on Lesta", "Lesta では配信者モード非対応", "萊服暫不支援主播模式"]),
     ("莱服暂不支持导入好友分组", ["Importing friend groups is not supported on Lesta", "Lesta ではフレンドグループの取り込み非対応", "萊服暫不支援匯入好友分組"]),
     ("导入 ApeRadar 名单", ["Import ApeRadar WatchList", "ApeRadar リスト取込", "匯入 ApeRadar 名單"]),
-    ("选 WatchList.json 导入 ›", ["Pick WatchList.json ›", "WatchList.json を選択 ›", "選 WatchList.json 匯入 ›"]),
-    (
-        "选要导入的分组，点右侧标签可改导入后的标签",
-        [
-            "Pick groups to import; click the right tag to remap",
-            "取り込む区分を選択（右のタグで変更可）",
-            "選要匯入的分組，點右側標籤可改匯入後的標籤",
-        ],
-    ),
     ("ApeRadar 关注名单 (*.json)", ["ApeRadar WatchList (*.json)", "ApeRadar ウォッチリスト (*.json)", "ApeRadar 關注名單 (*.json)"]),
     ("正面", ["Positive", "好印象", "正面"]),
     ("负面", ["Negative", "要注意", "負面"]),
@@ -550,15 +548,6 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("发挥是平时的 {}倍", ["{}x own usual", "普段の {}倍", "發揮是平時的 {}倍"]),
     ("发挥是普通玩家的 {}倍", ["{}x an average player", "平均プレイヤーの {}倍", "發揮是普通玩家的 {}倍"]),
     ("队内经验第 {} / {}", ["Team XP #{} / {}", "チームEXP {} / {}位", "隊內經驗第 {} / {}"]),
-    ("这一边裸经验最高的人", ["Top Base XP on this side", "この側の基本EXPトップ", "這一邊裸經驗最高的人"]),
-    (
-        "胜率贡献按赛前战绩算，不看这局表现；发挥是这局伤害和裸经验跟自己平时比。",
-        [
-            "WR Impact comes from the stats before the battle, not from how it went. The multiple is this battle's damage and Base XP against their own usual.",
-            "勝率貢献は開戦前の戦績から計算し、この試合の内容は含みません。倍率はこの試合の与ダメと基本EXPを普段の自分と比べたものです。",
-            "勝率貢獻按賽前戰績算，不看這場表現；發揮是這場傷害和裸經驗跟自己平時比。",
-        ],
-    ),
     (
         "看不到战绩，不知道平时打多少，发挥是跟开同一条船的普通玩家比。",
         [
@@ -568,13 +557,15 @@ const EXTRA: &[(&str, [&str; 3])] = &[
         ],
     ),
     ("命中", ["Hit Rate", "命中", "命中"]),
+    ("侦察", ["Spotting", "偵察", "偵察"]),
+    ("本机不足 3 场", ["<3 battles on this PC", "このPCに3戦未満", "本機不足 3 場"]),
     ("第二名", ["Runner-up", "2位", "第二名"]),
     (
-        "这局和你开这条船平时的平均比。竖线是平时，条过了竖线就是比平时高，条满是平时的2倍。",
+        "这局和你开这条船平时的平均比。竖线是平时，条过了竖线就是比平时高，条满是平时的2倍。写着「本机不足 3 场」的，是这局之前本机记下的这条船的随机战不到3场，算不出平时；可到设置页「导入录像」补齐，录像已删的补不回来。",
         [
-            "This battle against your usual average in this ship. The upright mark is your average; a full bar is twice that.",
-            "この艦での普段の平均との比較です。縦線が普段の値で、バーが線を越えれば普段より上、満タンで普段の2倍です。",
-            "這局和你開這艘船平時的平均比。直線是平時，條過了直線就是比平時高，條滿是平時的2倍。",
+            "This battle against your usual average in this ship. The upright mark is your average; a full bar is twice that. \"<3 battles on this PC\" means too few random battles in this ship were on record here before this one to average; Import Replays in Settings adds those whose replay files still exist.",
+            "この艦での普段の平均との比較です。縦線が普段の値で、バーが線を越えれば普段より上、満タンで普段の2倍です。「このPCに3戦未満」は、この戦闘より前にこのPCに記録されたこの艦のランダム戦が3戦に満たず、普段の値を出せないという意味です。設定の「リプレイ取込」で補えますが、削除済みのリプレイは戻せません。",
+            "這局和你開這艘船平時的平均比。直線是平時，條過了直線就是比平時高，條滿是平時的2倍。寫著「本機不足 3 場」的，是這局之前本機記下的這艘船的隨機戰不到3場，算不出平時；可到設定頁「匯入重播」補齊，重播已刪的補不回來。",
         ],
     ),
     ("全部账号", ["All accounts", "全アカウント", "全部帳號"]),
@@ -603,33 +594,75 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("小班长", ["Top Tier", "小トップ", "小班長"]),
     ("大班长局", ["Big top-tier room", "大トップ戦", "大班長局"]),
     ("{} 级进 {} 级房", ["T{} in T{} room", "{}で{}戦", "{} 級進 {} 級房"]),
-    ("{} 级进 ★ 房", ["T{} in ★ room", "{}で★戦", "{} 級進 ★ 房"]),
+    ("{} 级进超战房", ["T{} in supership room", "{}で超艦艇戦", "{} 級進超級艦艇房"]),
+    ("{}–超战房", ["T{}–supership room", "{}–超艦艇戦", "{}–超級艦艇房"]),
+    ("全超战房", ["All-supership room", "全超艦艇戦", "全超級艦艇房"]),
     ("壮丁房", ["Bottom-tier room", "格下戦", "壯丁房"]),
-    ("伤害打到同船平均 {} 倍、裸经验全队第一，硬生生以下克上", ["{}x ship avg dmg & top Base XP — true giant killer", "同艦平均{}倍の与ダメとチーム内基本EXP1位で格上食い", "傷害打到同船平均 {} 倍、裸經驗全隊第一，硬生生以下克上"]),
-    ("伤害同船平均 {} 倍", ["{}x ship avg dmg", "与ダメ同艦平均 {}倍", "傷害同船平均 {} 倍"]),
-    ("队内经验打到第 {}", ["team Base XP #{}", "チーム基本EXP {}位", "隊內經驗打到第 {}"]),
-    ("带走 {} 条船", ["sank {}", "{} 隻撃沈", "帶走 {} 艘船"]),
-    ("经验排第 {} 尽力了", ["team Base XP #{} — tried hard", "基本EXP {}位で奮闘", "經驗排第 {} 盡力了"]),
-    ("才 {} 就白给了", ["sunk at {}", "{}で沈没", "才 {} 就白給了"]),
-    ("拿着班长船先回港", ["first back to port in a top-tier ship", "トップ艦で真っ先に沈没", "拿著班長船先回港"]),
-    ("白当班长了", ["wasted top-tier slot", "トップ艦を活かせず", "白當班長了"]),
-    ("这局白当班长还背了锅", ["blamed despite sailing top tier", "トップ艦で戦犯マーク", "這局白當班長還背了鍋"]),
-    ("{} 遭 {} 船集火", ["focused by {} ships at {}", "{}で {} 隻に集中砲火", "{} 遭 {} 船集火"]),
-    ("潜在 {} 后早沉", ["sunk early after {} potential", "{} の潜在ダメを受け早沈", "潛在 {} 後早沉"]),
-    ("{} 抗压潜在 {} 后早沉", ["sunk early at {} after {} potential", "{}で潜在 {} を受けて早沈", "{} 抗壓潛在 {} 後早沉"]),
-    ("不算背锅", ["not to blame", "戦犯免除", "不算背鍋"]),
-    ("双重坐牢", ["double grind", "二重苦", "雙重坐牢"]),
-    ("{} 被高级船送走", ["sent back at {} by higher tiers", "{}に格上艦に撃沈", "{} 被高級船送走"]),
-    ("小船难扛", ["rough as bottom tier", "格下では耐えきれず", "小船難扛"]),
-    ("小船纯坐牢", ["rough bottom-tier grind", "格下で苦戦", "小船純坐牢"]),
-    ("（班长打低级船吃经验惩罚，裸经验会偏低）", [" (top-tier XP penalty lowers Base XP)", "（格下への与ダメはEXP補正で低めに出ます）", "（班長打低級船吃經驗懲罰，裸經驗會偏低）"]),
-    ("跨级分房：大壮丁 {}/{} 局、大班长 {} 局", ["Tier spread: {}/{} big bottom, {} big top", "マッチ帯：大格下 {}/{} 戦・大トップ {} 戦", "跨級分房：大壯丁 {}/{} 局、大班長 {} 局"]),
-    ("跨级分房：大壮丁 {}/{} 局", ["Tier spread: {}/{} big bottom", "マッチ帯：大格下 {}/{} 戦", "跨級分房：大壯丁 {}/{} 局"]),
-    ("跨级分房：大班长 {}/{} 局", ["Tier spread: {}/{} big top", "マッチ帯：大トップ {}/{} 戦", "跨級分房：大班長 {}/{} 局"]),
+    // reasons with the room in them, each sentence whole: put together from clauses they read as scraps, and one
+    // clause without its line stays in Chinese
+    ("赢了，{}，伤害打到同船平均 {} 倍、裸经验全队第一，硬生生以下克上。", ["Won ({}) with {}× ship average damage and the team's top Base XP — true giant killer.", "勝利（{}）。同艦平均の {} 倍のダメージに基本EXPもチーム1位、見事な格上食い。", "贏了，{}，傷害打到同船平均 {} 倍、基本經驗全隊第一，硬生生以下克上。"]),
+    ("赢了，{}，伤害同船平均 {} 倍，队内经验打到第 {rank}。", ["Won ({}) with {}× ship average damage, #{rank} on team XP.", "勝利（{}）。与ダメは同艦平均の {} 倍、味方内EXP {rank}位。", "贏了，{}，傷害同船平均 {} 倍，隊內經驗打到第 {rank}。"]),
+    ("赢了，{}，伤害打到同船平均 {} 倍。", ["Won ({}), dealing {}× ship average damage.", "勝利（{}）。同艦平均の {} 倍のダメージ。", "贏了，{}，傷害打到同船平均 {} 倍。"]),
+    ("赢了，{}，带走 {} 条船。", ["Won ({}) with {} kills.", "勝利（{}）。{} 隻撃沈。", "贏了，{}，擊沉 {} 艘船。"]),
+    ("赢了，{}，伤害打到同船平均 {} 倍，带走 {} 条船。", ["Won ({}) with {}× ship average damage and {} kills.", "勝利（{}）。同艦平均の {} 倍のダメージで {} 隻撃沈。", "贏了，{}，傷害打到同船平均 {} 倍，擊沉 {} 艘船。"]),
+    ("输了，{}，伤害打到同船平均 {} 倍，经验排第 {rank} 尽力了。", ["Lost ({}) despite {}× ship average damage and #{rank} on team XP — tried hard.", "敗北（{}）。同艦平均の {} 倍のダメージ、EXP {rank}位で十分健闘した。", "輸了，{}，傷害打到同船平均 {} 倍，經驗排第 {rank} 盡力了。"]),
+    ("输了，{}，才 {life} 就白给了，拿着班长船先回港。", ["Lost ({}), sunk at {life} — first back to port in a top-tier ship.", "敗北（{}）。わずか {life} で沈没、トップ艦で真っ先に帰港。", "輸了，{}，才 {life} 就送頭，拿著班長船先回港。"]),
+    ("输了，{}，伤害才同船平均 {} 倍，白当班长了。", ["Lost ({}) with only {}× ship average damage — wasted top tier.", "敗北（{}）。与ダメは同艦平均の {} 倍止まり、トップ艦を活かせず。", "輸了，{}，傷害才同船平均 {} 倍，白當班長了。"]),
+    ("输了，{}，这局白当班长还背了锅。", ["Lost ({}), tagged Thrower despite sailing top tier.", "敗北（{}）。トップ艦を活かせず戦犯判定。", "輸了，{}，這局白當班長還背了鍋。"]),
+    ("输了，{room_txt}，{life} 遭 {} 船集火，潜在 {} 后早沉，不算背锅。", ["Lost ({room_txt}), sunk early at {life}, focused by {} ships after {} potential damage — not to blame.", "敗北（{room_txt}）。{life} に {} 隻の集中砲火、潜在 {} を受けて早期沈没、戦犯免除。", "輸了，{room_txt}，{life} 遭 {} 船集火，潛在 {} 後早沉，不算背鍋。"]),
+    ("输了，{room_txt}，{life} 遭 {} 船集火早沉，不算背锅。", ["Lost ({room_txt}), sunk early at {life}, focused by {} ships — not to blame.", "敗北（{room_txt}）。{life} に {} 隻の集中砲火で早期沈没、戦犯免除。", "輸了，{room_txt}，{life} 遭 {} 船集火早沉，不算背鍋。"]),
+    ("输了，{room_txt}，{life} 抗压潜在 {} 后早沉，不算背锅。", ["Lost ({room_txt}), sunk early at {life} after {} potential damage — not to blame.", "敗北（{room_txt}）。{life} に潜在 {} を受けて早期沈没、戦犯免除。", "輸了，{room_txt}，{life} 抗壓潛在 {} 後早沉，不算背鍋。"]),
+    ("输了，{room_txt}，分房优劣 {}，双重坐牢。", ["Lost ({room_txt}) with {} MM Balance — double grind.", "敗北（{room_txt}）。マッチ運 {} との二重苦。", "輸了，{room_txt}，分房優劣 {}，雙重坐牢。"]),
+    ("输了，{room_txt}，{life} 被高级船送走，小船难扛。", ["Lost ({room_txt}), sunk at {life} by higher tiers — rough as bottom tier.", "敗北（{room_txt}）。{life} に格上艦に撃沈され、格下では耐えきれず。", "輸了，{room_txt}，{life} 被高級船送走，小船難扛。"]),
+    ("输了，{room_txt}，队内经验排第 {rank}（倒数 {bottom_n} 名）。", ["Lost ({room_txt}), finishing #{rank} on team XP (bottom {bottom_n}).", "敗北（{room_txt}）。味方内EXP {rank}位（下位{bottom_n}名）。", "輸了，{room_txt}，隊內經驗排第 {rank}（倒數 {bottom_n} 名）。"]),
+    ("输了，{room_txt}，伤害才打到同船平均 {} 倍。", ["Lost ({room_txt}) with only {}× ship average damage.", "敗北（{room_txt}）。与ダメが同艦平均の {} 倍止まり。", "輸了，{room_txt}，傷害才打到同船平均 {} 倍。"]),
+    ("输了，{room_txt}，小船纯坐牢。", ["Lost ({room_txt}) — a rough bottom-tier grind.", "敗北（{room_txt}）。格下で苦戦。", "輸了，{room_txt}，小船純坐牢。"]),
+    ("（班长打低级船吃经验惩罚，裸经验会偏低）", ["(top-tier XP penalty lowers Base XP)", "（格下への与ダメはEXP補正で低めに出ます）", "（班長打低級船吃經驗懲罰，裸經驗會偏低）"]),
+    ("顺风 {} 局全赢", ["{} favored (all won)", "順風 {} 戦全勝", "順風 {} 場全贏"]),
+    ("顺风 {} 局全输", ["{} favored (all lost)", "順風 {} 戦全敗", "順風 {} 場全輸"]),
+    ("顺风 {} 局赢了", ["{} favored (won)", "順風 {} 戦は勝ち", "順風 {} 場贏了"]),
+    ("顺风 {} 局输了", ["{} favored (lost)", "順風 {} 戦は負け", "順風 {} 場輸了"]),
+    ("顺风 {} 局赢 {} 局", ["{} favored ({} won)", "順風 {} 戦 {} 勝", "順風 {} 場贏 {} 場"]),
+    ("逆风 {} 局全赢", ["{} uphill (all won)", "逆風 {} 戦全勝", "逆風 {} 場全贏"]),
+    ("逆风 {} 局全输", ["{} uphill (all lost)", "逆風 {} 戦全敗", "逆風 {} 場全輸"]),
+    ("逆风 {} 局赢了", ["{} uphill (won)", "逆風 {} 戦は勝ち", "逆風 {} 場贏了"]),
+    ("逆风 {} 局输了", ["{} uphill (lost)", "逆風 {} 戦は負け", "逆風 {} 場輸了"]),
+    ("逆风 {} 局赢 {} 局", ["{} uphill ({} won)", "逆風 {} 戦 {} 勝", "逆風 {} 場贏 {} 場"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁", ["Of {} battles, {} had me bottom tier", "{} 戦中 {} 戦が大格下", "{} 場裡 {} 場被抓去高階房當壯丁"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，全场就我坐小孩那桌", ["Of {} battles, {} had me bottom tier: just me at the kids' table", "{} 戦中 {} 戦が大格下、一人だけお子様席", "{} 場裡 {} 場被抓去高階房當壯丁，全場就我坐小孩那桌"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，像小学生误入高考考场", ["Of {} battles, {} had me bottom tier: a first grader sitting the college entrance exam", "{} 戦中 {} 戦が大格下、大学入試に迷い込んだ小学生の気分", "{} 場裡 {} 場被抓去高階房當壯丁，像小學生誤入學測考場"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，别人开大炮，我拿呲水枪", ["Of {} battles, {} had me bottom tier: they brought cannons, I brought a squirt gun", "{} 戦中 {} 戦が大格下、相手は大砲、こちらは水鉄砲", "{} 場裡 {} 場被抓去高階房當壯丁，別人開大砲，我拿水槍"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，进门先喊了一圈叔叔好", ["Of {} battles, {} had me bottom tier: I said \"good evening, sir\" to everyone on the way in", "{} 戦中 {} 戦が大格下、まずは先輩方への挨拶回りから", "{} 場裡 {} 場被抓去高階房當壯丁，進門先喊了一圈叔叔好"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，说好来凑人数，还真有人打我", ["Of {} battles, {} had me bottom tier: I was only there to fill a seat, and they actually shot me", "{} 戦中 {} 戦が大格下、数合わせのはずが、本当に撃たれた", "{} 場裡 {} 場被抓去高階房當壯丁，說好來湊人數，還真有人打我"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，对面的炮弹都比我个头大", ["Of {} battles, {} had me bottom tier: even their shells are bigger than me", "{} 戦中 {} 戦が大格下、飛んでくる砲弾のほうが自分より大きい", "{} 場裡 {} 場被抓去高階房當壯丁，對面的砲彈都比我個頭大"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，像拿着儿童票进了鬼屋", ["Of {} battles, {} had me bottom tier: a haunted house on a child ticket", "{} 戦中 {} 戦が大格下、子ども料金でお化け屋敷に入った気分", "{} 場裡 {} 場被抓去高階房當壯丁，像拿著兒童票進了鬼屋"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，门卫都认识我了", ["Of {} battles, {} had me bottom tier: the doorman knows me by now", "{} 戦中 {} 戦が大格下、もう守衛さんに顔を覚えられた", "{} 場裡 {} 場被抓去高階房當壯丁，警衛都認識我了"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，就差给我办张月卡", ["Of {} battles, {} had me bottom tier: they might as well sell me a monthly pass", "{} 戦中 {} 戦が大格下、そろそろ定期券を発行してほしい", "{} 場裡 {} 場被抓去高階房當壯丁，就差給我辦張月票"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，食堂阿姨都记得我不吃香菜", ["Of {} battles, {} had me bottom tier: the lunch lady knows I skip the cilantro", "{} 戦中 {} 戦が大格下、食堂のおばちゃんがパクチー抜きを覚えてくれた", "{} 場裡 {} 場被抓去高階房當壯丁，自助餐阿姨都記得我不吃香菜"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，拖鞋和牙刷都放那边了", ["Of {} battles, {} had me bottom tier: my slippers and toothbrush live there now", "{} 戦中 {} 戦が大格下、スリッパと歯ブラシも向こうに置いてある", "{} 場裡 {} 場被抓去高階房當壯丁，拖鞋和牙刷都放那邊了"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，再抓下去该给我交社保了", ["Of {} battles, {} had me bottom tier: any more and they owe me a pension", "{} 戦中 {} 戦が大格下、これ以上続くなら社会保険に入れてほしい", "{} 場裡 {} 場被抓去高階房當壯丁，再抓下去該幫我保勞保了"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，点名册上都有我学号了", ["Of {} battles, {} had me bottom tier: I'm on their class roster now", "{} 戦中 {} 戦が大格下、出席簿に自分の名前が載っていた", "{} 場裡 {} 場被抓去高階房當壯丁，點名簿上都有我的學號了"]),
+    ("{} 局里 {} 局被抓去高级房当壮丁，我妈以为我换单位了", ["Of {} battles, {} had me bottom tier: my mom thinks I changed jobs", "{} 戦中 {} 戦が大格下、母に転職したと思われている", "{} 場裡 {} 場被抓去高階房當壯丁，我媽以為我換工作了"]),
+    ("{} 局里 {} 局当班长", ["Of {} battles, {} had me top tier", "{} 戦中 {} 戦が大トップ", "{} 場裡 {} 場當班長"]),
+    ("{} 局里 {} 局当班长，满级大号回了新手村", ["Of {} battles, {} had me top tier: a maxed-out main back in the starter village", "{} 戦中 {} 戦が大トップ、レベルカンストで始まりの村に帰ってきた", "{} 場裡 {} 場當班長，滿級大號回了新手村"]),
+    ("{} 局里 {} 局当班长，像高三学长混进初中运动会", ["Of {} battles, {} had me top tier: a high school senior at a middle school track meet", "{} 戦中 {} 戦が大トップ、中学の運動会に紛れ込んだ高校三年生", "{} 場裡 {} 場當班長，像高三學長混進國中運動會"]),
+    ("{} 局里 {} 局当班长，对面看我像看教导主任", ["Of {} battles, {} had me top tier: they look at me like I'm the principal", "{} 戦中 {} 戦が大トップ、相手の目が、教頭先生を見る目", "{} 場裡 {} 場當班長，對面看我像看訓導主任"]),
+    ("{} 局里 {} 局当班长，进门就有人给我让座", ["Of {} battles, {} had me top tier: people give up their seats when I walk in", "{} 戦中 {} 戦が大トップ、入った途端に席を譲られた", "{} 場裡 {} 場當班長，進門就有人讓座給我"]),
+    ("{} 局里 {} 局当班长，像开着挖掘机进了小孩的沙坑", ["Of {} battles, {} had me top tier: an excavator in the kids' sandbox", "{} 戦中 {} 戦が大トップ、子どもの砂場にショベルカーで乗り込んだ気分", "{} 場裡 {} 場當班長，像開著挖土機進了小孩的沙坑"]),
+    ("{} 局里 {} 局当班长，像家长亲自下场拔河", ["Of {} battles, {} had me top tier: a parent joining the kids' tug-of-war", "{} 戦中 {} 戦が大トップ、子どもの綱引きに親が本気で参戦", "{} 場裡 {} 場當班長，像家長親自下場拔河"]),
+    ("{} 局里 {} 局当班长，像在儿童泳池里游蝶泳", ["Of {} battles, {} had me top tier: butterfly stroke in the kiddie pool", "{} 戦中 {} 戦が大トップ、子ども用プールで全力バタフライ", "{} 場裡 {} 場當班長，像在兒童池裡游蝶式"]),
+    ("{} 局里 {} 局当壮丁、{} 局当班长", ["Of {} battles, {} had me bottom tier and {} top tier", "{} 戦中 {} 戦が大格下、{} 戦が大トップ", "{} 場裡 {} 場當壯丁、{} 場當班長"]),
+    ("{} 局里 {} 局当壮丁、{} 局当班长，WG 拿我当电梯使", ["Of {} battles, {} had me bottom tier and {} top tier: WG is using me as an elevator", "{} 戦中 {} 戦が大格下、{} 戦が大トップ、WG にエレベーター扱いされている", "{} 場裡 {} 場當壯丁、{} 場當班長，WG 拿我當電梯用"]),
+    ("{} 局里 {} 局当壮丁、{} 局当班长，辈分算是捋不清了", ["Of {} battles, {} had me bottom tier and {} top tier: I can't tell if I'm the grandkid or the grandpa", "{} 戦中 {} 戦が大格下、{} 戦が大トップ、もう年上なのか年下なのか分からない", "{} 場裡 {} 場當壯丁、{} 場當班長，輩分算是理不清了"]),
+    ("{} 局里 {} 局当壮丁、{} 局当班长，挂号都不知道该挂儿科还是老年科", ["Of {} battles, {} had me bottom tier and {} top tier: the clinic can't decide between pediatrics and geriatrics", "{} 戦中 {} 戦が大格下、{} 戦が大トップ、病院の受付で小児科か老年科か迷われた", "{} 場裡 {} 場當壯丁、{} 場當班長，掛號都不知道該掛小兒科還是老年科"]),
+    ("{} 局里 {} 局当壮丁、{} 局当班长，工牌都来不及换", ["Of {} battles, {} had me bottom tier and {} top tier: no time to swap my name tag", "{} 戦中 {} 戦が大格下、{} 戦が大トップ、名札を替える暇もない", "{} 場裡 {} 場當壯丁、{} 場當班長，識別證都來不及換"]),
+    ("{} 局里 {} 局当壮丁、{} 局当班长，跷跷板两头都让我坐了", ["Of {} battles, {} had me bottom tier and {} top tier: I've sat on both ends of the seesaw", "{} 戦中 {} 戦が大格下、{} 戦が大トップ、シーソーの両端に座らされた", "{} 場裡 {} 場當壯丁、{} 場當班長，蹺蹺板兩頭都讓我坐了"]),
+    ("{} 局里 {} 局当壮丁、{} 局当班长，上下铺我都睡了一遍", ["Of {} battles, {} had me bottom tier and {} top tier: I've slept in both the top and bottom bunk", "{} 戦中 {} 戦が大格下、{} 戦が大トップ、二段ベッドの上も下も寝てみた", "{} 場裡 {} 場當壯丁、{} 場當班長，上下鋪我都睡了一遍"]),
+    ("{} 局里 {} 局当壮丁、{} 局当班长，匹配员今天是抓阄排的班", ["Of {} battles, {} had me bottom tier and {} top tier: the matchmaker is drawing names out of a hat today", "{} 戦中 {} 戦が大格下、{} 戦が大トップ、今日のマッチング担当はくじ引きで決めている", "{} 場裡 {} 場當壯丁、{} 場當班長，配對員今天是抽籤排的班"]),
     ("又被抓壮丁又分菜队友，今天双重坐牢", ["Uptiered and matched with weak teammates — double grind today", "大格下＋劣勢マッチの二重苦", "又被抓壯丁又分菜隊友，今天雙重坐牢"]),
     ("天天进壮丁房还能正胜率，硬骨头", ["Positive WR despite heavy uptiers — tough grit", "大格下続きでも勝ち越し、お見事", "天天進壯丁房還能正勝率，硬骨頭"]),
     ("把把当班长都能输，今天真怪不了 WG 了", ["Losing even as top tier — can't blame WG today", "トップ続きでも負け越し、今日は言い訳不可", "把把當班長都能輸，今天真怪不了 WG 了"]),
-    ("班长位拿到手软，今天纯属降维打击", ["Swimming in top-tier rooms — effortless stomping today", "トップ引きまくりで圧倒的有利", "班長位拿到手软，今天純屬降維打擊"]),
+    ("班长位拿到手软，今天纯属降维打击", ["Swimming in top-tier rooms — effortless stomping today", "トップ引きまくりで圧倒的有利", "班長位拿到手軟，今天純屬降維打擊"]),
     ("实况估算", ["Live est.", "実況推定", "實況估算"]),
     ("已打够 {}（实况估算）", ["{} done (live est.)", "{} 達成（実況推定）", "已打夠 {}（實況估算）"]),
     ("目标{} · 实况估算", ["Goal {} · Live est.", "目標 {} · 実況推定", "目標{} · 實況估算"]),
@@ -646,6 +679,8 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("已按最终结算直接伤害与重算折算更新", ["Updated from final settled damage and recomputed credit.", "最終リザルトの直接ダメージと再計算換算で更新済みです。", "已按最終結算直接傷害與重算折算更新"]),
     ("结算未能重算最终折算，保留最后一次完整实况估算", ["Could not recompute settled credit; keeping last complete live estimate.", "最終換算を再計算できないため、最終実況推定を保持しています。", "結算未能重算最終折算，保留最後一次完整實況估算"]),
     ("2:00 起计直接伤害与侦察/潜伤折算，目标按开局整局估算", ["From 2:00, counts direct damage plus spot/potential credit against opening goal.", "2:00以降は直接ダメージと観測/潜在換算を開局目標に対して集計します。", "2:00 起計直接傷害與偵察/潛傷折算，目標按開局整局估算"]),
+    ("没导出成：无法列出数据目录，未导出备份", ["Export failed: cannot list the data folder", "書き出せませんでした：データフォルダーを読み取れません", "沒匯出成：無法列出資料目錄，未匯出備份"]),
+    ("没导出成：无法列出对局日志目录，未导出备份", ["Export failed: cannot list the battle log folder", "書き出せませんでした：戦闘ログのフォルダーを読み取れません", "沒匯出成：無法列出對局日誌目錄，未匯出備份"]),
 ];
 
 static TABLE: LazyLock<Table> = LazyLock::new(|| {
@@ -833,11 +868,20 @@ impl Table {
         // sentences put together (a day's few lines), then, if that still leaves Chinese, clauses or a list
         // (`战列、巡洋线输了，驱逐线赢了`): each on its own, an English one ended the English way
         for ends in [&['。', '；'][..], &['，', '、'][..]] {
-            if !s.trim_end_matches(ends).contains(ends) || best.as_ref().is_some_and(|b| b.0 == 0) {
+            // a sentence alone is looked up without its full stop
+            let alone = ends[0] == '。' && s.ends_with('。');
+            if !(alone || s.trim_end_matches(ends).contains(ends)) || best.as_ref().is_some_and(|b| b.0 == 0) {
                 continue;
             }
             let parts: Vec<_> = s.split_inclusive(ends).map(|p| {
                 let (body, end) = p.strip_suffix(ends).map_or((p, ""), |b| (b, &p[b.len()..]));
+                // a sentence the table has whole, its full stop and all, is said that way
+                if end == "。" && p.len() < s.len() {
+                    let (whole, n) = self.said(p, lang, depth - 1);
+                    if n == 0 {
+                        return ((Cow::Owned(whole.trim_end_matches(['.', '。']).to_string()), 0), end);
+                    }
+                }
                 (self.said(body, lang, depth - 1), end)
             }).collect();
             let n = parts.iter().map(|p| p.0 .1).sum::<usize>();

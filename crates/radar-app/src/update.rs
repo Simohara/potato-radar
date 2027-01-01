@@ -113,11 +113,13 @@ struct Zip {
     sha256: String,
     sig: String,
 }
-/// A file of a release, as signed: its name in the release, size and SHA-256.
-struct Asset<'a> {
-    name: &'a str,
-    size: u64,
-    sha256: &'a str,
+/// A file to fetch, as signed or as this build knows it: its name, size and SHA-256.
+pub(crate) struct Asset<'a> {
+    pub name: &'a str,
+    pub size: u64,
+    pub sha256: &'a str,
+    /// Where it starts when it is only a part of the file at the address: no more than the part is asked for.
+    pub from: Option<u64>,
 }
 
 impl Release {
@@ -140,8 +142,8 @@ impl Release {
     /// What is downloaded: the zip, or the exe of a release without one.
     fn asset(&self) -> Asset<'_> {
         match &self.zip {
-            Some(z) => Asset { name: &z.name, size: z.size, sha256: &z.sha256 },
-            None => Asset { name: &self.exe, size: self.size, sha256: &self.sha256 },
+            Some(z) => Asset { name: &z.name, size: z.size, sha256: &z.sha256, from: None },
+            None => Asset { name: &self.exe, size: self.size, sha256: &self.sha256, from: None },
         }
     }
     /// Bytes to download.
@@ -361,10 +363,15 @@ enum Got {
 
 /// `url` into `to`, counted and hashed on the way. `hurry`: a slow line is left.
 async fn fetch(client: &reqwest::Client, url: &str, to: &Path, r: &Asset<'_>, pace: Pace, hurry: bool, progress: &dyn Fn(u64)) -> Got {
-    let Ok(Ok(mut resp)) = timeout(wait(pace.answer), client.get(url).send()).await else { return Got::Failed };
+    let mut ask = client.get(url);
+    if let Some(from) = r.from {
+        ask = ask.header("Range", format!("bytes={from}-{}", from + r.size - 1));
+    }
+    let Ok(Ok(mut resp)) = timeout(wait(pace.answer), ask.send()).await else { return Got::Failed };
     if !resp.status().is_success() {
         return Got::Failed;
     }
+    // also the whole file where a part was asked for
     if resp.content_length().is_some_and(|n| n != r.size) {
         return Got::Bad;
     }
@@ -397,16 +404,21 @@ async fn fetch(client: &reqwest::Client, url: &str, to: &Path, r: &Asset<'_>, pa
     if got == r.size && hex(hash.finish().as_ref()) == r.sha256 { Got::Whole } else { Got::Bad }
 }
 
-/// The zip (or exe) of `r` into `to`, from the lines in `order`; a line that is down, slow or hands over something
-/// else is left for the next. When none was fast, the least slow one is waited for. Whatever is in `to` afterwards
-/// has the size and the hash the release names, or `to` is gone.
+/// The zip (or exe) of `r` into `to`, from the lines in `order` (`first_of`).
 async fn download(client: &reqwest::Client, lines: &[String], order: &[usize], r: &Release, to: &Path, pace: Pace, progress: &dyn Fn(u64)) -> Result<(), &'static str> {
     let asset = r.asset();
-    let url = |i: usize| format!("{}/releases/download/v{}/{}", lines[i], r.version.trim_start_matches('v'), asset.name);
-    let (mut speeds, mut why) = (vec![None; lines.len()], DOWN);
-    let mut tries: std::collections::VecDeque<(usize, bool)> = order.iter().filter(|&&i| i < lines.len()).map(|&i| (i, true)).collect();
+    let urls: Vec<String> = order.iter().filter_map(|&i| lines.get(i)).map(|line| format!("{line}/releases/download/v{}/{}", r.version.trim_start_matches('v'), asset.name)).collect();
+    first_of(client, &urls, &asset, to, pace, progress).await
+}
+
+/// `asset` into `to`, from the first of `urls` that has it; one that is down, slow or hands over something else is left
+/// for the next. When none was fast, the least slow one is waited for. Whatever is in `to` afterwards has the size and
+/// the hash of `asset`, or `to` is gone.
+pub(crate) async fn first_of(client: &reqwest::Client, urls: &[String], asset: &Asset<'_>, to: &Path, pace: Pace, progress: &dyn Fn(u64)) -> Result<(), &'static str> {
+    let (mut speeds, mut why) = (vec![None; urls.len()], DOWN);
+    let mut tries: std::collections::VecDeque<(usize, bool)> = (0..urls.len()).map(|i| (i, true)).collect();
     while let Some((i, hurry)) = tries.pop_front() {
-        match fetch(client, &url(i), to, &asset, pace, hurry, progress).await {
+        match fetch(client, &urls[i], to, asset, pace, hurry, progress).await {
             Got::Whole => return Ok(()),
             Got::Slow(speed) => speeds[i] = Some(speed),
             Got::Bad => why = BROKEN,
@@ -572,7 +584,7 @@ fn unpack(zip: &Path, to: &Path, r: &Release) -> Result<(), &'static str> {
 /// the file it points to emptied (Codex review); what is there then fails the making rather than being written.
 /// A virus scanner still reading the name just closed makes the deleting or the making fail for a moment: tried again
 /// for up to 2 s, so that it does not read as 另一个窗口正在更新 or a folder that cannot be written (Gemini review).
-fn alone(to: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn alone(to: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ: u32 = 1;
     const ERROR_ACCESS_DENIED: i32 = 5;
@@ -595,7 +607,7 @@ fn alone(to: &Path) -> std::io::Result<std::fs::File> {
 /// Deletes `to` as `clean` does, opened with no sharing: not while anyone has it open (a copy of an older version
 /// writing it, which takes no lock, keeps its file; Gemini review), and a link is deleted itself, never what it points
 /// to. Not there is not an error.
-fn unlink(to: &Path) -> std::io::Result<()> {
+pub(crate) fn unlink(to: &Path) -> std::io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     match std::fs::OpenOptions::new().access_mode(DELETE).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT).open(to) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1004,7 +1016,10 @@ pub(crate) mod tests {
                         let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         return;
                     };
-                    let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                    // a part of the file, for who asks for one
+                    let part = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=")?.split_once('-').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())));
+                    let (status, body) = part.map_or(("200 OK", body.as_slice()), |(a, b)| ("206 Partial Content", &body[a..=b]));
+                    let _ = conn.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
                     let held = path.starts_with("/hold/") && path.ends_with(".zip");
                     let pieces = body.chunks(if path.starts_with("/slow/") || held { 100 } else { body.len().max(1) });
                     let last = pieces.len().saturating_sub(1);

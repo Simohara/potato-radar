@@ -15,10 +15,15 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     pen.fill(0.0, top, w, STRIP, 0.0, GROUND);
     pen.hairline(0.0, top, w);
     let b = &p.battle;
-    let current = p.current();
+    // At the lead-in, the previous swing would describe the wrong event. Match by time:
+    // the replay may have been recomputed with different swing indices.
+    let current = match p.preview_turn {
+        Some(to) => p.swings.iter().position(|s| s.to <= p.end && s.to as u32 == to),
+        None => p.current(),
+    };
 
     // the curve: what is past dark, what is to come pale, the playhead in gold
-    let r = Rect::new(x0, top + 22.0, x1 - x0, 54.0);
+    let r = Rect::new(x0, top + S6, x1 - x0, 52.0);
     let end = p.end.max(1.0);
     let at_x = |sec: f64| r.x + (sec / end) as f32 * r.w;
     if b.allies_only() {
@@ -29,8 +34,8 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
         pen.fill(x0, mid, x - x0, 2.0, 0.0, INK);
         pen.fill(x - 5.0, mid - 4.0, 10.0, 10.0, 5.0, GOLD);
         pen.hit(Rect::new(x0 - 8.0, mid - 20.0, x1 - x0 + 16.0, 40.0), Hit::Scrub);
-        pen.text(&mmss(p.at), x0, mid + 32.0, Align::Left, (16.0, 600, INK));
-        pen.text(&mmss(p.end), x1, mid + 32.0, Align::Right, (16.0, 400, MUTE));
+        pen.text(&mmss(p.at), x0, mid + 32.0, Align::Left, (BODY, 600, INK));
+        pen.text(&mmss(p.end), x1, mid + 32.0, Align::Right, (BODY, 400, MUTE));
         return;
     }
     let at_y = |q: f64| r.y + (1.0 - q) as f32 * r.h;
@@ -49,58 +54,83 @@ pub(super) fn strip(pen: &mut Pen, p: &Playback, v: &View, top: f32) {
     let x = at_x(p.at);
     pen.fill(x - 1.0, r.y - 6.0, 2.0, r.h + 10.0, 0.0, GOLD);
     pen.fill(x - 5.0, r.y - 12.0, 10.0, 10.0, 5.0, GOLD);
+    if p.preview_turn.is_some() {
+        let stamp = mmss(p.at);
+        let ink = (14.0, 600, INK);
+        let (at, align) = if x + 10.0 + pen.width(&stamp, ink) <= x1 {
+            (x + 10.0, Align::Left)
+        } else {
+            (x - 10.0, Align::Right)
+        };
+        pen.text(&stamp, at, top + 3.0 + base(20.0, 14.0), align, ink);
+    }
     pen.hit(Rect::new(r.x - 8.0, r.y - 14.0, r.w + 16.0, r.h + 20.0), Hit::Scrub);
     pen.tip(Rect::new(r.x - 8.0, r.y - 14.0, r.w + 16.0, r.h + 20.0), "replay_curve");
     pen.next();
 
     // the swings: as many chips as there is room for, the one on show among them
-    let ink = |on: bool, up: bool| (13.0, 600, if on { WHITE } else if up { US } else { THEM });
+    const CHIP: f32 = S1 + LH_NOTE + S1;
+    let ink = |on: bool, up: bool| (NOTE, 600, if on { WHITE } else if up { US } else { THEM });
     let label = |s: &Swing| format!("{}  {}", mmss(s.to), focus::moved(s));
-    let widths: Vec<f32> = p.swings.iter().map(|s| pen.width(&label(s), ink(false, true)) + 16.0).collect();
-    let fits = |from: usize, to: usize| widths[from..to].iter().map(|w| w + 6.0).sum::<f32>() - 6.0 <= x1 - x0;
+    let widths: Vec<f32> = p.swings.iter().map(|s| pen.width(&label(s), ink(false, true)) + 2.0 * S2).collect();
+    let fits = |from: usize, to: usize| widths[from..to].iter().map(|w| w + S2).sum::<f32>() - S2 <= x1 - x0;
     let mut first = current.unwrap_or(0).saturating_sub(4);
+    if let Some(i) = current {
+        while first < i && !fits(first, i + 1) {
+            first += 1;
+        }
+    }
     while first > 0 && fits(first - 1, widths.len()) {
         first -= 1;
     }
-    let (mut cx, cy) = (x0, top + 92.0);
+    let (mut cx, cy) = (x0, r.bottom() + S4);
     for (i, s) in p.swings.iter().enumerate().skip(first) {
         if cx + widths[i] > x1 + 0.5 {
             break;
         }
-        let (on, rect) = (current == Some(i), Rect::new(cx, cy, widths[i], 26.0));
+        let (on, rect) = (current == Some(i), Rect::new(cx, cy, widths[i], CHIP));
         if on {
-            pen.item(Kind::Fill { rect, radius: 13.0, color: INK });
+            pen.item(Kind::Fill { rect, radius: CHIP / 2.0, color: INK });
         } else {
-            pen.item(Kind::Fill { rect, radius: 13.0, color: if v.hover == Some(Hit::Node(i)) { HOVER } else { WHITE } });
-            pen.item(Kind::Border { rect, radius: 13.0, color: LINE, width: 1.0 });
+            pen.item(Kind::Fill { rect, radius: CHIP / 2.0, color: if v.hover == Some(Hit::Node(i)) { HOVER } else { WHITE } });
+            pen.item(Kind::Border { rect, radius: CHIP / 2.0, color: LINE, width: 1.0 });
         }
-        pen.text(&label(s), cx + 8.0, cy + base(26.0, 13.0), Align::Left, ink(on, s.p1 > s.p0));
+        pen.text(&label(s), cx + S2, cy + base(CHIP, NOTE), Align::Left, ink(on, s.p1 > s.p0));
         pen.hit(rect, Hit::Node(i));
-        cx += widths[i] + 6.0;
+        cx += widths[i] + S2;
     }
     if !p.swings.is_empty() {
-        pen.tip(Rect::new(x0, cy, x1 - x0, 26.0), "replay_nodes");
+        pen.tip(Rect::new(x0, cy, x1 - x0, CHIP), "replay_nodes");
     }
 
     // why it moved at the swing on show
-    let line = top + 134.0 + base(24.0, 16.0);
-    let (tag, tag_ink) = if p.no_replay { ("原录像已不在 · 按当时记录回放", (13.0, 600, WARN)) } else { ("录像回放 · 实验", (13.0, 400, MUTE)) };
+    let line = cy + CHIP + S3 + base(LH, BODY);
+    let (tag, tag_ink) = if p.no_replay { ("原录像已不在 · 按当时记录回放", (NOTE, 400, WARN)) } else { ("录像回放 · 实验", (NOTE, 400, MUTE)) };
     // in the narrowest window the time of a swing and what it moved keep their 190
-    let tag_w = pen.ell(tag, x1, line, x1 - x0 - 190.0, Align::Right, tag_ink) + 12.0;
+    let tag_w = pen.ell(tag, x1, line, x1 - x0 - 190.0, Align::Right, tag_ink) + S3;
     let Some(s) = current.map(|i| &p.swings[i]) else {
-        pen.text("还没有拐点", x0, line, Align::Left, (16.0, 400, MUTE));
+        if let Some(to) = p.preview_turn {
+            let label = if f64::from(to) > p.end {
+                format!("记录只到 {}", mmss(p.end))
+            } else {
+                format!("{} → {}", mmss(p.at), mmss(f64::from(to)))
+            };
+            pen.ell(&label, x0, line, x1 - x0 - tag_w, Align::Left, (BODY, 600, INK));
+        } else {
+            pen.text("还没有拐点", x0, line, Align::Left, (BODY, 400, MUTE));
+        }
         return;
     };
     let when = mmss(s.to);
-    pen.text(&when, x0, line, Align::Left, (16.0, 600, MUTE));
-    let mut x = x0 + pen.width(&when, (16.0, 600, MUTE)) + 12.0;
+    pen.text(&when, x0, line, Align::Left, (BODY, 400, MUTE));
+    let mut x = x0 + pen.width(&when, (BODY, 400, MUTE)) + S3;
     let why = why(s, b, v.prefs.zh);
     let change = format!("{} → {}", pct(Some(s.p0 * 100.0), 1), pct(Some(s.p1 * 100.0), 1));
-    let change_ink = (16.0, 600, if s.p1 > s.p0 { US } else { THEM });
+    let change_ink = (BODY, 400, if s.p1 > s.p0 { US } else { THEM });
     let change_w = pen.width(&change, change_ink);
-    let room = (x1 - tag_w - x - change_w - 14.0).max(0.0);
+    let room = (x1 - tag_w - x - change_w - S3).max(0.0);
     if room > 0.0 {
-        x += pen.cut(&why, x, line, room, Align::Left, (16.0, 600, INK)) + 14.0;
+        x += pen.cut(&why, x, line, room, Align::Left, (BODY, 600, INK)) + S3;
     }
     pen.text(&change, x, line, Align::Left, change_ink);
 }

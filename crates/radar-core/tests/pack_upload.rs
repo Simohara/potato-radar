@@ -22,7 +22,8 @@ async fn every_pack_in_a_folder_goes_up() {
     if std::env::var_os("RADAR_UPLOAD_REGISTER").is_some() {
         for p in &packs {
             let head = radar_core::log_pack::head(std::fs::read(p).unwrap().as_slice()).unwrap();
-            let r = registration(&serde_json::from_slice(&head).unwrap(), "pvp", "asia").unwrap();
+            // none for a battle the player sailed a test ship in
+            let Some(r) = registration(&serde_json::from_slice(&head).unwrap(), "pvp", "asia", &radar_core::ships::Catalog::load(None)) else { continue };
             eprintln!("{}: 登记 {} 人，本人 {}", p.display(), r.roster.len(), r.account);
             relay.register(r, None).await;
         }

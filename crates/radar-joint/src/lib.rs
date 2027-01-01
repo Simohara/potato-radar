@@ -13,6 +13,7 @@ pub mod story;
 
 pub const VERSION: u32 = 0x52335506;
 pub const PORTABLE_LIB_ID: &str = "public-stub";
+pub const HEAVY_V1: bool = false;
 
 pub fn warm_up() -> bool {
     false
@@ -40,6 +41,10 @@ impl Session {
     pub fn lineup(&mut self, _seq: u64, _packet: &[u8]) -> Option<lineup::Lineup> {
         None
     }
+    pub fn heavy(&self, _seq: u64, _arrival: u32, _viewer: i64, _seats: &[i64]) -> Option<bool> {
+        None
+    }
+
     pub fn combat(&mut self, _seq: u64, _second: i32) -> Option<combat::Snapshot> {
         None
     }
@@ -57,6 +62,8 @@ impl Session {
     }
 
     pub fn explain(&mut self, _on: bool, _detail: bool) {}
+
+    pub fn explain_replay(&mut self, _more: bool) {}
 
     pub fn story(&mut self) -> Option<Arc<story::Story>> {
         None

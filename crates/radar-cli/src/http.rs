@@ -179,6 +179,11 @@ const LAYOUT_IF_MATCH_PREFIX: &str = "/layout.json?if-match=";
 pub(crate) const FEEDBACK_REPLIES: &str = "/feedback/replies";
 pub(crate) const FEEDBACK_REPLIES_READ: &str = "/feedback/replies/read";
 const GUIDE: [(&str, &[u8]); 2] = [("/layout/old.png", include_bytes!("guide/old.png")), ("/layout/now.png", include_bytes!("guide/now.png"))];
+/// The page's motion: GSAP with its Flip plugin, and what moves (layout/motion.js).
+const SCRIPTS: [(&str, &str); 2] = [
+    ("/layout/gsap.js", concat!(include_str!("layout/gsap.min.js"), "\n;\n", include_str!("layout/Flip.min.js"))),
+    ("/layout/motion.js", include_str!("layout/motion.js")),
+];
 
 /// Quoted 16-hex SHA-256 prefix of `layout.json`'s raw bytes, for ETag / If-Match optimistic concurrency.
 pub(crate) fn layout_etag(bytes: &[u8]) -> String {
@@ -535,9 +540,10 @@ where
         let ok = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{head}\r\n{LAYOUT_PAGE}", LAYOUT_PAGE.len()).as_bytes()).is_ok();
         return if keep_alive && ok { Next::KeepAlive(first) } else { Next::Done };
     }
-    if let Some((_, png)) = GUIDE.iter().find(|(p, _)| *p == path) {
-        let ok = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n{head}\r\n", png.len()).as_bytes()).is_ok()
-            && stream.write_all(png).is_ok();
+    let mut files = GUIDE.iter().map(|(p, png)| (*p, "image/png", *png)).chain(SCRIPTS.iter().map(|(p, js)| (*p, "text/javascript; charset=utf-8", js.as_bytes())));
+    if let Some((_, kind, body)) = files.find(|(p, ..)| *p == path) {
+        let ok = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{head}\r\n", body.len()).as_bytes()).is_ok()
+            && stream.write_all(body).is_ok();
         return if keep_alive && ok { Next::KeepAlive(first) } else { Next::Done };
     }
     if path == "/replay-view" || path == "/history" || path.starts_with("/history?") || path.starts_with("/history/") {
@@ -799,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn the_layout_page_gets_its_guide_pictures() {
+    fn the_layout_page_gets_its_pictures_and_scripts() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         std::thread::spawn(move || http(listener, &Mutex::new(Served::default()), |_| None, |_| (), |_, _| None));
@@ -815,6 +821,12 @@ mod tests {
             let reply = get(path);
             assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n") && reply.ends_with(png), "{path}");
         }
+        for (path, js) in SCRIPTS {
+            assert!(LAYOUT_PAGE.contains(path), "{path} unused by layout.html");
+            let reply = get(path);
+            assert!(!js.is_empty() && reply.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n") && reply.ends_with(js.as_bytes()), "{path}");
+        }
+        assert!(SCRIPTS[0].1.contains("GSAP 3.15.1") && SCRIPTS[0].1.contains("Flip 3.15.1"));
         assert!(get("/layout/none.png").starts_with(b"HTTP/1.1 204"));
     }
 

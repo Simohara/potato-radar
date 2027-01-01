@@ -12,6 +12,18 @@ fn texts(p: &Page) -> Vec<&str> {
     p.scene.items.iter().filter_map(|i| if let Kind::Text { text, .. } | Kind::Styled { text, .. } = &i.kind { Some(text.as_str()) } else { None }).collect()
 }
 
+/// The same, the small ≈ of a figure (`Pen::figure`) with its digits.
+pub(super) fn written(p: &Page) -> Vec<String> {
+    let mut about = false;
+    texts(p).into_iter().filter_map(|t| {
+        if t == "≈" {
+            about = true;
+            return None;
+        }
+        Some(if std::mem::take(&mut about) { format!("≈{t}") } else { t.into() })
+    }).collect()
+}
+
 /// 个人实力 as the server's core would send it: a band and its mark, the score inside the band.
 pub(super) fn p13(band: usize) -> Option<radar_core::p13::Card> {
     use radar_core::p13::{Card, Tag};
@@ -23,11 +35,16 @@ pub(super) fn p13(band: usize) -> Option<radar_core::p13::Card> {
     Some(Card { value: [0.2, 0.33, 0.43, 0.52, 0.6, 0.67, 0.8][band], band, tag })
 }
 
+/// With every section of an opened player unfolded.
 fn view() -> View {
-    View { size: (1060.0, 440.0), scale: 1.0, ..Default::default() }
+    View { size: (1060.0, 440.0), scale: 1.0, sections: u8::MAX, ..Default::default() }
 }
 fn page(m: &Model, v: &View) -> Page {
     super::page(m, &Lists::default(), v, &Flat)
+}
+/// 设置 page by page: 快捷设置, then each category of 全部设置.
+fn settings_pages(d: &Lists, v: &View) -> Vec<Page> {
+    [None].into_iter().chain(Topic::ALL.map(Some)).map(|topic| super::page(&Model::default(), d, &View { tab: Tab::Settings, topic, ..*v }, &Flat)).collect()
 }
 #[test]
 fn a_map_goes_by_the_name_the_settings_pick() {
@@ -39,13 +56,16 @@ fn a_map_goes_by_the_name_the_settings_pick() {
         let v = View { prefs: Prefs { maps: which, ..Default::default() }, ..view() };
         assert!(texts(&page(&m, &v)).contains(&name), "{which:?}");
         // 设置 offers all three
-        let p = page(&m, &View { tab: Tab::Settings, size: (840.0, 1500.0), ..v });
-        assert_eq!(p.hits.iter().filter(|h| matches!(h.1, Hit::Maps(_))).count(), 3);
-        // the GitHub row names the QQ group for feedback in Chinese, GitHub in English and Japanese
-        assert!(p.hits.iter().filter(|h| h.1 == Hit::GitHub).count() == 1 && texts(&p).contains(&"反馈二群 1104118837"));
-        let en = page(&m, &View { tab: Tab::Settings, size: (840.0, 1500.0), prefs: Prefs { lang: Lang::En, ..v.prefs }, ..v });
-        assert!(texts(&en).contains(&"GitHub") && !texts(&en).iter().any(|t| t.contains("1104118837")));
+        let at = |topic, lang| page(&m, &View { tab: Tab::Settings, topic: Some(topic), size: (840.0, 1500.0), prefs: Prefs { lang, ..v.prefs }, ..v });
+        assert_eq!(at(Topic::Display, Lang::Zh).hits.iter().filter(|h| matches!(h.1, Hit::Maps(_))).count(), 3);
+        // a row names the QQ group for feedback in Chinese, the website in English and Japanese
+        let p = at(Topic::Update, Lang::Zh);
+        assert!(p.hits.iter().filter(|h| h.1 == Hit::Site).count() == 1 && texts(&p).contains(&"反馈二群 1104118837") && texts(&p).contains(&"potatoradar.pages.dev ›"));
+        let en = at(Topic::Update, Lang::En);
+        assert!(texts(&en).contains(&"Website") && !texts(&en).iter().any(|t| t.contains("1104118837")));
+        let p = at(Topic::Replays, Lang::Zh);
         assert!([Hit::Export, Hit::ImportData].iter().all(|h| p.hits.iter().filter(|x| x.1 == *h).count() == 1) && ["导出数据", "导入数据"].iter().all(|t| texts(&p).contains(t)));
+        let p = at(Topic::Model, Lang::Zh);
         assert!(["完整版胜率模型", "个人修正", "共享个人修正"].iter().all(|t| texts(&p).contains(t)));
         assert!([Toggle::Full, Toggle::Personal, Toggle::PersonalOperator].iter().all(|t| p.hits.iter().any(|h| h.1 == Hit::Toggle(*t))));
     }
@@ -55,7 +75,7 @@ fn a_map_goes_by_the_name_the_settings_pick() {
 #[test]
 fn settings_list_the_installs_and_every_row_can_be_clicked() {
     let rows = [GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() }, GameRow { path: r"D:\SteamLibrary".into(), note: "Steam".into() }];
-    let v = View { tab: Tab::Settings, size: (840.0, 900.0), ..view() };
+    let v = View { tab: Tab::Settings, topic: Some(Topic::Game), size: (840.0, 900.0), ..view() };
     let picks = |n: usize| {
         let d = Lists { games: &rows[..n], game: (n > 0).then_some(0), ..Lists::default() };
         let p = super::page(&Model::default(), &d, &v, &Flat);
@@ -64,29 +84,152 @@ fn settings_list_the_installs_and_every_row_can_be_clicked() {
     assert_eq!([picks(2), picks(1), picks(0)], [(2, false), (1, false), (0, true)]);
 }
 
+/// 全部设置 lists the categories in their order, down the left in a wide window and in strips on top of a narrow one, and
+/// each has its rows with what is seldom wanted last.
 #[test]
-fn settings_cards_follow_the_grouped_order() {
+fn settings_categories_follow_the_grouped_order() {
     let rows = [GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() }, GameRow { path: r"D:\SteamLibrary".into(), note: "Steam".into() }];
-    let d = Lists { games: &rows, game: Some(0), ..Lists::default() };
-    let p = super::page(&Model::default(), &d, &View { tab: Tab::Settings, size: (840.0, 1800.0), ..view() }, &Flat);
-    let top = |want: Hit| p.hits.iter().find(|h| h.1 == want).map(|h| h.0.y).unwrap_or_else(|| panic!("{want:?}"));
-    let head = |title: &str| {
-        p.scene
-            .items
-            .iter()
-            .find_map(|i| match &i.kind {
-                Kind::Text { text, y, .. } if text == title => Some(*y),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing heading {title}"))
+    let d = Lists { games: &rows, game: Some(0), mod_in: true, ..Lists::default() };
+    let v = View { size: (1060.0, PAGE_H), ..view() };
+    let toggle = Hit::Toggle;
+    let wanted: [(&str, &[Hit]); 8] = [
+        ("显示", &[Hit::Lang(Lang::Zh), Hit::UiScale(100), toggle(Toggle::Dark), Hit::Figs, toggle(Toggle::Zh), Hit::Maps(Maps::Asia), toggle(Toggle::Karma), toggle(Toggle::Yuyuko), toggle(Toggle::Streamer), Hit::DropMod]),
+        ("备份与录像", &[Hit::Import, Hit::ImportDays(30), Hit::Export, Hit::ImportData]),
+        ("游戏目录", &[Hit::Game(0), Hit::Game(1), Hit::GameDir]),
+        ("上传与统计", &[toggle(Toggle::Relay), toggle(Toggle::Upload(0)), toggle(Toggle::Stats)]),
+        ("胜率模型", &[toggle(Toggle::Full), toggle(Toggle::Personal), toggle(Toggle::PersonalOperator)]),
+        ("更新与反馈", &[toggle(Toggle::Update), Hit::Check, Hit::Site, Hit::ExportLog]),
+        ("快捷键", &[Hit::HotkeyRecord(0), Hit::HotkeyRecord(1)]),
+        ("实验", &[toggle(Toggle::HardwareAcceleration), Hit::Replay]),
+    ];
+    for (p, (title, hits)) in settings_pages(&d, &v).iter().skip(1).zip(wanted) {
+        let top = |want: Hit| p.hits.iter().find(|h| h.1 == want).map(|h| h.0).unwrap_or_else(|| panic!("{title}: {want:?}"));
+        assert!(hits.windows(2).all(|w| top(w[0]).y < top(w[1]).y), "{title}");
+        // once in the rail and once over the card
+        assert_eq!(texts(p).iter().filter(|t| **t == title).count(), 2, "{title}");
+        let rail = Topic::ALL.map(|t| p.hits.iter().rfind(|h| h.1 == Hit::Topic(Some(t))).unwrap().0); // 全部设置 on top is one too
+        assert!(rail.windows(2).all(|w| w[0].x == w[1].x && w[0].bottom() <= w[1].y), "{title}: {rail:?}");
+        assert!(rail[0].right() <= top(hits[0]).x, "{title}: the rail is left of the rows");
+    }
+    for p in settings_pages(&d, &View { size: (480.0, PAGE_H), ..v }).iter().skip(1) {
+        let strip = Topic::ALL.map(|t| p.hits.iter().rfind(|h| h.1 == Hit::Topic(Some(t))).unwrap().0);
+        assert!(strip.windows(2).all(|w| w[0].right() <= w[1].x && w[0].y == w[1].y || w[0].bottom() <= w[1].y), "{strip:?}");
+        assert!(strip.iter().all(|r| r.right() <= 480.0 - 26.0) && strip[0].y < strip[7].y, "{strip:?}");
+    }
+}
+
+/// Everything 设置 had on its one long page before 2026-12-31 is still there, two clicks from the tab at most: on 快捷设置
+/// itself or in the category a click on it opens.
+#[test]
+fn every_setting_is_two_clicks_away() {
+    let games = [GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() }];
+    let d = Lists { games: &games, game: Some(0), mod_in: true, ..Lists::default() };
+    let bind = Some(HotkeyBind { modifiers: 3, vk: 0x52 });
+    let v = View { size: (1060.0, PAGE_H), hotkeys: [bind; 2], update: Update::Failed(crate::update::DOWN), prefs: Prefs { streamer: true, ..Default::default() }, ..view() };
+    let both = [
+        Hit::Lang(Lang::Zh), Hit::Lang(Lang::Tw), Hit::Lang(Lang::En), Hit::Lang(Lang::Ja),
+        Hit::Maps(Maps::Asia), Hit::Maps(Maps::China), Hit::Maps(Maps::English),
+        Hit::UiScale(80), Hit::UiScale(90), Hit::UiScale(100), Hit::UiScale(110), Hit::UiScale(150), Hit::UiScale(200),
+        Hit::Toggle(Toggle::Zh), Hit::Toggle(Toggle::Dark), Hit::Toggle(Toggle::Karma), Hit::Toggle(Toggle::Yuyuko), Hit::Toggle(Toggle::Streamer),
+        Hit::Import, Hit::ImportDays(7), Hit::ImportDays(30), Hit::ImportDays(90), Hit::Export, Hit::ImportData,
+        Hit::Game(0), Hit::GameDir,
+        Hit::Toggle(Toggle::Relay), Hit::Toggle(Toggle::Stats),
+        Hit::Toggle(Toggle::Full), Hit::Toggle(Toggle::Personal), Hit::Toggle(Toggle::PersonalOperator),
+        Hit::ExportLog, Hit::Site,
+        Hit::HotkeyRecord(0), Hit::HotkeyClear(0), Hit::HotkeyRecord(1), Hit::HotkeyClear(1),
+        Hit::Toggle(Toggle::HardwareAcceleration), Hit::Replay,
+    ];
+    let ours = [
+        Hit::DropMod, Hit::Toggle(Toggle::Update), Hit::Check, Hit::Manual,
+        Hit::Toggle(Toggle::Upload(0)), Hit::Toggle(Toggle::Upload(1)), Hit::Toggle(Toggle::Upload(2)), Hit::Toggle(Toggle::Upload(3)),
+    ];
+    let stores = [Hit::OpenModFolder, Hit::Privacy];
+    for (d, v, has, not) in [(d, v, &ours[..], &stores[..]), (Lists { mod_in: false, ..d }, View { store: true, update: Update::Idle, ..v }, &stores, &ours)] {
+        let pages = settings_pages(&d, &v);
+        let quick: Vec<Hit> = pages[0].hits.iter().map(|h| h.1).collect();
+        assert!(Topic::ALL.iter().all(|t| quick.contains(&Hit::Topic(Some(*t)))), "{quick:?}");
+        let all: Vec<Hit> = pages.iter().flat_map(|p| p.hits.iter().map(|h| h.1)).collect();
+        for want in both.iter().chain(has) {
+            assert!(all.contains(want), "store={}: {want:?} is gone", v.store);
+        }
+        assert!(!not.iter().any(|h| all.contains(h)), "store={}", v.store);
+        // from a category, the way back and the other categories
+        assert!(pages[1..].iter().all(|p| p.hits.iter().any(|h| h.1 == Hit::Topic(None)) && Topic::ALL.iter().all(|t| p.hits.iter().any(|h| h.1 == Hit::Topic(Some(*t))))));
+    }
+}
+
+/// 快捷设置 is all on show in a window 720 high, whatever it has to say, and says nothing twice.
+#[test]
+fn quick_settings_fit_unscrolled() {
+    let games = [GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() }];
+    let got = answer();
+    let fresh = Got { answer: recent::Answer { unread_before: Some("20261217_200000".into()), import_last: None, import: None, ..got.answer.clone() }, down: false };
+    let r: crate::update::Release = serde_json::from_value(serde_json::json!({"version": "9.9.9", "exe": "radar-app.exe", "size": 8_000_000, "sha256": "", "notes": [], "sig": ""})).unwrap();
+    let still = Lists { games: &games, game: Some(0), ..Lists::default() };
+    let linked = Lists { friends: Some(radar_core::streamer::Link::Friends(97)), mod_in: true, ..still };
+    let bind = Some(HotkeyBind { modifiers: 7, vk: 0x52 });
+    for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+        for w in [840.0, 1060.0] {
+            let v = View { tab: Tab::Settings, size: (w, PAGE_H), hotkeys: [bind; 2], prefs: Prefs { lang, streamer: true, ..Default::default() }, ..view() };
+            let clash = View { hotkey_conflict: [true, false], ..v };
+            // what the view is, and the rows that ask for something
+            let cases: [(Lists, View, &[Hit]); 8] = [
+                (linked, v, &[]),
+                (still, View { store: true, ..v }, &[]),
+                (Lists::default(), v, &[Hit::GameDir]),
+                (Lists { recent: Some(&fresh), ..linked }, v, &[Hit::Import]),
+                (Lists { drop_failed: true, ..linked }, v, &[Hit::DropMod]),
+                (linked, clash, &[Hit::HotkeyRecord(0)]),
+                (Lists { release: Some(&r), ..Lists::default() }, View { update: Update::Found, ..clash }, &[Hit::GameDir, Hit::HotkeyRecord(0), Hit::Check]),
+                (Lists { recent: Some(&fresh), release: Some(&r), ..linked }, View { update: Update::Failed(crate::update::DOWN), ..clash }, &[Hit::HotkeyRecord(0), Hit::Import, Hit::Check]),
+            ];
+            for (i, (d, v, asks)) in cases.iter().enumerate() {
+                for measure in [&Flat as &dyn TextMeasure, &super::shots::Approx] {
+                    let p = super::page(&Model::default(), d, v, measure);
+                    assert!(p.pane.is_none(), "case {i} scrolls in {lang:?} at {w}: {:?}", p.pane);
+                    let at = |want: Hit| p.hits.iter().filter(|h| h.1 == want && h.0.y >= NAV).map(|h| h.0.y).collect::<Vec<_>>();
+                    let scale = at(Hit::UiScale(100))[0];
+                    for ask in *asks {
+                        let found = at(*ask);
+                        assert!(found.len() == 1 && found[0] < scale, "case {i} in {lang:?} at {w}: {ask:?} at {found:?}, the first plain row at {scale}");
+                    }
+                    let first = p.hits.iter().filter(|h| h.0.y >= NAV && !matches!(h.1, Hit::Topic(_))).map(|h| h.0.y).fold(f32::MAX, f32::min);
+                    assert!(!asks.is_empty() || first == scale, "case {i} in {lang:?} at {w}: an empty first card");
+                }
+            }
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+/// A row that means something only under a switch is there while the switch is on; one that asks for something stays.
+#[test]
+fn settings_under_a_switch_come_and_go_with_it() {
+    let has = |topic: Topic, d: &Lists, v: &View, hit: Hit| super::page(&Model::default(), d, &View { tab: Tab::Settings, topic: Some(topic), size: (1060.0, PAGE_H), ..*v }, &Flat).hits.iter().any(|h| h.1 == hit);
+    let v = view();
+    let none = Lists::default();
+    let with = |change: fn(&mut Prefs)| {
+        let mut prefs = Prefs::default();
+        change(&mut prefs);
+        View { prefs, ..v }
     };
-    let headings = ["显示", "备份与录像", "游戏目录", "上传与统计", "胜率模型", "更新与反馈", "快捷键", "实验"];
-    assert!(headings.windows(2).all(|w| head(w[0]) < head(w[1])), "{:?}", texts(&p));
-    assert!(!texts(&p).contains(&"高级"));
-    assert!(top(Hit::Toggle(Toggle::Zh)) < top(Hit::Maps(Maps::Asia)) && top(Hit::Maps(Maps::Asia)) < top(Hit::Import));
-    assert!(top(Hit::Import) < top(Hit::Export) && top(Hit::ImportData) < top(Hit::Game(0)) && top(Hit::Game(1)) < top(Hit::Toggle(Toggle::Relay)));
-    assert!(top(Hit::Toggle(Toggle::Stats)) < top(Hit::Toggle(Toggle::Full)) && top(Hit::Toggle(Toggle::Personal)) < top(Hit::Toggle(Toggle::Update)));
-    assert!(top(Hit::GitHub) < top(Hit::Replay));
+    for i in 0..4 {
+        let mode = Hit::Toggle(Toggle::Upload(i));
+        assert!(has(Topic::Share, &none, &v, mode) && !has(Topic::Share, &none, &with(|p| p.relay = false), mode));
+    }
+    let shared = Hit::Toggle(Toggle::PersonalOperator);
+    assert!(has(Topic::Model, &none, &v, shared) && !has(Topic::Model, &none, &with(|p| p.personal = false), shared));
+    // the friends mod: its row as long as there is a mod to take out, and a failed try is said on 快捷设置 too
+    let (off, on) = (with(|p| p.streamer = false), with(|p| p.streamer = true));
+    let failed = Lists { drop_failed: true, ..none };
+    assert!(!has(Topic::Display, &none, &off, Hit::DropMod) && has(Topic::Display, &Lists { mod_in: true, ..none }, &off, Hit::DropMod));
+    for topic in [None, Some(Topic::Display)] {
+        let p = super::page(&Model::default(), &failed, &View { tab: Tab::Settings, topic, size: (1060.0, PAGE_H), ..off }, &Flat);
+        assert!(p.hits.iter().any(|h| h.1 == Hit::DropMod) && texts(&p).contains(&"删除失败，游戏开着请先关游戏"), "{topic:?}");
+        // a Store build has the folder to copy it from, once 主播模式 is on
+        let store = |v: View| super::page(&Model::default(), &none, &View { tab: Tab::Settings, topic, store: true, size: (1060.0, PAGE_H), ..v }, &Flat).hits.iter().any(|h| h.1 == Hit::OpenModFolder);
+        assert!(store(on) && !store(off), "{topic:?}");
+    }
 }
 
 #[test]
@@ -105,7 +248,7 @@ fn settings_hit_rects_do_not_overlap_at_min_width() {
     };
     for store in [false, true] {
         for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
-            for (h, pane) in [(2000.0, Scroll::default()), (PAGE_H, Scroll::default()), (PAGE_H, down(450.0)), (PAGE_H, down(1e5))] {
+            for (topic, pane) in [None].into_iter().chain(Topic::ALL.map(Some)).flat_map(|t| [(t, Scroll::default()), (t, down(1e5))]) {
                 let mut d = d;
                 if store {
                     d.mod_in = false;
@@ -114,31 +257,19 @@ fn settings_hit_rects_do_not_overlap_at_min_width() {
                 let v = View {
                     store,
                     tab: Tab::Settings,
-                    size: (crate::app::MIN.0, h),
+                    topic,
+                    size: (crate::app::MIN.0, PAGE_H),
                     pane,
                     prefs: Prefs { lang, streamer: true, ..Default::default() },
                     ..view()
                 };
                 let p = super::page(&Model::default(), &d, &v, &Flat);
                 let hits: Vec<_> = p.hits.iter().copied().filter(|(r, _)| r.y >= NAV).collect();
-                if h == 2000.0 {
-                    assert!(p.pane.is_none(), "expected unclipped full Settings page at height {h} ({lang:?} store={store})");
-                    if store {
-                        for want in [Hit::OpenModFolder, Hit::Privacy, Hit::Toggle(Toggle::Stats), Hit::Replay] {
-                            assert!(hits.iter().any(|h| h.1 == want), "missing {want:?} in {lang:?} (store)");
-                        }
-                        assert!(!hits.iter().any(|h| matches!(h.1, Hit::DropMod | Hit::Toggle(Toggle::Upload(_)))));
-                    } else {
-                        for want in [Hit::Toggle(Toggle::Upload(3)), Hit::Toggle(Toggle::Stats), Hit::Replay] {
-                            assert!(hits.iter().any(|h| h.1 == want), "missing {want:?} in {lang:?}");
-                        }
-                    }
-                }
                 for (i, &(ra, ha)) in hits.iter().enumerate() {
                     for &(rb, hb) in &hits[i + 1..] {
                         assert!(
                             !overlaps(ra, rb) || allowed(ha, hb),
-                            "overlapping 设置 hits in {lang:?} store={store} at {}x{h} (scroll {}): {ha:?} ({ra:?}) vs {hb:?} ({rb:?})",
+                            "overlapping 设置 hits in {lang:?} store={store} {topic:?} at {} (scroll {}): {ha:?} ({ra:?}) vs {hb:?} ({rb:?})",
                             crate::app::MIN.0,
                             pane.offset(),
                         );
@@ -152,11 +283,11 @@ fn settings_hit_rects_do_not_overlap_at_min_width() {
 
 #[test]
 fn the_backup_rows_say_how_the_last_one_went() {
-    let v = View { tab: Tab::Settings, size: (840.0, 1000.0), ..view() };
+    let v = View { tab: Tab::Settings, topic: Some(Topic::Replays), size: (840.0, 1000.0), ..view() };
     let d = Lists { backup: ["导出了 115 局 · 38.2 MB", ""], ..Lists::default() };
     let p = super::page(&Model::default(), &d, &v, &Flat);
     let t = texts(&p);
-    assert!(t.contains(&"导出了 115 局 · 38.2 MB") && t.contains(&"从备份里合并 ›") && !t.contains(&"存成一个 zip ›"), "{t:?}");
+    assert!(t.contains(&"导出了 115 局 · 38.2 MB") && t.iter().filter(|t| **t == "›").count() == 2, "{t:?}"); // the two of the import
 }
 
 /// The saved /recent of the 68 battles in radar-core's fixture, as of 2026-12-12 04:30.
@@ -284,7 +415,9 @@ fn a_ranked_battle_gains_the_win_chance_alone() {
         assert_eq!(m.display_curve().last().map(|c| c.1), m.display_p());
         let (focus, roster) = (page(m, &View { tab: Tab::Focus, size: (1060.0, 720.0), ..view() }), page(m, &View { tab: Tab::Roster, size: (1060.0, 720.0), ..view() }));
         assert!(texts(&focus).contains(&want), "{:?}", texts(&focus));
-        assert!(!texts(&focus).iter().chain(&texts(&roster)).any(|t| t.contains("易变") || t.contains("沉没风险") || t.contains('≈')));
+        assert!(!texts(&focus).iter().chain(&texts(&roster)).any(|t| t.contains("易变") || t.contains("沉没风险")));
+        // damage as it was seen, never an estimate
+        assert!(m.battle.as_ref().unwrap().everyone().filter_map(|p| Some(m.dealt(p, super::roster::did(m, p)?))).all(|d| !matches!(d, Dealt::Live(_) | Dealt::After(_))));
     }
 }
 
@@ -305,7 +438,7 @@ fn the_countdown_and_the_forecast_are_two_numbers() {
 
 #[test]
 fn damage_after_a_battle_is_estimated_until_it_is_settled() {
-    let said = |m: &Model| texts(&page(m, &View { tab: Tab::Roster, size: (1060.0, 720.0), ..view() })).into_iter().map(str::to_string).collect::<Vec<_>>();
+    let said = |m: &Model| written(&page(m, &View { tab: Tab::Roster, size: (1060.0, 720.0), ..view() }));
     let operation = said(&scene("operation-after")[1]);
     assert!(["≈7.1w", "≈3.8w", "8.8w", "—"].iter().all(|w| operation.iter().any(|t| t == w)) && !operation.iter().any(|t| t == "≈9.8w" || t == "≈9.0w"), "{operation:?}");
     let [running, over, settled]: [Model; 3] = scene("random-after").try_into().ok().unwrap();
@@ -339,6 +472,63 @@ pub(crate) fn play(m: &mut Model) {
     for line in include_str!("../../../../ui/fixtures/live-watch-sample.jsonl").lines() {
         m.add(serde_json::from_str(line).unwrap());
     }
+}
+
+pub(crate) fn with_server_adjustments() -> Model {
+    let mut b = fixture();
+    b.mode = "pvp".into();
+    let mut weights = Vec::new();
+    for (i,p) in b.enemies.players.iter_mut().take(3).enumerate() {
+        p.account_id = Some((100+i).to_string());
+        p.status = "hidden".into();
+        p.is_self = false;
+        p.level_bias = Some([-0.20,0.20,0.0][i]);
+        weights.push(ShipWeight { account: 100+i as i64, ally:false, hp:0.5, seen:true, dp:[0.04,0.045,0.06][i] });
+    }
+    let a = &mut b.allies.players[0];
+    a.is_self = false;
+    a.status = "hidden".into();
+    a.account_id = Some("103".into());
+    a.level_bias = Some(0.20);
+    weights.push(ShipWeight {account:103, ally:true, hp:0.5, seen:true, dp:-0.04});
+    Model { battle: Some(b), frame: Some(Live {
+        sec: Some(180.), p: Some(0.5), level_base: Some(0.5), ship_weights: weights, ..Default::default()
+    }), ..Default::default() }
+}
+
+#[test]
+fn level_estimates_rank_real_sinking_effects_and_display_the_personal_part_separately() {
+    if radar_core::p20::is_stub() { return; }
+    let mut m = with_server_adjustments();
+    let f = m.weighed().unwrap();
+    let threats = m.priority(f,false);
+    assert_eq!(threats.iter().map(|w| w.account).collect::<Vec<_>>(),[100,102]);
+    assert!((threats[0].dp-0.089).abs()<0.001);
+    assert!((m.priority(f,true)[0].dp+threats[0].dp).abs()<1e-9);
+    assert!(m.sinking_change(f,&f.ship_weights[1])<0.);
+    assert_eq!(f.ship_weights[0].dp,0.04);
+    assert!(texts(&page(&m,&view())).contains(&pp(threats[0].dp,1).as_str()));
+    let open = View { tab: Tab::Roster, open: Some((true,0)), ..view() };
+    let p = page(&m,&open);
+    assert!(texts(&p).contains(&"水平补正") && texts(&p).contains(&"沉没影响"));
+    // the ≈ stands small before its digits (`Pen::figure`)
+    assert!(texts(&p).contains(&"≈") && texts(&p).contains(&"+5.0") && texts(&p).contains(&"-5.0"));
+    m.joint = Some(crate::battle::JointDisplay {
+        active: true, display_p: Some(0.8), curve: vec![(180, 0, 0.7, 0.8)], ..Default::default()
+    });
+    let changed = m.priority(m.weighed().unwrap(), false)[0].dp;
+    let odds = 4. * 0.54 / 0.46 * 0.20_f64.exp();
+    assert!((changed - (odds / (1. + odds) - 0.8)).abs() < 1e-9);
+    assert!(texts(&page(&m, &open)).contains(&pp(changed, 1).as_str()));
+    m.joint = None;
+    m.did.push(PlayerNow { account: 100, sunk: Some(170.), ..Default::default() });
+    assert_eq!(m.priority(m.weighed().unwrap(), false)[0].account, 102);
+    assert!(!texts(&page(&m, &open)).contains(&"水平补正"));
+    m.did.clear();
+    m.frame.as_mut().unwrap().ship_weights.remove(0);
+    assert!(!texts(&page(&m,&open)).contains(&"水平补正"));
+    m.frame.as_mut().unwrap().level_base = None;
+    assert_eq!(m.priority(m.weighed().unwrap(),false)[0].account,102);
 }
 
 #[test]
@@ -443,7 +633,7 @@ fn an_answer_becomes_the_page() {
     let mut d = PlayerNow { account, damage: 9000.0, exact: false, sunk: Some(200.0), blame: Some((500.0, 60000.0)), ..Default::default() };
     m.did = vec![d.clone()];
     let p = page(&m, &open);
-    assert!(["战犯", "0.9万+", "同水平伤害", "6.0万"].iter().all(|t| texts(&p).contains(t)) && !texts(&p).contains(&"本局经验"), "{:?}", texts(&p));
+    assert!(["战犯", "≈0.9万", "同水平伤害", "6.0万"].iter().all(|t| written(&p).iter().any(|w| w == t)) && !texts(&p).contains(&"本局经验"), "{:?}", texts(&p));
     (d.exact, d.xp, d.usual_xp) = (true, Some(331.0), Some(619.6));
     m.did = vec![d];
     let p = page(&m, &open);
@@ -457,19 +647,58 @@ fn an_answer_becomes_the_page() {
     assert!(!texts(&without).iter().any(|t| *t == "人品" || t.starts_with("近7天")));
     assert!(texts(&without).contains(&name.as_str()) && !texts(&with).contains(&name.as_str()));
 
-    // the mini window: the same battle, with the padlock in the corner and × beside it (user, 2026-12-23, of 大窗 there: "这个不要")
+    // the mini window: the same battle, with the padlock in the corner and no other button (user, 2026-12-23, of 大窗 there:
+    // "这个不要"; 2026-12-31: "小窗没有关闭按钮", "要从大窗关")
     let p = mini(&m, &View { size: MINI, ..view() }, &Flat);
     let does = |p: &Page| p.hits.iter().map(|h| h.1).collect::<Vec<_>>();
-    assert_eq!(does(&p), [Hit::Lock, Hit::MiniClose]);
-    for pair in p.hits.windows(2) {
-        assert!(pair[1].0.right() <= pair[0].0.x, "overlapping in the mini window's head: {:?}", p.hits);
-    }
+    assert_eq!(does(&p), [Hit::Lock]);
     // pinned, the mouse goes through all of it but the padlock, which has not moved: a double click does nothing else
     let pinned = mini(&m, &View { size: MINI, locked: true, ..view() }, &Flat);
-    assert!(pinned.hits == p.hits[..1]);
+    assert!(pinned.hits == p.hits);
     assert!(texts(&p).contains(&"大势已去") && texts(&p).iter().filter(|t| t.starts_with('+')).count() == 2);
-    // the tab bar closes it too
+    // the tab bar closes it
     assert!(texts(&page(&m, &View { mini_open: true, ..view() })).contains(&"隐藏小窗"));
+}
+
+/// Unlocked in the first minute of a battle, the mini window's padlock is red and hops (user, 2026-12-31: "战斗开始后,要是小窗没锁,
+/// 那个锁就变成红色并且跳动", "持续一分钟"). Where it is clicked stays put.
+#[test]
+fn an_open_padlock_asks_to_be_shut_for_the_first_minute() {
+    let mut m = Model { battle: Some(fixture()), ..Default::default() };
+    assert!(!lock_asks(&m, false), "no frame yet");
+    play(&mut m);
+    m.ended = false;
+    for (sec, asks) in [(None, false), (Some(0.0), true), (Some(59.0), true), (Some(60.0), false), (Some(600.0), false)] {
+        m.frame.as_mut().unwrap().sec = sec;
+        assert_eq!((lock_asks(&m, false), lock_asks(&m, true)), (asks, false), "{sec:?}");
+    }
+    m.frame.as_mut().unwrap().sec = Some(10.0);
+    m.ended = true;
+    assert!(!lock_asks(&m, false), "over");
+    (m.ended, m.past) = (false, Some((None, None)));
+    assert!(!lock_asks(&m, false), "from the history");
+    m.past = None;
+
+    // the shackle's top, and whether it is red
+    let look = |t: f32, locked: bool| {
+        let p = mini(&m, &View { size: MINI, locked, fx: Fx { lock: t, ..Fx::default() }, ..view() }, &Flat);
+        let lock = p.scene.items.iter().find_map(|i| match i.kind {
+            Kind::Icon { icon: Icon::Locked | Icon::Unlocked, rect, color, .. } => Some((rect.y, color != WHITE)),
+            _ => None,
+        });
+        (lock.unwrap(), p.hits)
+    };
+    let ((rest, plain), hits) = look(f32::INFINITY, false);
+    assert!(!plain);
+    for (t, up) in [(0.0, 0.0), (0.17, 4.0), (0.46, 2.0), (0.6, 0.0), (1.4, 0.0), (1.67, 4.0), (58.67, 4.0)] {
+        let ((y, red), there) = look(t, false);
+        assert!(red && (rest - y - up).abs() < 0.05, "{t}: {}", rest - y);
+        assert!(there == hits, "{t}: it is clicked where it always is");
+        // shut, it is white and still at once
+        assert_eq!(look(t, true).0, (rest, false), "{t}");
+    }
+    // every frame while it hops, then none till the next
+    assert_eq!([0.0, 0.5, 0.6, 1.0, 1.4999].map(lock_wait), [16, 16, 900, 500, 16]);
 }
 
 #[test]
@@ -690,12 +919,21 @@ fn below_30_percent_the_column_says_where_the_deficit_comes_from() {
 /// Both the opening split and the last swing disagree with the live deficit on purpose.
 fn explained_deficit() -> Model {
     let mut m = behind(0.82);
-    let b = m.battle.as_ref().unwrap();
-    let mut j = explained().joint.unwrap();
+    let full = explained();
+    let b = m.battle.as_mut().unwrap();
+    let roster = full.battle.unwrap();
+    b.allies.players = roster.allies.players;
+    b.enemies.players = roster.enemies.players;
+    let mut j = full.joint.unwrap();
     (j.battle, j.viewer) = (b.id(), b.viewer().and_then(|id| id.parse().ok()));
     (j.p, j.display_p, j.curve) = (Some(0.7), Some(0.18), vec![(580, 0, 0.7, 0.20), (600, 0, 0.7, 0.18)]);
     let story = j.story.as_mut().unwrap();
     story.t = 600;
+    let w = story.window.as_mut().unwrap();
+    (w.from, w.t, w.p, w.rest) = (580, 600, [20.0,18.0], w.rest + 3.6);
+    story.rows[0].part.as_mut().unwrap().0 = 600;
+    // The independent current row belongs to the 580s Stand, not the 600s Window.
+    story.rows[2].part.as_mut().unwrap().0 = 580;
     story.rows[0].fact.as_mut().unwrap().alert = 600;
     story.extra[0].fact.as_mut().unwrap().alert = 600;
     let s = story.stand.as_mut().unwrap();
@@ -1038,18 +1276,24 @@ fn the_big_figure_is_the_chance_and_the_lean_stands_under_it() {
     assert!(!texts(&live_mini).iter().any(|t| t.contains("分房") || *t == "胜率"), "{:?}", texts(&live_mini));
 }
 
-/// RADAR_SHOT="<live-log .jsonl>|<battle second>|<out.png>[|roster|ape|mini[|Mate1,Why,…]]" cargo test -p radar-app --
-/// --ignored a_logged_moment; `roster` draws 阵容 (自定义) at 1060 instead of 重点 at 840, `ape` the same 海猴式,
-/// `mini` the mini panel with the bands named (view.rs Band), else the four of old.
-/// RADAR_SHOT_SCALE = pixels per DIP (1.5); the pictures of the release notes want 2.
+/// RADAR_SHOT="<live-log .jsonl>|<battle second>|<out.png>[|roster|ape|apart|mini[|Mate1,Why,…]]" cargo test -p radar-app --
+/// --ignored a_logged_moment; `roster` draws 阵容 (关键人双行) at 1060 instead of 重点 at 840, `ape` the same 全部双行, `apart` that with the divisions not together,
+/// `mini` the mini panel with the bands named (view.rs Band), else the four of old. A roster takes a fifth part, any of
+/// `layout.json`'s keys and `sort`, `dark` and `width`: `{"score":"strength","sort":["Centre",true],"one":true}`.
+/// RADAR_SHOT_SCALE = pixels per DIP (1.5); the pictures of the release notes want 2. RADAR_SHOT_FONT = a folder with
+/// MiSansVF.ttf (MiSansTCVF.ttf for RADAR_SHOTS_LANG=tw), to draw with it.
 #[test]
 #[ignore]
 fn a_logged_moment_as_a_picture() {
     let Ok(shot) = std::env::var("RADAR_SHOT") else { return };
     let scale = std::env::var("RADAR_SHOT_SCALE").map_or(1.5, |s| s.parse().unwrap());
+    if let Ok(dir) = std::env::var("RADAR_SHOT_FONT") {
+        crate::lang::set(super::shots::lang());
+        assert!(crate::misans::wanted().is_some_and(|f| f.load(std::path::Path::new(&dir))));
+    }
     let parts = shot.split('|').collect::<Vec<_>>();
-    let [log, sec, out] = parts[..3] else { panic!("RADAR_SHOT=log|second|png[|roster|ape]") };
-    let roster = matches!(parts.get(3), Some(&"roster" | &"ape"));
+    let [log, sec, out] = parts[..3] else { panic!("RADAR_SHOT=log|second|png[|roster|ape|apart]") };
+    let roster = matches!(parts.get(3), Some(&"roster" | &"ape" | &"apart"));
     // a .pack as live-log keeps a battle once it is over, or the .jsonl it writes while it runs
     let path = std::path::Path::new(log);
     let id = path.file_stem().unwrap().to_string_lossy();
@@ -1076,7 +1320,21 @@ fn a_logged_moment_as_a_picture() {
         (v.size.0, v.tab) = (1060.0, Tab::Roster);
     }
     v.prefs.lang = super::shots::lang();
-    v.prefs.ape = parts.get(3) == Some(&"ape");
+    v.prefs.ape = matches!(parts.get(3), Some(&"ape" | &"apart"));
+    v.prefs.group = (parts.get(3) == Some(&"apart")).then_some(false);
+    if let Some(picked) = parts.get(4) {
+        let mut layout = serde_json::to_value(v.prefs.layout()).unwrap();
+        for (key, x) in serde_json::from_str::<serde_json::Map<_, _>>(picked).unwrap() {
+            match key.as_str() {
+                "sort" => v.prefs.sort = serde_json::from_value(x).unwrap(),
+                "dark" => v.prefs.dark = x == true,
+                "width" => v.size.0 = x.as_f64().unwrap() as f32,
+                _ => layout[key] = x,
+            }
+        }
+        v.prefs.set_layout(serde_json::from_value(layout).unwrap());
+        v.order = Order::keep(None, &m, &v, 0.0, false);
+    }
     v.size.1 = super::page(&m, &Lists::default(), &v, &guess).wanted;
     let p = super::page(&m, &Lists::default(), &v, &guess);
     std::fs::write(out, kit::offscreen::png(&p.scene, v.size.0, v.scale, false).unwrap()).unwrap();
@@ -1292,8 +1550,10 @@ fn those_who_stand_out_lead_the_page() {
     }
     crate::lang::set(Lang::Zh);
     // user, 2026-12-12: "预警多显示,要保那个少显示点也可以": five of these, two to sink first, one to keep
-    let figures = |c: Color| p.scene.items.iter().filter(|i| matches!(&i.kind, Kind::Text { size, color, .. } if *size == 21.0 && *color == c)).count();
-    assert_eq!((figures(THEM), figures(US)), (3 + 1, 2 + 2));
+    // and the page is opened for the first: its names and figures are the largest on it
+    let figures = |s: f32, c: Color| p.scene.items.iter().filter(|i| matches!(&i.kind, Kind::Text { size, color, .. } if *size == s && *color == c)).count();
+    assert_eq!((figures(TITLE, THEM), figures(TITLE, US)), (3, 2));
+    assert_eq!((figures(BODY, THEM), figures(BODY, US)), (1, 2));
     assert_eq!((at("2 艘").unwrap().1, at("4.1万").unwrap().1), (THEM, US));
     assert!(at("预警").unwrap().0 < at("敌方胜率支柱").unwrap().0 && p.wanted > 440.0);
     // the battle is over, or it is one from the history: no heading either
@@ -1338,18 +1598,18 @@ fn damage_wears_the_colour_of_how_it_compares_and_swings_are_told() {
     let ink = |p: &Page, said: &str| p.scene.items.iter().find_map(|i| if let Kind::Text { text, color, .. } = &i.kind { (text == said).then_some(*color) } else { None });
     let pictures = |p: &Page| p.scene.items.iter().filter_map(|i| if let Kind::Image { opacity, .. } = i.kind { Some(opacity) } else { None }).collect::<Vec<_>>();
     let p = page(&m, &roster);
-    // the number is the damage, with what he gets for the ships he sank, on a block of its band's colour (user, 2026-12-17:
-    // "用 A 色块"), the rainbow a picture; written 0.9w+ there ("xx万显示成xxxw+"), 21.0万+ in the opened player
-    assert!(["0.9w+", "21.0w+", "6.1w+", "21.0万+", "按他平时", "5.0万", "表现", "100%"].iter().all(|t| texts(&p).contains(t)), "{:?}", texts(&p));
-    let block = |p: &Page, c: u32, a: f32| p.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, rect, .. } if color == Color::hex(c, a) && rect.w == 62.0));
-    // the blue darker for its white text (impeccable, 2026-12-17)
-    assert!(block(&p, 0xcf3030, 1.0) && block(&p, 0x226fc2, 1.0));
-    assert_eq!((ink(&p, "0.9w+"), ink(&p, "6.1w+"), pictures(&p)), (Some(WHITE), Some(WHITE), vec![1.0]));
-    // a side whose damage is mostly out of sight: the block pale with the figure in its colour, and the rainbow pale
+    // the number is the damage, with what he gets for the ships he sank, in its band's colour without a ground (user,
+    // 2026-12-30: "我是说染色字体，不做背景"), the top band the deepest purple; written ≈0.9w there ("xx万显示成xxxw+", "+统一改成≈"), ≈21.0万 in the opened player
+    assert!(["≈0.9w", "≈21.0w", "≈6.1w", "≈21.0万", "按他平时", "5.0万", "表现", "100%"].iter().all(|t| written(&p).iter().any(|w| w == t)), "{:?}", written(&p));
+    let bare = |p: &Page| pictures(p).is_empty() && !p.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { rect, .. } if rect.w == 62.0));
+    let colour = |hex, a| Some(Color::hex(hex, a));
+    assert_eq!(["0.9w", "21.0w", "6.1w"].map(|t| ink(&p, t)), [colour(0xcf3030, 1.0), colour(0x47208c, 1.0), colour(0x2368b8, 1.0)]);
+    assert!(bare(&p));
+    // a side whose damage is mostly out of sight: its figures paler
     m.named = vec![Some(0.6), Some(0.97)];
     let p = page(&m, &roster);
-    assert!(block(&p, 0xcf3030, 0.16) && block(&p, 0x226fc2, 1.0));
-    assert_eq!((ink(&p, "0.9w+"), ink(&p, "6.1w+"), pictures(&p)), (Some(Color::hex(0xcf3030, 1.0)), Some(WHITE), vec![0.3]));
+    assert_eq!(["0.9w", "21.0w", "6.1w"].map(|t| ink(&p, t)), [colour(0xcf3030, 0.65), colour(0x47208c, 0.65), colour(0x2368b8, 1.0)]);
+    assert!(bare(&p));
 
     // the swings: in 重点 once the battle is over, largest six, the switch to the live number left out; dots on the curve
     let swing = |to: f64, p0: f64, p1: f64, kind: &str, account: Option<i64>| Swing { to, p0, p1, score: vec![Some(400.0), Some(950.0)],
@@ -1416,6 +1676,8 @@ fn every_region_has_its_tip() {
     };
     let mut two = answer();
     two_accounts(&mut two, Some(0));
+    let mut month = answer();
+    month.answer.stats_days = Some(30);
     let mut look = |m: &Model| {
         let mut views: Vec<(Lists, View)> = [Tab::Focus, Tab::Roster, Tab::Numbers, Tab::History, Tab::Settings, Tab::Stats].into_iter().map(|tab| (lists(&got, &history), View { tab, open: Some((false, 0)), ..view() })).collect();
         for day in days.iter().map(|d| Some(*d)).chain([None]) {
@@ -1423,6 +1685,8 @@ fn every_region_has_its_tip() {
             views.push((lists(&got, &history), View { tab: Tab::Stats, stats, ..view() }));
         }
         views.push((lists(&two, &history), View { tab: Tab::Stats, ..view() }));
+        views.push((lists(&month, &history), View { tab: Tab::Stats, ..view() }));
+        views.push((lists(&month, &history), View { tab: Tab::Stats, mode: recent::BattleMode::Clan, ..view() }));
         for mode in [recent::BattleMode::Ranked, recent::BattleMode::Clan] {
             views.push((lists(&got, &history), View { tab: Tab::Stats, mode, ..view() }));
             views.push((lists(&got, &history), View { tab: Tab::History, mode, ..view() }));
@@ -1432,16 +1696,27 @@ fn every_region_has_its_tip() {
             }
         }
         views.push((lists(&down, &history), View { tab: Tab::Stats, ..view() }));
-        // 设置 scrolled to middle and bottom (incl. Update::Failed's manual link and Update::Waiting)
-        views.push((lists(&got, &history), View { tab: Tab::Settings, pane: self::down(450.0), ..view() }));
-        views.push((lists(&got, &history), View { tab: Tab::Settings, update: Update::Failed(crate::update::DOWN), pane: self::down(1e5), ..view() }));
+        let installed = [GameRow { path: r"D:\World_of_Warships".into(), note: "WG".into() }];
+        views.push((Lists { games: &installed, game: Some(0), ..lists(&got, &history) }, View { tab: Tab::Settings, ..view() }));
+        // 设置: each category of both versions, the update rows in every state, and 快捷设置 of the Store's
+        let shelf = |topic: Topic| View { tab: Tab::Settings, topic: Some(topic), ..view() };
+        for topic in Topic::ALL {
+            for store in [false, true] {
+                for pane in [Scroll::default(), self::down(1e5)] {
+                    views.push((lists(&got, &history), View { store, pane, ..shelf(topic) }));
+                }
+            }
+        }
+        views.push((lists(&got, &history), View { update: Update::Failed(crate::update::DOWN), ..shelf(Topic::Update) }));
+        views.push((lists(&got, &history), View { prefs: Prefs { dark: true, ..Default::default() }, ..shelf(Topic::Display) }));
         let wait_r: crate::update::Release = serde_json::from_value(serde_json::json!({"version": "9.9.9", "exe": "radar-app.exe", "size": 8_000_000, "sha256": "", "notes": [], "sig": ""})).unwrap();
-        views.push((Lists { release: Some(&wait_r), ..lists(&got, &history) }, View { tab: Tab::Settings, update: Update::Waiting(false), pane: self::down(1e5), ..view() }));
-        views.push((Lists { release: Some(&wait_r), ..lists(&got, &history) }, View { tab: Tab::Settings, update: Update::Waiting(true), ..view() }));
-        // the Store version: 设置's own rows, 小本本 manual import, and 反馈 before the first window is answered
-        views.push((Lists { mod_in: false, ..lists(&got, &history) }, View { tab: Tab::Settings, store: true, prefs: Prefs { streamer: true, ..Prefs::default() }, ..view() }));
-        views.push((lists(&got, &history), View { tab: Tab::Settings, store: true, pane: self::down(450.0), ..view() }));
-        views.push((lists(&got, &history), View { tab: Tab::Settings, store: true, pane: self::down(1e5), ..view() }));
+        for waiting in [false, true] {
+            views.push((Lists { release: Some(&wait_r), ..lists(&got, &history) }, View { update: Update::Waiting(waiting), ..shelf(Topic::Update) }));
+        }
+        let streamer = Prefs { streamer: true, ..Prefs::default() };
+        for topic in [None, Some(Topic::Display)] {
+            views.push((lists(&got, &history), View { store: true, prefs: streamer, topic, pane: self::down(1e5), ..shelf(Topic::Display) }));
+        }
         views.push((Lists { notes: Some(&book), ..lists(&got, &history) }, View { tab: Tab::Notebook, store: true, ..view() }));
         views.push((lists(&got, &history), View { tab: Tab::Help, store: true, ..view() }));
         // a newer release found: 有新版 in the tab bar
@@ -1473,8 +1748,8 @@ fn every_region_has_its_tip() {
         views.push((Lists { notes: Some(&book), mod_at: r"D:\Games\bin\1\res_mods\PnFMods\PotatoRadarFriends", ..lists(&got, &history) }, View { tab: Tab::Notebook, mod_ask: Some(Ask::Notes), ..view() }));
         views.push((Lists { mod_at: r"D:\Games\bin\1\res_mods\PnFMods\PotatoRadarFriends", ..lists(&got, &history) }, View { tab: Tab::Settings, mod_ask: Some(Ask::Streamer), ..view() }));
         // 删除 mod beside 主播模式, the mod in the game
-        views.push((Lists { mod_in: true, friends: Some(radar_core::streamer::Link::Waiting), ..lists(&got, &history) }, View { tab: Tab::Settings, ..view() }));
-        views.push((Lists { mod_in: true, drop_failed: true, ..lists(&got, &history) }, View { tab: Tab::Settings, ..view() }));
+        views.push((Lists { mod_in: true, friends: Some(radar_core::streamer::Link::Waiting), ..lists(&got, &history) }, View { pane: self::down(1e5), ..shelf(Topic::Display) }));
+        views.push((Lists { mod_in: true, drop_failed: true, ..lists(&got, &history) }, View { pane: self::down(1e5), ..shelf(Topic::Display) }));
         // the one-time window after an update, both its messages
         views.push((lists(&got, &history), View { told: true, purged: true, ..view() }));
         if m.joint.as_ref().is_some_and(|j| j.story.is_some()) {
@@ -1488,6 +1763,11 @@ fn every_region_has_its_tip() {
         views.push((lists(&got, &history), View { tab: Tab::Roster, prefs: Prefs { ape: true, group: Some(false), ..Prefs::default() }, ..view() }));
         let live = [Some(Fig::Dealt), Some(Fig::LiveXp), Some(Fig::Spot), Some(Fig::Ratio), Some(Fig::Hp), Some(Fig::Pull)];
         views.push((lists(&got, &history), View { tab: Tab::Roster, prefs: Prefs { figs: live, ..Prefs::default() }, ..view() }));
+        // its heads by each source of 评分, sorted by it
+        for score in [Rating::Ship, Rating::Account, Rating::Strength] {
+            let figs = [Some(Fig::Score), Some(Fig::Pr), None, Some(Fig::Win), None, None];
+            views.push((lists(&got, &history), View { tab: Tab::Roster, prefs: Prefs { score, sort: Some((SortBy::Centre, true)), figs, figs_live: Some(figs), ..Prefs::default() }, ..view() }));
+        }
         // 阵容 at the width that shows all its figures
         let width = |_v: &View| 1060.0;
         let replies = [example_author_reply()];
@@ -1570,8 +1850,11 @@ fn every_region_has_its_tip() {
         .and_then(|p| p.account_id.as_deref()?.parse().ok())
         .unwrap();
     let worse: i64 = m.battle.as_ref().unwrap().enemies.players[3].account_id.clone().unwrap().parse().unwrap();
+    // hidden: the model's figure for a stranger
+    let hidden: i64 = m.battle.as_ref().unwrap().enemies.players[2].account_id.clone().unwrap().parse().unwrap();
     use radar_core::live::divisions as div;
     frame.pulls = vec![
+        div::PlayerPull { account: hidden, points: -1.6 },
         div::PlayerPull { account, points: 9.0 },
         div::PlayerPull { account: mate, points: 9.0 },
         div::PlayerPull { account: legend, points: 12.5 },
@@ -1669,6 +1952,7 @@ fn every_region_has_its_tip() {
     }
     look(&with_combat());
     look(&with_lineup());
+    look(&with_server_adjustments());
     // One small account with a strong raw card shows both the sample and watch tips.
     let mut few = fixture();
     few.mode = "pvp".into();
@@ -1682,8 +1966,10 @@ fn every_region_has_its_tip() {
     novice.flags = Flags::default();
     novice.overall.as_mut().unwrap().battles = 1.;
     look(&Model { battle: Some(few), ..Default::default() });
+    // The 30-day sample must also reach the weekly trend tooltip.
+    assert!(seen.remove("period_point"));
     // the keyed tips, and those in their own words: rows, tags, chart marks, table heads
-    let own = ["award", "bar", "carry", "chance", "chance_past", "daily_win", "daily_wo", "day_tag", "forecast", "group", "head", "lean_tile", "mistakes", "mvp", "p13", "reason", "row", "scale", "sink_ship", "why_part", "why_pin", "why_row", "without"];
+    let own = ["award", "bar", "carry", "chance", "chance_past", "daily_win", "daily_wo", "day_tag", "division_kind", "forecast", "group", "head", "lean_tile", "mistakes", "mvp", "p13", "reason", "replay_turn", "row", "scale", "sink_ship", "why_part", "why_pin", "why_row", "without", "xp_due"];
     let all: std::collections::BTreeSet<_> = TIPS.keys().map(String::as_str).chain(own).collect();
     assert_eq!(seen, all);
     let mut left = left.into_inner();
@@ -2041,7 +2327,7 @@ pub(crate) fn told() -> crate::review::Review {
         "moments":[{"kind":"spot","sec":null,"account":A,"ally":true,"value":100386,"span":null,"zone":null},{"kind":"zone","sec":200,"account":null,"ally":false,"value":120,"span":200,"zone":1},
                    {"kind":"streak","sec":742,"account":E,"ally":false,"value":3,"span":240,"zone":null},{"kind":"new","sec":1,"account":A,"ally":true,"value":1,"span":null,"zone":null}],
         "best":[{"account":A,"ally":true,"damage":85310,"xp":1340,"ratio":1.56,"band":5}],"blamed":[{"account":E,"ally":false,"damage":5900,"xp":142,"ratio":0.2,"band":0}],
-        "awards":{"mood":"comeback","peak":0.78,"mvp":[{"account":A,"ally":true,"won":true,"xp":2071,"damage":149000,"kills":3,"spotting":41000,"ratio":1.72,"pull":2,"next":null},
+        "awards":{"mood":"comeback","peak":0.78,"spotting":82000,"facts":[{"Rank":2},{"Spot":82000.0},{"Kills":2.0}],"mvp":[{"account":A,"ally":true,"won":true,"xp":2071,"damage":149000,"kills":3,"spotting":41000,"ratio":1.72,"pull":2,"next":null},
                                                        {"account":F,"ally":false,"won":false,"xp":1583,"damage":67000,"kills":2,"spotting":94000,"ratio":null,"pull":null,"next":[E,1210]}],
                   "given":[{"kind":"torpedoed","account":E,"ally":false,"figures":[9,84200],"next":[A,8]},{"kind":"fires","account":A,"ally":true,"figures":[14,61000],"next":null},{"kind":"new","account":A,"ally":true,"figures":[],"next":null}]}}"#;
     let f = b.enemies.players[1..].iter().find_map(|p| p.account_id.clone()).unwrap();
@@ -2206,9 +2492,16 @@ fn a_finished_battle_is_told_from_its_mvps_down_to_its_swings() {
     let t = texts(&p);
     let at = |w: &str| t.iter().position(|x| *x == w).unwrap_or_else(|| panic!("{w} in {t:?}"));
     // top to bottom (user, 2026-12-22): the MVPs, the pennants, how the user did, who is to blame, the stages, the swings
-    let order = ["胜方 MVP", "败方 MVP", "领奖台", "吃雷仙人", "中雷 9 颗", "点火仙人", "吃肉局", "平时 11.0万", "战犯", "0.2倍", "赛后复盘", "开局", "中盘", "收官", "开局掉了55个点，收官翻回来", "巡洋线输了", "你 5:00 沉没，当时胜率 50%", "我方前3都打到了平时的八成半，敌方前3有2人做到", "拐点", "3:17"];
+    let order = ["胜方 MVP", "败方 MVP", "领奖台", "吃雷仙人", "中雷 9 颗", "点火仙人", "吃肉局", "裸经验队内第 2，侦察伤害 82,000，击沉 2 艘。", "平时 11.0万", "侦察", "8.2万", "击杀", "战犯", "0.2倍", "赛后复盘", "开局", "中盘", "收官", "开局掉了55个点，收官翻回来", "巡洋线输了", "你 5:00 沉没，当时胜率 50%", "我方前3都打到了平时的八成半，敌方前3有2人做到", "拐点", "3:17"];
     assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{t:?}");
     assert!(["2,071", "14.9万 · 沉 3 条", "赛前胜率贡献第 2", "发挥是平时的 1.7倍", "对面极夜这把只打出了平时的 75%", "19.7万", "平时 30%", "平时 11:40", "0.6万 · 142经验", "−55", "+33", "+36", "沉 4 : 2", "64→9%", "−10"].iter().all(|w| t.contains(w)), "{t:?}");
+    // the line under the MVPs is one of the jokes, no sum of his figures (user, 2026-12-30)
+    let (done, id) = (m.review.as_ref().unwrap(), m.battle.as_ref().and_then(Battle::id).unwrap_or_default());
+    assert!(t.contains(&crate::flags::remark(done, done.awards.as_ref().unwrap(), &id).unwrap()), "{t:?}");
+    // so is the first line beside his verdict; why he got it is in the tip
+    let why = recent::reason(m.brief.as_ref().unwrap());
+    assert!(t.contains(&crate::flags::verdict("feast", &id).unwrap()) && !t.contains(&why.as_str()), "{t:?}");
+    assert!(p.tips.iter().any(|t| t.1 == "reason"));
     // the pennants tell the moments and who did well; an award this build does not know is left out
     assert!(!t.contains(&"精彩瞬间") && !t.contains(&"超常发挥") && p.scene.items.iter().filter(|i| matches!(i.kind, Kind::Image { image: Picture::Pennant, .. })).count() == 2);
     // with its switch off 领奖台 is shut, and only it: a switch, no looks to pick from (user, 2026-12-23)
@@ -2253,6 +2546,25 @@ fn a_finished_battle_is_told_from_its_mvps_down_to_its_swings() {
     m.review = Some(r);
     let t = super::page(&m, &lists(&got, &history), &v, &Flat);
     assert!(texts(&t).contains(&"败方 MVP") && !texts(&t).contains(&"战犯") && texts(&t).iter().filter(|w| **w == "平时 –").count() == 4, "{:?}", texts(&t));
+    // too few battles in the ship on this computer is said as such, in every language, and only beside what is averaged
+    // from them (user, 2026-12-29); a line that is only not in yet is not blamed on it
+    let short = "本机不足 3 场";
+    for (few, want) in [(true, (3, 0)), (false, (0, 3))] {
+        let mut r = told();
+        r.own = Some(crate::review::Own { damage: Some([254_000.0, 43_000.0]), xp: None, hit: None, life: None, few });
+        m.review = Some(r);
+        let p = super::page(&m, &lists(&got, &history), &v, &Flat);
+        let n = |w: &str| texts(&p).iter().filter(|t| **t == w).count();
+        assert_eq!((n(short), n("平时 –")), want, "{:?}", texts(&p));
+        assert!(texts(&p).contains(&"平时 4.3万"));
+    }
+    assert!(TIPS["usual"].contains(short));
+    for lang in [Lang::En, Lang::Ja, Lang::Tw] {
+        crate::lang::set(lang);
+        let (label, tip) = (crate::lang::t(short).into_owned(), crate::lang::t(TIPS["usual"].as_str()).into_owned());
+        crate::lang::set(Lang::Zh);
+        assert!(label != short && tip != TIPS["usual"] && tip.contains(&label), "{label} | {tip}");
+    }
     m.review = Some(told());
 
     // the pennants are Chinese only, the MVPs are not: another language keeps the moments and who did well
@@ -2385,7 +2697,7 @@ fn the_layout_file_sets_the_six_figures_and_tolerates_old_and_newer_ones() {
     // a field from a newer version is an empty slot, not a broken file; a missing one is the default
     let newer: Layout = serde_json::from_str(r#"{"figs": ["Pr", "Recent7", "Win"]}"#).unwrap();
     assert_eq!(newer.figs, [Some(Fig::Pr), None, Some(Fig::Win), None, None, None]);
-    assert_eq!(serde_json::from_str::<Layout>("{}").unwrap(), Layout { figs: crate::view::ship_first(), ..Layout::default() });
+    assert_eq!(serde_json::from_str::<Layout>("{}").unwrap(), Layout { figs: crate::view::ship_first(), score: Rating::Ship, ..Layout::default() });
     assert_eq!(Layout::default().figs, FIGS);
     // a ui.json from when five was the most still loads, the sixth left empty; ui.json no longer keeps them
     let old: Prefs = serde_json::from_str(r#"{"figs": ["Pr", "Karma", null, null, null], "ape": true}"#).unwrap();
@@ -2409,7 +2721,7 @@ fn the_layout_file_sets_the_six_figures_and_tolerates_old_and_newer_ones() {
 #[test]
 fn roster_centre_switches_from_pr_to_damage_for_the_whole_team() {
     for ape in [true, false] {
-        let v = View { tab: Tab::Roster, prefs: Prefs { ape, ..Default::default() }, size: (1060.0, 900.0), ..view() };
+        let v = View { tab: Tab::Roster, prefs: Prefs { ape, score: Rating::Ship, ..Default::default() }, size: (1060.0, 900.0), ..view() };
         let mut b = fixture();
         let player = &mut b.allies.players[1];
         player.score = Some(2347.0);
@@ -2446,12 +2758,12 @@ fn the_battles_figures_are_dashes_before_it_runs_and_numbers_after() {
     let before = Model { battle: Some(fixture()), ..Default::default() };
     let p = page(&before, &v);
     assert!(texts(&p).contains(&"伤害") && texts(&p).contains(&"局经验") && texts(&p).contains(&"血量"));
-    assert!(!texts(&p).iter().any(|t| t.ends_with('万') || t.ends_with("万+")), "{:?}", texts(&p));
+    assert!(!texts(&p).iter().any(|t| t.ends_with(['万', 'w'])), "{:?}", texts(&p));
     let mut m = before;
     let account = m.battle.as_ref().unwrap().allies.players[1].account_id.clone().unwrap().parse().unwrap();
     m.did = vec![PlayerNow { account, damage: 52000.0, exact: true, xp: Some(1234.0), band: Some(3), ..Default::default() }];
     let p = page(&m, &v);
-    assert!(texts(&p).contains(&"5.2万") && texts(&p).contains(&"1,234"), "{:?}", texts(&p));
+    assert!(texts(&p).contains(&"5.2w") && texts(&p).contains(&"1,234"), "{:?}", texts(&p));
 }
 
 #[test]
@@ -2475,7 +2787,7 @@ fn the_battle_has_six_figures_of_its_own_and_an_older_file_keeps_the_one_set() {
     let account = m.battle.as_ref().unwrap().allies.players[1].account_id.clone().unwrap().parse().unwrap();
     m.did = vec![PlayerNow { account, damage: 52000.0, exact: true, band: Some(3), ..Default::default() }];
     let t = texts(&page(&m, &v)).into_iter().map(String::from).collect::<Vec<_>>();
-    assert!(t.contains(&"血量".into()) && t.contains(&"5.2万".into()) && !t.contains(&"人品".into()), "{t:?}");
+    assert!(t.contains(&"血量".into()) && t.contains(&"5.2w".into()) && !t.contains(&"人品".into()), "{t:?}");
     prefs.figs_live = None;
     let t = texts(&page(&m, &View { prefs, ..v })).into_iter().map(String::from).collect::<Vec<_>>();
     assert!(t.contains(&"人品".into()) && !t.contains(&"血量".into()), "{t:?}");
@@ -2800,7 +3112,8 @@ fn divisions_go_together_or_apart_as_picked_whichever_the_rows() {
     // 自定义 rows, the division apart: everyone follows team.players order, each division member with a chip
     let v = roster(false, Some(false));
     assert_eq!(order(&v), ungrouped_order);
-    assert!(!texts(&page(&m, &v)).contains(&"2人普通车") && chips(&v) == 2);
+    // and the line over the heads has it
+    assert!(texts(&page(&m, &v)).contains(&"2人普通车") && chips(&v) == 2);
     // unpicked: both 海猴式 and 自定义 keep divisions grouped together with solos in team.players order; explicit false in 海猴式 follows team.players order with chips
     assert_eq!(order(&roster(true, None)), grouped_order);
     assert_eq!(chips(&roster(true, None)), 0);
@@ -2809,6 +3122,54 @@ fn divisions_go_together_or_apart_as_picked_whichever_the_rows() {
     let v = roster(true, Some(false));
     assert_eq!(order(&v), ungrouped_order);
     assert_eq!(chips(&v), 2);
+}
+
+/// Sorting puts the divisions in a line of their own, and that line moved the heads from under the pointer: the second
+/// click on the same head hit nothing (user, 2026-12-31: "一点排序卡死了").
+#[test]
+fn sorting_moves_no_head() {
+    use radar_core::live::divisions as div;
+    let mut m = Model { battle: Some(fixture()), ..Default::default() };
+    play(&mut m);
+    let allies = &m.battle.as_ref().unwrap().allies.players;
+    let accounts = allies.iter().take(2).map(|p| p.account_id.clone().unwrap().parse().unwrap()).collect();
+    m.frame.as_mut().unwrap().divisions = vec![div::Division { ally: true, accounts, points: 5.0, record: None, kind: div::Kind::Plain, core: None }];
+    for size in [(1060.0, 1200.0), (1500.0, 1200.0), (600.0, 1200.0)] {
+        let heads = |sort| {
+            let v = View { tab: Tab::Roster, size, prefs: Prefs { sort, ..Prefs::default() }, ..view() };
+            let v = View { order: crate::view::Order::keep(None, &m, &v, 0.0, false), ..v };
+            let p = page(&m, &v);
+            assert!(texts(&p).contains(&"2人普通车"), "{size:?} {sort:?}");
+            p.hits.into_iter().filter(|h| matches!(h.1, Hit::Order(_))).map(|(r, h)| (h, r.x, r.y, r.w, r.h)).collect::<Vec<_>>()
+        };
+        let plain = heads(None);
+        assert!(plain.len() > 6, "{size:?}");
+        for by in [SortBy::Centre, SortBy::Fig(Fig::ShipWin)] {
+            assert_eq!(heads(Some((by, true))), plain, "{size:?} {by:?}");
+        }
+    }
+}
+
+/// Two rows passing each other were read through one another, and the words of a division came up only when all was still:
+/// text in a layer shows on an opaque ground alone (seen in the window, 2026-12-31).
+#[test]
+fn what_moves_after_a_sort_has_a_ground() {
+    use radar_core::live::divisions as div;
+    let mut m = Model { battle: Some(fixture()), ..Default::default() };
+    play(&mut m);
+    let allies = &m.battle.as_ref().unwrap().allies.players;
+    let accounts = allies.iter().take(2).map(|p| p.account_id.clone().unwrap().parse().unwrap()).collect();
+    m.frame.as_mut().unwrap().divisions = vec![div::Division { ally: true, accounts, points: 5.0, record: None, kind: div::Kind::Plain, core: None }];
+    for sort in [None, Some((SortBy::Centre, true))] {
+        let v = View { tab: Tab::Roster, size: (1060.0, 1200.0), prefs: Prefs { sort, ..Prefs::default() }, ..view() };
+        let fx = Fx { order: 0.1, order_from: [[900.0; 12]; 2], regrouped: true, ..v.fx };
+        let v = View { order: crate::view::Order::keep(None, &m, &v, 0.0, false), fx, ..v };
+        let items = page(&m, &v).scene.items;
+        let moving: Vec<_> = items.windows(2).filter(|w| matches!(w[0].kind, Kind::PushGroup { .. })).collect();
+        let (allies, enemies) = (&m.battle.as_ref().unwrap().allies.players, &m.battle.as_ref().unwrap().enemies.players);
+        assert!(moving.len() > allies.len() + enemies.len(), "{sort:?}: {}", moving.len());
+        assert!(moving.iter().all(|w| matches!(&w[1].kind, Kind::Fill { color, .. } if color.a == 1.0)), "{sort:?}");
+    }
 }
 
 #[test]
@@ -2868,9 +3229,9 @@ fn a_new_install_says_its_older_replays_wait_for_the_import() {
     let got = answer();
     let history = logged(&got);
     let fresh = Got { answer: recent::Answer { unread_before: Some("20261217_200000".into()), ..got.answer.clone() }, down: false };
-    let settings = |g: &Got| super::page(&Model::default(), &lists(g, &history), &View { tab: Tab::Settings, size: (840.0, 1500.0), ..view() }, &Flat);
+    let settings = |g: &Got| super::page(&Model::default(), &lists(g, &history), &View { tab: Tab::Settings, topic: Some(Topic::Replays), size: (840.0, 1500.0), ..view() }, &Flat);
     assert!(texts(&settings(&fresh)).contains(&settings::UNREAD));
-    assert!(!texts(&settings(&got)).contains(&settings::UNREAD) && texts(&settings(&got)).contains(&"补近 30 天的历史 ›"));
+    assert!(!texts(&settings(&got)).contains(&settings::UNREAD));
 }
 
 /// While a picked replay is prepared its row has a bar as far as it is, clear of the words on either side in every
@@ -2882,7 +3243,7 @@ fn a_replay_being_prepared_has_a_bar() {
     };
     for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
         for w in [480.0, 840.0] {
-            let v = View { tab: Tab::Settings, size: (w, 2400.0), prefs: Prefs { lang, ..Default::default() }, ..view() };
+            let v = View { tab: Tab::Settings, topic: Some(Topic::Lab), size: (w, 2400.0), prefs: Prefs { lang, ..Default::default() }, ..view() };
             let page = |d: &Lists| super::page(&Model::default(), d, &v, &Flat);
             let idle = bars(&page(&Lists::default())).len();
             let p = page(&Lists { replay: "补算中 100%", replay_at: Some(50), ..Default::default() });
@@ -2901,6 +3262,27 @@ fn a_replay_being_prepared_has_a_bar() {
             }
         }
     }
+}
+
+/// At 200% a 960-pixel window is the narrowest layout: the scales must fit beside the row's name there, or none can be
+/// picked to go back.
+#[test]
+fn ui_scales_reach_200_and_fit_the_narrowest_window() {
+    let guess = super::shots::Approx;
+    for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+        let v = View { tab: Tab::Settings, size: (crate::app::MIN.0, super::PAGE_H), ui_scale: 2.0, prefs: Prefs { lang, ..Default::default() }, ..view() };
+        let p = super::page(&Model::default(), &Lists::default(), &v, &guess);
+        let mut scales: Vec<_> = p.hits.iter().filter_map(|(r, h)| if let Hit::UiScale(pct) = h { Some((*pct, *r)) } else { None }).collect();
+        scales.sort_by_key(|s| s.0);
+        assert_eq!(scales.iter().map(|s| s.0).collect::<Vec<_>>(), [80, 90, 100, 110, 150, 200]);
+        let name = crate::lang::t("界面缩放");
+        let end = p.scene.items.iter().find_map(|i| match &i.kind {
+            Kind::Text { text, x, size, weight, .. } if *text == *name => Some(x + guess.width(text, Style::face(Font::Ui), *size, *weight)),
+            _ => None,
+        });
+        assert!(scales[0].1.x >= end.unwrap(), "{lang:?}: 80% at {:?} runs into {name}, which ends at {end:?}", scales[0].1);
+    }
+    crate::lang::set(Lang::Zh);
 }
 
 /// Bug (2026-12-18): a first start jumps to 设置 to point at 导入录像, but with the window at its fixed height the row was
@@ -2951,17 +3333,13 @@ fn replay_import_shows_progress_waiting_and_imported_tip() {
     };
 
     // 设置: idle has Hit::Import + idle copy; importing has no Hit::Import + progress copy
-    let idle = super::page(&Model::default(), &lists(&got, &history), &View { tab: Tab::Settings, size: (840.0, 1500.0), ..view() }, &Flat);
+    let idle = super::page(&Model::default(), &lists(&got, &history), &View { tab: Tab::Settings, topic: Some(Topic::Replays), size: (840.0, 1500.0), ..view() }, &Flat);
     assert_eq!(idle.hits.iter().filter(|h| h.1 == Hit::Import).count(), 1);
-    for (days, label) in [(7, "补近 7 天的历史 ›"), (30, "补近 30 天的历史 ›"), (90, "补近 90 天的历史 ›")] {
-        assert!(idle.hits.iter().any(|h| h.1 == Hit::ImportDays(days)));
-        let selected = View { tab: Tab::Settings, import_days: Some(days), size: (840.0, 1500.0), ..view() };
-        assert!(texts(&super::page(&Model::default(), &lists(&got, &history), &selected, &Flat)).contains(&label));
-    }
-    assert!(["导入录像", "补近 30 天的历史 ›"].iter().all(|t| texts(&idle).contains(t)));
-    let busy = super::page(&Model::default(), &lists(&importing, &history), &View { tab: Tab::Settings, size: (840.0, 1500.0), ..view() }, &Flat);
+    assert!([7, 30, 90].iter().all(|days| idle.hits.iter().any(|h| h.1 == Hit::ImportDays(*days))));
+    assert!(texts(&idle).contains(&"导入录像"));
+    let busy = super::page(&Model::default(), &lists(&importing, &history), &View { tab: Tab::Settings, topic: Some(Topic::Replays), size: (840.0, 1500.0), ..view() }, &Flat);
     assert!(!busy.hits.iter().any(|h| matches!(h.1, Hit::Import | Hit::ImportDays(_))));
-    assert!(texts(&busy).contains(&"正在导入（3 / 42）") && !texts(&busy).contains(&"补近 30 天的历史 ›"));
+    assert!(texts(&busy).contains(&"正在导入（3 / 42）"));
 
     // 战绩 & 历史 notice: import replaces sync_line for both phases
     for tab in [Tab::Stats, Tab::History] {
@@ -3042,10 +3420,10 @@ fn replay_import_shows_progress_waiting_and_imported_tip() {
 fn settings_tell_the_version_and_a_newer_release_has_its_window() {
     use crate::update::{BROKEN, DOWN, running};
     let r: crate::update::Release = serde_json::from_value(serde_json::json!({"version": "9.9.9", "exe": "radar-app.exe", "size": 8_000_000, "sha256": "", "notes": ["修了一个问题", "加了自动更新"], "sig": ""})).unwrap();
-    let at = |d: Lists, update: Update| super::page(&Model::default(), &d, &View { tab: Tab::Settings, size: (840.0, 1500.0), update, ..view() }, &Flat);
+    let at = |d: Lists, update: Update| super::page(&Model::default(), &d, &View { tab: Tab::Settings, topic: Some(Topic::Update), size: (840.0, 1500.0), update, ..view() }, &Flat);
     let (none, found) = (Lists::default(), Lists { release: Some(&r), ..Lists::default() });
-    let row = |d: Lists, update: Update| texts(&at(d, update)).iter().find_map(|t| t.strip_prefix(&format!("v{} · ", running()))).map(str::to_owned).unwrap();
-    assert_eq!([row(none, Update::Idle), row(none, Update::Checking), row(none, Update::Latest), row(none, Update::Failed(DOWN))], ["点一下检查 ›", "正在检查 ›", "已是最新 ›", "连不上更新服务器 ›"]);
+    let row = |d: Lists, update: Update| texts(&at(d, update)).iter().find_map(|t| t.strip_prefix(&format!("v{}", running()))).map(|t| t.trim_start_matches(" · ").to_owned()).unwrap();
+    assert_eq!([row(none, Update::Idle), row(none, Update::Checking), row(none, Update::Latest), row(none, Update::Failed(DOWN))], [" ›", "正在检查 ›", "已是最新 ›", "连不上更新服务器 ›"]);
     assert_eq!(row(found, Update::Found), "有新版 v9.9.9 ›");
     let p = at(none, Update::Latest);
     assert!(texts(&p).contains(&"自动更新") && p.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Update)) && p.hits.iter().any(|h| h.1 == Hit::Check));
@@ -3054,7 +3432,7 @@ fn settings_tell_the_version_and_a_newer_release_has_its_window() {
     let p = at(found, Update::Asking);
     assert!(["海猴通鉴 v9.9.9 已准备就绪", "重启并更新", "稍后"].iter().all(|t| texts(&p).contains(t)));
     assert_eq!((p.hits.iter().map(|h| h.1).collect::<Vec<_>>(), p.tips.len()), (vec![Hit::FoldAll, Hit::Release(0), Hit::Releases, Hit::UpdateNow, Hit::UpdateLater], 0));
-    let p_open = super::page(&Model::default(), &found, &View { tab: Tab::Settings, size: (840.0, 1500.0), update: Update::Asking, fold: 1, ..view() }, &Flat);
+    let p_open = super::page(&Model::default(), &found, &View { tab: Tab::Settings, topic: Some(Topic::Update), size: (840.0, 1500.0), update: Update::Asking, fold: 1, ..view() }, &Flat);
     assert!(["修了一个问题", "加了自动更新", "折叠所有"].iter().all(|t| texts(&p_open).contains(t)));
     // the one-time window that says 个人修正 is now on: alone it answers only 知道了; the update window goes first
     let told = |update| super::page(&Model::default(), &none, &View { told: true, update, ..view() }, &Flat);
@@ -3081,12 +3459,12 @@ fn settings_tell_the_version_and_a_newer_release_has_its_window() {
     assert!(texts(&p).contains(&"正在下载 4.0 / 8.0 MB") && p.hits.is_empty());
     let p = at(found, Update::Broken(BROKEN));
     assert!(texts(&p).contains(&BROKEN) && p.hits.iter().map(|h| h.1).eq([Hit::UpdateLater, Hit::Manual]));
-    // once an update failed, 设置 offers the newest exe over a mirror beside the GitHub link; not before
+    // once an update failed, 设置 offers the newest exe over a mirror beside the website link; not before
     let manual = |update| at(none, update).hits.iter().filter(|h| h.1 == Hit::Manual).count();
     assert_eq!([manual(Update::Failed(DOWN)), manual(Update::Latest), manual(Update::Idle)], [1, 0, 0]);
     let p = at(none, Update::Failed(DOWN));
     let link = p.hits.iter().find(|h| h.1 == Hit::Manual).unwrap().0;
-    assert!(texts(&p).contains(&"从加速站下载新版") && p.hits.iter().any(|h| h.1 == Hit::GitHub));
+    assert!(texts(&p).contains(&"从加速站下载新版") && p.hits.iter().any(|h| h.1 == Hit::Site));
     assert_eq!(p.hits.iter().find(|h| h.0.contains(link.x + link.w / 2.0, link.y + 24.0)).map(|h| h.1), Some(Hit::Manual));
     assert!(p.tips.iter().rev().find(|t| t.0.contains(link.x + link.w / 2.0, link.y + 24.0)).is_some_and(|t| t.1 == "set_manual"));
     // nothing found, nothing to ask about
@@ -3180,8 +3558,8 @@ fn roster_pull_dyes_one_pale_block_under_tier_ship_and_name() {
     }
     let id = |p: &Player| p.account_id.as_ref().unwrap().parse::<i64>().unwrap();
     // 0: ally[0] red (-10, alive, 2-line), 1: ally[4] grey (+0.5, alive, compact 1-line),
-    // 2: enemy[0] yellow (-2.5, dead via weight, 2-line), 3: enemy[3] green (+2.5, alive, compact 1-line),
-    // 4: ally[3] (hidden, no pull)
+    // 2: enemy[0] yellow (-2.5, dead via weight, 2-line), 3: enemy[3] grey too (+2.5, alive, compact 1-line),
+    // 4: ally[3] and enemy[2] (hidden, no pull)
     // a ranked battle: the random one goes by 个人实力
     let mut m = Model { battle: Some(Battle { mode: "ranked".into(), ..b.clone() }), ..Default::default() };
     let pulls = vec![
@@ -3211,8 +3589,7 @@ fn roster_pull_dyes_one_pale_block_under_tier_ship_and_name() {
         divisions: vec![],
         ..Default::default()
     });
-    let compact = View { tab: Tab::Roster, size: (1060.0, 1200.0), prefs: Prefs { ape: false, ..Default::default() }, ..view() };
-    let p = page(&m, &compact);
+    let p = page(&m, &View { tab: Tab::Roster, size: (1060.0, 1200.0), ..view() });
     // A 主次 (user, 2026-12-17: "前面需要整体染色"; "那个背景颜色再深+亮眼一些", 2026-12-22): one block under tier, ship and name, the name
     // in the pull's dark; a sunk player's block fainter and his name grey
     let block = |hex: u32, alpha: f32| p.scene.items.iter().filter(|i| matches!(i.kind, Kind::Fill { radius, color, .. } if radius == 6.0 && color == Color::hex(hex, alpha))).count();
@@ -3223,12 +3600,13 @@ fn roster_pull_dyes_one_pale_block_under_tier_ship_and_name() {
         })
     };
     assert_eq!((block(0xff9998, 0.4), text_color(&b.allies.players[0].name)), (1, Some(Color::hex(0x67101b, 1.0))));
-    assert_eq!((block(0xc9d2dd, 0.4), text_color(&b.allies.players[4].name)), (1, Some(Color::hex(0x303f50, 1.0))));
+    // near the average: no ground (user, 2026-12-30: "灰色部分一律无染色")
+    assert_eq!((block(0xc9d2dd, 0.4), text_color(&b.allies.players[4].name)), (0, Some(Color::hex(0x303f50, 1.0))));
     assert_eq!((block(0xf6d549, 0.16), text_color(&b.enemies.players[0].name)), (1, Some(Color::hex(0x495360, 1.0))));
-    assert_eq!((block(0x9bdb72, 0.4), text_color(&b.enemies.players[3].name)), (1, Some(Color::hex(0x103f08, 1.0))));
+    assert_eq!(text_color(&b.enemies.players[3].name), Some(Color::hex(0x303f50, 1.0)));
     assert_eq!(text_color("-10.0"), Some(Color::hex(0x67101b, 1.0)));
-    assert_eq!(text_color("-2.5"), Some(WHITE));
-    // no pull: grey MUTE name
+    assert_eq!(text_color("-2.5"), Some(Color::hex(0x495360, 1.0)));
+    // a hidden one of whom nothing is estimated
     assert_eq!(text_color(&b.allies.players[3].name), Some(MUTE));
     // the tier column of each pulled player tells what the colour is
     assert_eq!(p.tips.iter().filter(|t| t.1 == "pull").count(), 4);
@@ -3292,7 +3670,7 @@ fn opening_uses_raw_strength_for_eligibility_and_p20_only_for_display() {
         let hover = page(&m, &View { tip: Some((region.right() - super::roster::PULL_W - 7., region.y + 12.)), ..v });
         let words = texts(&hover).join("");
         assert!(!roster::is_boss(&m, &m.battle.as_ref().unwrap().enemies.players[0]));
-        assert!(if graded { words.contains("实力分 2,098") } else { words.contains("暂不评定实力") }, "{n}: {words}");
+        assert!(if graded { words.contains("综合实力 2,098") } else { words.contains("暂不评定实力") }, "{n}: {words}");
     }
 }
 
@@ -3341,7 +3719,7 @@ fn p20_marks_only_eligible_players_and_never_stacks_the_whitelist() {
                 p.is_self = me;
                 p.flags.novice = novice;
                 p.flags.super_boss = star;
-                let tags: &[&str] = if star { &["超级大佬"] } else if novice { &["新手"] } else if me || n < 300.0 { &[] } else { &want };
+                let tags: &[&str] = if star { &["超级大佬"] } else if novice { &["新手"] } else if n < 300.0 { &[] } else { &want };
                 assert_eq!(roster::tags_in(&m, &p), tags);
                 assert_eq!(roster::is_boss(&m, &p), !novice && !tags.is_empty());
             }
@@ -3370,8 +3748,10 @@ fn a_random_roster_dyes_each_row_by_p13_not_by_the_pull() {
                 // both pulls say the opposite, or something where there is no rating
                 m.frame = Some(Live { pulls: vec![PlayerPull { account, points: if band < 3 { 14.0 } else { -14.0 } }, PlayerPull { account: other, points: 14.0 }], ..Default::default() });
                 let p = page(&m, &View { tab: Tab::Roster, size: (1060.0, 1200.0), prefs: Prefs { ape, ..Default::default() }, ..view() });
-                let blocks: Vec<Color> = p.scene.items.iter().filter_map(|i| match i.kind { Kind::Fill { radius: 6.0, color, .. } if color != Color::hex(0xeef5f1, 1.0) && i.id.0.starts_with('a') => Some(color), _ => None }).collect();
-                assert_eq!(blocks, [Color::hex(grounds[band], 0.4)], "band {band}");
+                let blocks: Vec<Color> = p.scene.items.iter().filter_map(|i| match i.kind { Kind::Fill { radius: 6.0, color, .. } if color != Color::hex(0xeef5f1, 1.0) && color != Color::hex(grounds[3], 0.4) && i.id.0.starts_with('a') => Some(color), _ => None }).collect();
+                // the middle band has no ground: that grey is a hidden player's
+                let want: Vec<Color> = (band != 3).then(|| Color::hex(grounds[band], 0.4)).into_iter().collect();
+                assert_eq!(blocks, want, "band {band}");
                 let ink = |row: &str, name: &str| p.scene.items.iter().filter(|i| i.id.0 == row).find_map(|i| match &i.kind { Kind::Text { text, color, .. } if text == name || text.strip_suffix('…').is_some_and(|t| !t.is_empty() && name.starts_with(t)) => Some(*color), _ => None });
                 assert_eq!((ink("a4", &rated), ink("a5", &unrated)), (Some(Color::hex(inks[band], 1.0)), Some(MUTE)), "band {band}");
                 assert_eq!((p.tips.iter().filter(|t| t.1 == "p13").count(), p.tips.iter().filter(|t| t.1 == "pull").count()), (1, 0));
@@ -3380,7 +3760,7 @@ fn a_random_roster_dyes_each_row_by_p13_not_by_the_pull() {
                 let over = page(&m, &View { tab: Tab::Roster, size: (1060.0, 1200.0), prefs: Prefs { ape, ..Default::default() }, tip: Some((x, y)), ..view() });
                 let said: String = over.scene.items.iter().filter(|i| i.id.0 == "tip").filter_map(|i| if let Kind::Text { text, .. } = &i.kind { Some(text.as_str()) } else { None }).collect();
                 let score = if latest { display as f64 } else { p13(band).unwrap().on_pr() };
-                let want = format!("实力分 {}，底色按它分档", int(Some(score)));
+                let want = format!("综合实力 {}，底色按它分档", int(Some(score)));
                 assert!(said.starts_with(&want), "{want} {said}");
             }
         }
@@ -3418,9 +3798,10 @@ fn a_random_battles_strength_marks_come_with_p13_and_the_orange_band_has_none() 
             // 大佬 the core leaves to us: not a rookie either
             let rookie = Player { flags: Flags { novice: true, ..Flags::default() }, p13: few.p13, ..p.clone() };
             assert_eq!(roster::tags_in(&m, &rookie), ["新手"]);
-            // the user himself is never marked, the whitelist goes before 神佬 and 大佬, a hidden profile has nothing
+            // the user himself has all but 团队短板 (2026-12-30), the whitelist goes before 神佬 and 大佬, a hidden profile has nothing
             let me = Player { is_self: true, ..p.clone() };
-            assert!(roster::tags_in(&m, &me).is_empty() && !roster::is_weak(&m, &me) && !roster::is_boss(&m, &me));
+            assert_eq!(roster::tags_in(&m, &me), if band == 0 { &[] } else { want });
+            assert!(!roster::is_weak(&m, &me) && roster::is_boss(&m, &me) == (band > 4));
             let star = Player { flags: Flags { super_boss: true, ..Flags::default() }, ..p.clone() };
             assert!(roster::tags_in(&m, &star).contains(&"超级大佬") && !roster::tags_in(&m, &star).iter().any(|t| matches!(*t, "大佬" | "神佬")));
             assert!(roster::tags_in(&m, &Player { status: "hidden".into(), ..p }).is_empty());
@@ -3444,31 +3825,24 @@ fn traditional_ui_shows_chinese_ship_name_toggle_without_map_row() {
     let tw_settings = super::page(
         &Model::default(),
         &Lists::default(),
-        &View { tab: Tab::Settings, size: (840.0, 1500.0), prefs: Prefs { lang: Lang::Tw, ..Default::default() }, ..view() },
+        &View { tab: Tab::Settings, topic: Some(Topic::Display), size: (840.0, 1500.0), prefs: Prefs { lang: Lang::Tw, ..Default::default() }, ..view() },
         &Flat,
     );
     let en_settings = super::page(
         &Model::default(),
         &Lists::default(),
-        &View { tab: Tab::Settings, size: (840.0, 1500.0), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() },
+        &View { tab: Tab::Settings, topic: Some(Topic::Display), size: (840.0, 1500.0), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() },
         &Flat,
     );
     let ja_settings = super::page(
         &Model::default(),
         &Lists::default(),
-        &View { tab: Tab::Settings, size: (840.0, 1500.0), prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() },
+        &View { tab: Tab::Settings, topic: Some(Topic::Display), size: (840.0, 1500.0), prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() },
         &Flat,
     );
-    // Tw keeps 中文船名 and hides 地图名; check the 显示 card bottom sits above 游戏目录
+    // Tw keeps 中文船名 and hides 地图名
     assert!(tw_settings.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh)) && texts(&tw_settings).contains(&"中文船名"));
     assert!(!tw_settings.hits.iter().any(|h| matches!(h.1, Hit::Maps(_))));
-    let streamer_bottom = tw_settings.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Streamer)).unwrap().0.bottom();
-    let dir_y = tw_settings.scene.items.iter().find_map(|i| match &i.kind {
-        Kind::Text { text, y, .. } if text == "遊戲目錄" => Some(*y),
-        _ => None,
-    }).unwrap();
-    assert!(dir_y > streamer_bottom);
-
     assert!(!en_settings.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh) || matches!(h.1, Hit::Maps(_))));
     assert!(ja_settings.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh)) && ja_settings.hits.iter().any(|h| matches!(h.1, Hit::Maps(_))));
 
@@ -3581,6 +3955,20 @@ fn performance_switch_shows_only_the_selected_goal_even_with_overview_closed() {
 }
 
 #[test]
+fn custom_stats_window_keeps_its_trend_beside_personal_goals() {
+    let (mut got, goals) = super::shots::personal_fixture();
+    for (days, heading) in [(7, None), (30, Some("每周胜率")), (365, Some("每月胜率"))] {
+        got.answer.stats_days = Some(days);
+        let d = Lists { recent: Some(&got), goals: &goals, ..Default::default() };
+        let v = View { tab: Tab::Stats, size: (1060., 3000.), ..view() };
+        let p = super::page(&Model::default(), &d, &v, &Flat);
+        let labels = texts(&p);
+        assert!(labels.contains(&"每日表现"));
+        assert_eq!(labels.iter().copied().find(|s| matches!(*s, "每日胜率" | "每周胜率" | "每月胜率")), heading);
+    }
+}
+
+#[test]
 fn integrated_performance_keeps_weekly_tips_and_day_navigation() {
     let mut got = answer();
     two_accounts(&mut got, Some(0));
@@ -3641,7 +4029,7 @@ fn the_account_switch_is_under_the_tab_bar_with_multiple_accounts_only() {
             }
             let p = show(&got, Tab::History, w);
             let middle = |what: &str| p.scene.items.iter().find_map(|i| match &i.kind {
-                Kind::Text { text, y, size, .. } if text.starts_with(what) && (*size == 17.0 || text.ends_with('▸')) => Some(*y),
+                Kind::Text { text, y, size, .. } if text.starts_with(what) && (*size == HEAD || text.ends_with('▸')) => Some(*y + 0.3806 * size), // the baseline
                 _ => None,
             }).unwrap();
             assert!((middle("历史") - middle(&hist[..6])).abs() < 0.1, "{w}: {} {}", middle("历史"), middle(&hist[..6]));
@@ -3708,9 +4096,9 @@ fn the_mini_panel_shows_the_bands_picked_in_their_order_and_the_settled_damage_a
     let bands = [Some(Band::Mate1), Some(Band::Carry), Some(Band::Why), Some(Band::Goal), None, None, None];
     let v = View { size: mini_size(&bands), prefs: Prefs { mini: bands, ..Default::default() }, ..view() };
     let p = mini(&m, &v, &Flat);
-    let t = texts(&p);
-    for w in ["7.3w+", "车队胜率贡献", "+20.0", "+12%", "五五开至少 车队 15.0万 (79%)"] {
-        assert!(t.contains(&w), "{w}: {t:?}");
+    let t = written(&p);
+    for w in ["≈7.3w", "车队胜率贡献", "+20.0", "+12%", "五五开至少 车队 15.0万 (79%)"] {
+        assert!(t.iter().any(|x| x == w), "{w}: {t:?}");
     }
     assert!(t.iter().any(|x| x.contains(&mate_name)), "{t:?}");
     // in the order picked: the mate above the share, the swing above the line
@@ -3721,7 +4109,7 @@ fn the_mini_panel_shows_the_bands_picked_in_their_order_and_the_settled_damage_a
     m.frame.as_mut().unwrap().divisions.clear();
     let alone = texts(&mini(&m, &v, &Flat)).into_iter().map(String::from).collect::<Vec<_>>();
     assert!(!alone.iter().any(|x| x.contains(&mate_name)) && !alone.iter().any(|x| x.starts_with('+') && x.len() > 4 && x != "+12%" && x != "+20.0"), "{alone:?}");
-    // settled: the replay's damage without the plus, how much of the line was dealt, no swing any more
+    // settled: the replay's damage without the ≈, how much of the line was dealt, no swing any more
     m.frame.as_mut().unwrap().divisions = vec![div::Division { ally: true, accounts: vec![mate_id, me_id], points: 8.0, record: None, kind: div::Kind::Plain, core: None }];
     m.ended = true;
     m.did[0] = PlayerNow { account: me_id, damage: 51_000.0, exact: true, ratio: Some(1.1), band: Some(4), ..Default::default() };
@@ -3730,7 +4118,7 @@ fn the_mini_panel_shows_the_bands_picked_in_their_order_and_the_settled_damage_a
     for w in ["8.1w", "已打够 88%"] {
         assert!(t.iter().any(|x| x == w), "{w}: {t:?}");
     }
-    assert!(!t.iter().any(|x| x.ends_with("w+") || x == "+12%" || x.starts_with("五五开至少")), "{t:?}");
+    assert!(!t.iter().any(|x| x.contains('≈') || x == "+12%" || x.starts_with("五五开至少")), "{t:?}");
 }
 
 /// before the roster is in, nobody's name but the user's; off, everyone's.
@@ -3771,7 +4159,7 @@ fn review_settings_upload_modes_overlap_stats_row_when_wrapped() {
     let p = super::page(
         &Model::default(),
         &Lists::default(),
-        &View { tab: Tab::Settings, size: (720.0, PAGE_H), pane: down(450.0), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() },
+        &View { tab: Tab::Settings, topic: Some(Topic::Share), size: (720.0, PAGE_H), prefs: Prefs { lang: Lang::En, ..Default::default() }, ..view() },
         &Flat,
     );
     crate::lang::set(Lang::Zh);
@@ -3830,13 +4218,15 @@ fn max_scroll_shows_last_hit_on_settings_and_notebook_at_every_width() {
 
     for w in [720.0, 840.0, 1060.0] {
         let pane_left = if super::is_compact((w, PAGE_H)) { 0.0 } else { SIDE };
-        let vs = View { tab: Tab::Settings, size: (w, PAGE_H), pane: down(1e5), ..view() };
+        let vs = View { tab: Tab::Settings, topic: Some(Topic::Display), size: (w, 440.0), pane: down(1e5), ..view() };
         let ps = super::page(&Model::default(), &Lists::default(), &vs, &Flat);
-        let pane_s = ps.pane.expect("Settings should scroll at PAGE_H");
+        let pane_s = ps.pane.expect("Settings should scroll at 440");
         let (last_rect_s, last_hit_s) = ps.hits.iter().take_while(|h| h.1 != Hit::PaneBar).last().copied().expect("Settings should have body hits");
-        assert_eq!(last_hit_s, Hit::Replay, "Settings last hit at width {w}");
+        assert_eq!(last_hit_s, Hit::Toggle(Toggle::Streamer), "Settings last hit at width {w}");
+        let before = ps.hits.iter().find(|h| h.1 == Hit::Toggle(Toggle::Yuyuko)).unwrap().0;
+        assert!(before.y >= NAV && before.bottom() <= last_rect_s.y);
         assert!(
-            last_rect_s.y >= NAV && last_rect_s.bottom() <= PAGE_H && (last_rect_s.h - 48.0).abs() < 0.01 && last_rect_s.x >= pane_left && last_rect_s.right() <= pane_s.track().x,
+            last_rect_s.y >= NAV && last_rect_s.bottom() <= 440.0 && (last_rect_s.h - 48.0).abs() < 0.01 && last_rect_s.x >= pane_left && last_rect_s.right() <= pane_s.track().x,
             "Settings last hit {last_rect_s:?} not fully visible at max scroll (width {w}, pane {pane_s:?})"
         );
 
@@ -3850,7 +4240,7 @@ fn max_scroll_shows_last_hit_on_settings_and_notebook_at_every_width() {
         let (last_rect_n, last_hit_n) = pn.hits.iter().take_while(|h| h.1 != Hit::PaneBar).last().copied().expect("Notebook should have body hits");
         assert_eq!(last_hit_n, Hit::BookDropPerson, "Notebook last hit at width {w}");
         assert!(
-            last_rect_n.y >= NAV && last_rect_n.bottom() <= PAGE_H && (last_rect_n.h - 26.0).abs() < 0.01 && last_rect_n.x >= pane_left && last_rect_n.right() <= pane_n.track().x,
+            last_rect_n.y >= NAV && last_rect_n.bottom() <= PAGE_H && (last_rect_n.h - LH - S1).abs() < 0.01 && last_rect_n.x >= pane_left && last_rect_n.right() <= pane_n.track().x,
             "Notebook last hit {last_rect_n:?} not fully visible at max scroll (width {w}, pane {pane_n:?})"
         );
     }
@@ -4232,7 +4622,7 @@ fn review2_settings_import_row_unread_text_overlaps_label() {
         (Lang::Ja, 720.0, "リプレイ取込", "古いリプレイは読み込みません。ここで直近 30 日分を補完 ›"),
         (Lang::En, 720.0, "Import Replays", "Older replays are not read; tap to fill 30 days ›"),
     ] {
-        let v = View { tab: Tab::Settings, size: (w, PAGE_H), prefs: Prefs { lang, ..Default::default() }, ..view() };
+        let v = View { tab: Tab::Settings, topic: Some(Topic::Replays), size: (w, PAGE_H), prefs: Prefs { lang, ..Default::default() }, ..view() };
         let p = super::page(&Model::default(), &d, &v, &Flat);
         crate::lang::set(Lang::Zh);
         let (_drawn, label_right, say_left, _) = find_row(&p, label_text, unread_text);
@@ -4246,7 +4636,7 @@ fn review2_settings_import_row_unread_text_overlaps_label() {
     }
 
     // At 1060 wide in Chinese, the bold first-start UNREAD text must still fit uncut and remain readable.
-    let v_zh = View { tab: Tab::Settings, size: (1060.0, PAGE_H), prefs: Prefs { lang: Lang::Zh, ..Default::default() }, ..view() };
+    let v_zh = View { tab: Tab::Settings, topic: Some(Topic::Replays), size: (1060.0, PAGE_H), prefs: Prefs { lang: Lang::Zh, ..Default::default() }, ..view() };
     let p_zh = super::page(&Model::default(), &d, &v_zh, &Flat);
     let (drawn_zh, label_right_zh, say_left_zh, weight_zh) = find_row(&p_zh, "导入录像", settings::UNREAD);
     assert_eq!(drawn_zh, settings::UNREAD);
@@ -4267,7 +4657,7 @@ fn review2_settings_import_row_unread_text_overlaps_label() {
         crate::lang::set(Lang::Ja);
         let full_ja = crate::lang::t(full_zh);
         crate::lang::set(Lang::Zh);
-        let v_ja = View { tab: Tab::Settings, size: (720.0, PAGE_H), prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() };
+        let v_ja = View { tab: Tab::Settings, topic: Some(Topic::Replays), size: (720.0, PAGE_H), prefs: Prefs { lang: Lang::Ja, ..Default::default() }, ..view() };
         let p_ja = super::page(&Model::default(), &lists(g, &history), &v_ja, &Flat);
         crate::lang::set(Lang::Zh);
         let (_drawn, label_right, say_left, _) = find_row(&p_ja, "リプレイ取込", &full_ja);
@@ -4338,11 +4728,11 @@ fn audit_u18_2_strength_tags_use_individual_pull() {
     cw.frame.as_mut().unwrap().pulls.clear();
     assert!(super::roster::tags_in(&cw, &high_pr).is_empty());
 
-    // self excluded from all pull-based strength tags
+    // the user himself has every tag but 团队短板 (2026-12-30)
     let mut me = base.clone();
     me.is_self = true;
-    for pts in [14.0, 9.0, -10.0] {
-        assert!(super::roster::tags_in(&model_with_pull(pts), &me).is_empty(), "pts={pts}");
+    for (pts, want) in [(14.0, &["神佬"][..]), (9.0, &["大佬"]), (-10.0, &[])] {
+        assert_eq!(super::roster::tags_in(&model_with_pull(pts), &me), want, "pts={pts}");
     }
 
     // novice and afk_bot excluded from 不如脚本; afk_bot excluded from 大佬/神佬
@@ -4393,6 +4783,8 @@ fn audit_u18_3_ship_win_and_damage_coloured_by_what_they_show() {
     // Random Battles: count, win rate and damage stay neutral in the roster and detail card below 20 games.
     for battles in [1.0, 19.0] {
         b.allies.players[1].ship_stats = Some(crate::battle::ShipStats {
+            avg_frags: None,
+            survival: None,
             battles,
             win_rate: Some(100.0),
             avg_damage: Some(8000.0),
@@ -4401,11 +4793,11 @@ fn audit_u18_3_ship_win_and_damage_coloured_by_what_they_show() {
         });
         let p = render(&b);
         let n = format!("{battles:.0}");
-        assert_eq!(color_of(&p, &n, 14.0), INK);
+        assert_eq!(color_of(&p, &n, 13.0), INK);
         assert_eq!(color_of(&p, &n, 17.0), INK);
-        assert_eq!(color_of(&p, "100.0%", 14.0), INK, "roster ship WR at {battles} battles");
+        assert_eq!(color_of(&p, "100.0%", 13.0), INK, "roster ship WR at {battles} battles");
         assert_eq!(color_of(&p, "100.0%", 17.0), INK, "card ship WR at {battles} battles");
-        assert_eq!(color_of(&p, "0.8万", 14.0), INK, "roster ship damage at {battles} battles");
+        assert_eq!(color_of(&p, "0.8w", 13.0), INK, "roster ship damage at {battles} battles");
         assert_eq!(color_of(&p, "0.8万", 17.0), INK, "card ship damage at {battles} battles");
     }
     // 20 and 30 battles: graded by the eight-level scale in both roster and card, the damage by the raw ratio it
@@ -4414,6 +4806,8 @@ fn audit_u18_3_ship_win_and_damage_coloured_by_what_they_show() {
     let purple = Color::hex(0x793db6, 1.0);
     for (battles, raw, dmg) in [(20.0, Some(0.70), red), (30.0, None, purple)] {
         b.allies.players[1].ship_stats = Some(crate::battle::ShipStats {
+            avg_frags: None,
+            survival: None,
             battles,
             win_rate: Some(57.0),
             avg_damage: Some(110000.0),
@@ -4422,11 +4816,11 @@ fn audit_u18_3_ship_win_and_damage_coloured_by_what_they_show() {
         });
         let p = render(&b);
         let n = format!("{battles:.0}");
-        assert_eq!(color_of(&p, &n, 14.0), INK);
+        assert_eq!(color_of(&p, &n, 13.0), INK);
         assert_eq!(color_of(&p, &n, 17.0), INK);
-        assert_eq!(color_of(&p, "57.0%", 14.0), cyan, "roster ship WR at {battles} battles");
+        assert_eq!(color_of(&p, "57.0%", 13.0), cyan, "roster ship WR at {battles} battles");
         assert_eq!(color_of(&p, "57.0%", 17.0), cyan, "card ship WR at {battles} battles");
-        assert_eq!(color_of(&p, "11.0万", 14.0), dmg, "roster ship damage at {battles} battles");
+        assert_eq!(color_of(&p, "11.0w", 13.0), dmg, "roster ship damage at {battles} battles");
         assert_eq!(color_of(&p, "11.0万", 17.0), dmg, "card ship damage at {battles} battles");
     }
 }
@@ -5395,7 +5789,6 @@ fn review_mt1_8_tiles_tip_is_mode_agnostic_and_tsv_synced() {
         "还没排位记录，打完一局就有了。",
         "还没军团战记录，打完一局就有了。",
         "切换随机、排位或军团战，战绩页和历史页只显示当前模式的对局。",
-        "按分房该赢 {} 局，实际赢了 {} 局",
         "只算这段时间当前模式的对局。场均经验带胜方加成，不带高账。",
     ] {
         assert!(extra.contains(&format!("\n{key}\t")), "i18n-extra.tsv missing {key}");
@@ -5761,10 +6154,38 @@ fn opening_sample() -> Model {
     p.ship.lesta = false;
     p.score = Some(1800.5);
     p.ship_stats = Some(ShipStats {
+        avg_frags: None,
+        survival: None,
         battles: 5., win_rate: Some(100.), avg_damage: Some(87654.), damage_ratio: Some(1.5), damage_ratio_adj: Some(1.2),
     });
     b.enemies.players = vec![p];
     Model { battle: Some(b), ..Default::default() }
+}
+
+#[test]
+fn level_hidden_opening_watch_uses_signed_estimate_without_inventing_a_public_grade() {
+    if radar_core::p20::is_stub() { return; }
+    let mut m = opening_sample();
+    let b = m.battle.as_mut().unwrap();
+    b.enemies.players[0].account_id = Some("100".into());
+    let mut hidden = b.enemies.players[0].clone();
+    hidden.status = "hidden".into();
+    hidden.account_id = Some("101".into());
+    hidden.level_bias = Some(-0.20);
+    hidden.overall = None;
+    hidden.score = None;
+    b.enemies.players.push(hidden);
+    let b = m.battle.as_ref().unwrap();
+    let before = opening::Opening::current(&m,b).unwrap();
+    assert_eq!(before.watch[0].account_id.as_deref(),Some("101"));
+    assert!(before.figure(before.watch[0], false).contains("≈+5.0"));
+    m.frame = Some(Live { pulls: vec![radar_core::live::divisions::PlayerPull {account:100, points:1.0}], ..Default::default() });
+    let after = opening::Opening::current(&m,b).unwrap();
+    assert_eq!(after.hard[0].account_id.as_deref(),Some("101"));
+    assert!(after.hard[0].score.is_none() && after.hard[0].overall.is_none());
+    m.did.push(PlayerNow {account:101, sunk:Some(60.), ..Default::default()});
+    let sunk = opening::Opening::current(&m,b).unwrap();
+    assert!(sunk.watch.is_empty() && sunk.hard.len() == 1);
 }
 
 #[test]
@@ -5794,7 +6215,7 @@ fn opening_output_follows_column_choice_and_drawer_at_narrow_widths() {
                         let v = View { tab: Tab::Roster, prefs, size: (width, 1600.), open: opened.then_some((true, 0)), ..view() };
                         let words = texts(&page(&m, &v)).join("");
                         let hint = crate::lang::t(if low { "本船输出低" } else { "本船输出高" });
-                        assert_eq!(words.matches(hint.as_ref()).count(), usize::from(picked || opened), "{width} {lang:?} {picked} {opened}: {words}");
+                        assert_eq!(words.matches(hint.as_ref()).count(), usize::from(opened), "{width} {lang:?} {picked} {opened}: {words}");
                         assert!(!words.contains("PrivateCaptain"));
                         if !picked && !opened {
                             let value = wan(m.battle.as_ref().unwrap().enemies.players[0].ship_stats.as_ref().unwrap().avg_damage);
@@ -5810,7 +6231,7 @@ fn opening_output_follows_column_choice_and_drawer_at_narrow_widths() {
 #[test]
 fn opening_waits_for_enemy_stats_preserves_raw_rows_and_recomputes_after_refresh() {
     let mut m = opening_sample();
-    let v = View { tab: Tab::Roster, size: (1060., 1000.), ..view() };
+    let v = View { tab: Tab::Roster, size: (1060., 1000.), prefs: Prefs { score: Rating::Ship, ..Default::default() }, ..view() };
     let screens = |m: &Model| [
         texts(&page(m, &v)).join(""),
         texts(&page(m, &View { tab: Tab::Focus, ..v })).join(""),
@@ -5833,7 +6254,7 @@ fn opening_waits_for_enemy_stats_preserves_raw_rows_and_recomputes_after_refresh
             b.enemies.players.push(waiting);
         }
         let [roster, focus, mini] = screens(&m);
-        assert!(roster.contains("1,801") && roster.contains("8.8万"), "{roster}");
+        assert!(roster.contains("1,801") && roster.contains("8.8w"), "{roster}");
         assert!(!roster.contains("硬茬") && !roster.contains("本船输出高"), "{roster}");
         for words in [focus, mini] {
             assert!(words.contains("查水表中") && !words.contains("硬茬"), "{words}");
@@ -5841,13 +6262,16 @@ fn opening_waits_for_enemy_stats_preserves_raw_rows_and_recomputes_after_refresh
     }
     m.battle.as_mut().unwrap().enemies.players[1].pending = vec!["extras".into()];
     let [roster, focus, mini] = screens(&m);
-    assert!(roster.contains("硬茬 老手新船·综1801"), "{roster}");
+    // the row does not say why he is picked, the opened player does (user, 2026-12-30)
+    let opened = |m: &Model| texts(&page(m, &View { open: Some((true, 0)), ..v })).join("");
+    assert!(!roster.contains("硬茬") && !roster.contains("单船1801"), "{roster}");
+    assert!(opened(&m).contains("硬茬 · 老手新船·单船1801"));
     for words in [focus, mini] { assert!(words.contains("场均 8.8万"), "{words}"); }
     let p = &mut m.battle.as_mut().unwrap().enemies.players[0];
     p.overall.as_mut().unwrap().battles = 9.;
     p.p13 = p13(6);
-    let [roster, focus, mini] = screens(&m);
-    assert!(roster.contains("留意 疑似转生·综1801"), "{roster}");
+    let [_, focus, mini] = screens(&m);
+    assert!(opened(&m).contains("留意 · 疑似转生·单船1801"));
     for words in [focus, mini] { assert!(words.contains("疑似转生"), "{words}"); }
     m.battle.as_mut().unwrap().enemies.players[0].status = "hidden".into();
     for words in screens(&m) {
@@ -5925,11 +6349,11 @@ fn opening_limits_the_two_panels_but_keeps_all_roster_reasons() {
         let mini = mini(&m, &View { size: (MINI_MIN_W, MINI.1), ..v }, &Flat);
         assert_eq!(mini.scene.height, mini.wanted);
         let focus = texts(&page(&m, &View { tab: Tab::Focus, ..v })).join("");
-        let roster = texts(&page(&m, &View { tab: Tab::Roster, ..v })).join("");
         let small = texts(&mini).join("");
         for score in 1600..=1608 {
+            let opened = texts(&page(&m, &View { tab: Tab::Roster, open: Some((true, 1611 - score)), ..v })).join("");
             let score = score.to_string();
-            assert!(roster.contains(&score), "{lang:?}: {roster}");
+            assert!(opened.contains(&score), "{lang:?}: {opened}");
             assert_eq!(focus.contains(&score), score == "1608", "{lang:?}: {focus}");
             assert!(!small.contains(&score), "{lang:?}: {small}");
         }
@@ -5978,6 +6402,8 @@ fn opening_reasons_and_small_samples_agree_across_windows() {
     player.pending.clear();
     player.p13 = p13(6);
     player.ship_stats = Some(ShipStats {
+        avg_frags: None,
+        survival: None,
         battles: 1., win_rate: Some(100.), avg_damage: Some(0.), damage_ratio: Some(0.), damage_ratio_adj: Some(0.),
     });
     b.enemies.players = [(2001., 1827.), (600., 1700.), (300., 1600.), (9., 1543.), (1., 2400.)]
@@ -5992,18 +6418,18 @@ fn opening_reasons_and_small_samples_agree_across_windows() {
     let v = View { tab: Tab::Roster, size: (1060., 1100.), ..view() };
     let roster = page(&m, &v);
     let words = texts(&roster).join("");
-    for expected in ["老手新船·综1827", "疑似转生·综1543", "样本少"] {
-        assert!(words.contains(expected), "{words}");
+    assert!(words.contains("样本少") && !words.contains("·单船"), "{words}");
+    for (i, why) in [(0, "老手新船·单船1827"), (3, "疑似转生·单船1543")] {
+        assert!(texts(&page(&m, &View { open: Some((true, i)), ..v })).join("").contains(why), "{why}");
     }
-    assert!(!words.contains("综2400"));
     let focus = page(&m, &View { tab: Tab::Focus, ..v });
     let words = texts(&focus).join("");
     // The 2,400-point one-game player is first by score but ineligible. Refilling does not renumber the rest.
-    assert!(words.contains("综合分 1827 · 敌方可评第 2") && words.contains("留意") && !words.contains("2400"), "{words}");
+    assert!(words.contains("单船表现 1827 · 敌方可评第 2") && words.contains("留意") && !words.contains("2400"), "{words}");
     let small = View { size: (MINI_MIN_W, MINI.1), ..v };
     let opening = mini(&m, &small, &Flat);
     let words = texts(&opening).join("");
-    assert!(words.contains("综1827") && words.contains("综1700"), "{words}");
+    assert!(words.contains("单船1827") && words.contains("单船1700"), "{words}");
     assert!(words.contains("另有留意 1 人（疑似转生 1 人）"), "{words}");
     assert_eq!(texts(&opening).iter().filter(|&&s| s == "硬茬").count(), 2);
     assert!(!texts(&opening).contains(&"留意"));
@@ -6034,9 +6460,9 @@ fn opening_reasons_and_small_samples_agree_across_windows() {
     })).unwrap();
     frame.live.sec = Some(119.);
     m.frame = Some(frame.live);
-    assert!(texts(&mini(&m, &small, &Flat)).join("").contains("综1827"));
+    assert!(texts(&mini(&m, &small, &Flat)).join("").contains("单船1827"));
     m.frame.as_mut().unwrap().sec = Some(120.);
-    assert!(!texts(&mini(&m, &small, &Flat)).join("").contains("综1827"));
+    assert!(!texts(&mini(&m, &small, &Flat)).join("").contains("单船1827"));
     assert!(!texts(&page(&m, &v)).join("").contains("老手新船"));
     assert!(!texts(&mini(&m, &small, &Flat)).join("").contains("另有留意"));
     assert!(!texts(&page(&m, &View { tab: Tab::Focus, ..v })).join("").contains("疑似转生"));
@@ -6090,6 +6516,45 @@ fn ship_same_div_uses_the_current_ship_and_confirmed_group_only() {
     p.ship_modes.as_mut().unwrap().div3.wins = 31.0;
     p.status = "hidden".into();
     check(&m, None);
+}
+
+/// The sections of an opened player are folded until their titles are clicked, each by itself (user, 2026-12-30: "展开玩家详情后
+/// 各个整合的段默认折叠，点击展开").
+#[test]
+fn an_opened_players_sections_unfold_one_by_one() {
+    use super::roster::SECTIONS;
+    let mut m = Model { battle: Some(super::shots::ranked()), ..Default::default() };
+    play(&mut m);
+    let open = |sections: u8, section: (Option<usize>, f32)| {
+        let v = View { tab: Tab::Roster, open: Some((false, 0)), size: (1060.0, 2000.0), scale: 1.0, sections, ..Default::default() };
+        page(&m, &View { fx: Fx { section, ..v.fx }, ..v })
+    };
+    let still = (None, f32::MAX);
+    let next = |p: &Page| p.hits.iter().find(|h| h.1 == Hit::Player(false, 1)).unwrap().0.y;
+    let titles = |p: &Page| p.hits.iter().filter_map(|h| if let Hit::Section(i) = h.1 { Some((i, h.0)) } else { None }).collect::<Vec<_>>();
+    assert_eq!(View::default().sections, 0);
+    let shut = open(0, still);
+    let there: Vec<usize> = titles(&shut).iter().map(|t| t.0).collect();
+    assert_eq!(there, [1, 2, 3, 4, 5], "no 逐人评分 in a ranked battle");
+    let said = |p: &Page| texts(p).iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    // a title each, one under the other, and nothing of what they hold
+    assert!(titles(&shut).windows(2).all(|w| w[1].1.y - w[0].1.y == 30.0) && titles(&shut).iter().all(|t| t.1.h == 24.0));
+    assert!(["剩余血量", "本船场次", "总场次", "排位场次"].iter().all(|t| !texts(&shut).contains(t)) && texts(&shut).iter().filter(|t| **t == "▸").count() == 5, "{:?}", texts(&shut));
+    // each unfolds alone: the ones after it move down by what it holds, those before it stay
+    for (n, i) in there.iter().enumerate() {
+        let p = open(1 << i, still);
+        let grown = next(&p) - next(&shut);
+        assert!(grown >= 26.0 && said(&p).iter().filter(|t| *t == "▾").count() == 1, "{} {grown}", SECTIONS[*i]);
+        assert!(titles(&p).iter().zip(titles(&shut)).enumerate().all(|(k, (a, b))| a.1.y - b.1.y == if k > n { grown } else { 0.0 }), "{}", SECTIONS[*i]);
+        // on the way it takes less, and nothing under it is in reach yet
+        let half = open(1 << i, (Some(*i), 0.05));
+        assert!(next(&half) > next(&shut) && next(&half) < next(&p) && said(&half) == said(&p), "{}", SECTIONS[*i]);
+        let title = titles(&half)[n].1;
+        let end = titles(&half).get(n + 1).map_or(next(&half), |t| t.1.y);
+        assert!(half.tips.iter().filter(|t| t.0.x >= title.x && t.0.right() <= title.right() + 6.0 && t.0.y >= title.bottom() - 2.0 && t.0.y < end).all(|t| t.0.bottom() <= end), "{}", SECTIONS[*i]);
+    }
+    let all = open(u8::MAX, still);
+    assert!(["剩余血量", "本船场次", "总场次", "排位场次"].iter().all(|t| texts(&all).contains(t)) && texts(&all).contains(&"历届排位"));
 }
 
 #[test]
@@ -6465,11 +6930,11 @@ fn help_faq_is_not_mangled_in_non_zh_languages() {
                 assert!(!han(&qa.cat) && !han(&qa.q) && !han(&qa.a), "En FAQ[{i}] contains Han characters");
             }
             if matches!(lang, Lang::En | Lang::Ja) {
-                assert!(!qa.q.contains('万') && !qa.a.contains('万') && !qa.a.contains("w+"), "{lang:?} FAQ[{i}] uses Chinese damage unit");
+                assert!(!qa.q.contains('万') && !qa.a.contains('万') && !qa.a.contains("5.2w"), "{lang:?} FAQ[{i}] uses Chinese damage unit");
             }
         }
         if matches!(lang, Lang::En | Lang::Ja) {
-            assert!(faq[7].a.contains("52k+"), "{lang:?} FAQ[7] missing 52k+");
+            assert!(faq[7].a.contains("≈52k"), "{lang:?} FAQ[7] missing ≈52k");
         }
     }
 
@@ -6520,10 +6985,10 @@ fn non_chinese_damage_uses_k_not_wan_or_w() {
     let exact = crate::battle::PlayerNow { damage: 123_400.0, exact: true, ..Default::default() };
     let approx = crate::battle::PlayerNow { damage: 123_400.0, exact: false, ..Default::default() };
     for (lang, wan_exp, block_exact, block_approx) in [
-        (Lang::Zh, "12.3万", "12.3w", "12.3w+"),
-        (Lang::Tw, "12.3萬", "12.3w", "12.3w+"),
-        (Lang::En, "123k", "123k", "123k+"),
-        (Lang::Ja, "123k", "123k", "123k+"),
+        (Lang::Zh, "12.3万", "12.3w", "≈12.3w"),
+        (Lang::Tw, "12.3萬", "12.3w", "≈12.3w"),
+        (Lang::En, "123k", "123k", "≈123k"),
+        (Lang::Ja, "123k", "123k", "≈123k"),
     ] {
         crate::lang::set(lang);
         assert_eq!(crate::battle::wan(Some(123_400.0)), wan_exp, "{lang:?} wan");
@@ -6549,7 +7014,7 @@ fn help_json_matches_code_tiers_and_alerts() {
         assert!(faq[0].a.contains(label), "FAQ[0] missing '{label}'");
     }
 
-    for token in ["红", "橙", "黄", "绿", "蓝", "紫", "深紫", "彩虹", "5.2w+"] {
+    for token in ["红", "橙", "黄", "绿", "蓝", "紫", "深紫", "彩虹", "≈5.2w"] {
         assert!(faq[7].a.contains(token), "FAQ[7] missing '{token}'");
     }
 
@@ -6564,16 +7029,17 @@ fn feature14_responsive_breakpoints_and_short_sidebar_no_overlap() {
     let mut m = Model { battle: Some(fixture()), ..Default::default() };
     play(&mut m);
     let d = Lists::default();
-    // Each team needs 380px for the 44px contribution column, 130px name and six stats.
-    for (w, six, stacked) in [(1060., true, false), (984., false, false), (850.67, false, false), (720., true, true)] {
+    // Each team needs 380px for the 44px contribution column, 130px name and six stats; with less the outer columns go.
+    for (w, columns, stacked) in [(1060., 3, false), (984., 2, false), (850.67, 0, false), (720., 3, true)] {
         let p = super::page(&m, &d, &View { tab: Tab::Roster, size: (w, PAGE_H), ..view() }, &Flat);
         let ally = p.hits.iter().find(|h| h.1 == Hit::Player(false, 0)).unwrap().0;
         let enemy = p.hits.iter().find(|h| h.1 == Hit::Player(true, 0)).unwrap().0;
         assert!(ally.x >= SIDE && enemy.x >= SIDE);
         assert_eq!(enemy.y > ally.bottom(), stacked, "stacking at {w}");
         if !stacked { assert!((ally.y - enemy.y).abs() < 1.0); }
-        assert_eq!(texts(&p).contains(&"船场均"), six, "ship heading at {w}");
-        assert_eq!(texts(&p).contains(&"PR"), six, "account heading at {w}");
+        for (at_least, heads) in [(3, ["总场次", "船场次"]), (2, ["总胜率", "船胜率"]), (1, ["PR", "船场均"])] {
+            assert!(heads.iter().all(|t| texts(&p).contains(t) == (columns >= at_least)), "{heads:?} at {w}");
+        }
     }
 
     // 480x720 and 680x900 (narrow-strip / narrow-portrait): compact top bar + stacked roster keeping all 6 stat figures
@@ -6721,8 +7187,8 @@ fn m4_breakpoints_with_scrollbar_preserve_six_figures() {
         let p = super::page(&m, &Lists::default(), &View { tab: Tab::Roster, size: (w, 400.0), ..view() }, &Flat);
         assert!(p.pane.is_some(), "400px height at {w} should have scrollbar");
         let tall = super::page(&m, &Lists::default(), &View { tab: Tab::Roster, size: (w, 1400.), ..view() }, &Flat);
-        for label in ["船场均", "PR"] {
-            assert_eq!(texts(&p).contains(&label), w != 984., "{label} at {w}x400");
+        for label in ["船场均", "PR", "总场次"] {
+            assert_eq!(texts(&p).contains(&label), w != 984. || label != "总场次", "{label} at {w}x400");
             assert_eq!(texts(&p).contains(&label), texts(&tall).contains(&label), "scroll changed {label} at {w}");
         }
     }
@@ -6917,7 +7383,8 @@ fn joint_display_and_d19_estimate_are_isolated_and_labeled() {
     assert_eq!(m.damage_est(200), Some(32_000.0));
 
     let p = super::page(&m, &Lists::default(), &View { tab: Tab::Roster, ..view() }, &Flat);
-    let rendered = texts(&p);
+    let rendered = written(&p);
+    let rendered: Vec<&str> = rendered.iter().map(String::as_str).collect();
     assert!(rendered.contains(&"72%"), "headline must use J04 display_p: {rendered:?}");
     assert!(!rendered.contains(&"69%"), "headline must never show the raw p: {rendered:?}");
     assert_eq!(m.display_curve(), vec![(0.0, 0.64), (180.0, 0.72)]);
@@ -6930,7 +7397,7 @@ fn joint_display_and_d19_estimate_are_isolated_and_labeled() {
     assert_eq!(m.damage_est(200), None);
     let p2 = super::page(&m, &Lists::default(), &View { tab: Tab::Roster, ..view() }, &Flat);
     assert!(texts(&p2).contains(&"72%"));
-    assert!(!texts(&p2).contains(&"≈3.2w"));
+    assert!(!written(&p2).iter().any(|t| t == "≈3.2w"));
 
     let p_focus = super::page(&m, &Lists::default(), &View { tab: Tab::Numbers, ..view() }, &Flat);
     let focus_txt = texts(&p_focus);
@@ -6952,7 +7419,9 @@ fn push_group_emits_only_while_animating() {
     assert!(!has_group(&page(&m, &settled)), "settled scene must not emit PushGroup");
 
     let arriving = View { tab: Tab::Roster, size: (1060.0, PAGE_H), fx: Fx { arrive: 0.05, dir: 1.0, ..Fx::default() }, ..view() };
-    assert!(has_group(&page(&m, &arriving)), "arriving page should emit PushGroup");
+    let (coming, there) = (page(&m, &arriving), page(&m, &View { fx: Fx::default(), ..arriving }));
+    assert!(!has_group(&coming) && coming.scene.items.len() == there.scene.items.len(), "coming in moves the items themselves: no layer over the page");
+    assert!(coming.scene.items != there.scene.items);
 
     let drawer = View { tab: Tab::Roster, open: Some((false, 0)), size: (1060.0, PAGE_H), fx: Fx { roster_open: 0.05, ..Fx::default() }, ..view() };
     assert!(has_group(&page(&m, &drawer)), "opening roster drawer should emit PushGroup");
@@ -6997,7 +7466,7 @@ fn notebook_culled_open_drawer_advances_by_scaled_height() {
     assert!(y_settled - y_full > 40.0, "setup: animating drawer must be meaningfully shorter than settled ({y_full} vs {y_settled})");
 
     // Scroll far enough that even the unscaled drawer bottom would lie above vis_top, forcing the culled branch.
-    let scroll_y = 400.0;
+    let scroll_y = 480.0;
     let scrolled = super::page(&Model::default(), &d, &View { tab: Tab::Notebook, size: (1060.0, 460.0), pane: down(scroll_y), fx, ..view() }, &Flat);
     assert!(!scrolled.hits.iter().any(|h| h.1 == Hit::Book(0, 110)), "open drawer row 110 should be culled above viewport");
     let y_scrolled = scrolled.hits.iter().find(|h| h.1 == Hit::Book(0, 101)).expect("row 101 visible in scrolled view").0.y;
@@ -7153,6 +7622,7 @@ pub(crate) fn explained() -> Model {
     for (team, from) in [(&mut b.allies.players, 100), (&mut b.enemies.players, 200)] {
         for i in team.len()..12 {
             let mut p = team[1].clone();
+            p.is_self = false;
             (p.account_id, p.name, p.ship.id, p.ship.name) = (Some((from + i).to_string()), format!("player{}", from + i), format!("{}", from + i), format!("Ship {i}"));
             team.push(p);
         }
@@ -7393,10 +7863,12 @@ fn the_bar_slides_to_the_page_on_show() {
         _ => None,
     }).unwrap();
     let [last, recent] = [WhyTab::Last, WhyTab::Recent].map(|t| bar(t, Fx::default()));
-    let sliding = |t: f32| bar(WhyTab::Recent, Fx { why_turn: t, why_from: (Some(WhyTab::Last), 100.0), ..Fx::default() });
-    assert_eq!((sliding(0.0).x, sliding(anim::INDICATOR_D)), (last.x, recent));
-    assert!(sliding(0.05).x > last.x && sliding(0.05).x < recent.x);
-    assert_eq!(bar(WhyTab::Recent, Fx { why_turn: 0.05, why_from: (None, 100.0), ..Fx::default() }).x, recent.x);
+    // as it was over the one before, however the names have moved since
+    let at = page(&m, &why_view(Some(WhyTab::Recent), None)).hits.iter().find(|h| h.1 == Hit::WhyTab(WhyTab::Last)).unwrap().0;
+    let glide = |t| feel::Glide { of: Hit::WhyTab(WhyTab::Last), from: Rect::new(last.x - at.x, last.y - at.y, last.w, last.h), t };
+    let sliding = |t| bar(WhyTab::Recent, Fx { feel: feel::Feel { glide: [Some(glide(t)), None, None, None], ..Default::default() }, ..Fx::default() });
+    assert_eq!((sliding(0.0).x, sliding(1.0)), (last.x, recent));
+    assert!(sliding(0.5).x > last.x && sliding(0.5).x < recent.x);
 }
 
 /// A click tracks a ship or a zone: on a line of its own, whatever goes on, and marked wherever it is drawn.
@@ -8148,6 +8620,9 @@ fn a_long_window_is_laid_out_once_while_it_scrolls() {
     let count = Count(Default::default());
     let d = Lists { running: Some("0.1.16"), ..Lists::default() };
     let base = View { size: (1060.0, PAGE_H), ..view() };
+    // the page under the window is laid out in each frame
+    super::page(&Model::default(), &d, &base, &count);
+    let under = count.0.get();
     // each lays out text the ones before did not
     for (name, v) in [
         ("letter", View { foot: Some(Foot::Letter), ..base }),
@@ -8163,7 +8638,7 @@ fn a_long_window_is_laid_out_once_while_it_scrolls() {
             count.0.get()
         };
         let (first, next) = (asked(0.0), asked(100.0));
-        assert!(next * 10 < first, "{name}: {next} texts measured in the second frame, {first} in the first");
+        assert!((next - under) * 10 < first - under, "{name}: {next} texts measured in the second frame, {first} in the first, {under} of them under it");
     }
 }
 
@@ -8244,14 +8719,19 @@ fn the_store_version_offers_no_update_and_no_upload() {
     for (lang, by_store, uploads) in [(Lang::Zh, "由微软商店更新", "收集对局信息"), (Lang::Tw, "由 Microsoft Store 更新", "收集對局資訊"), (Lang::En, "Updated by Microsoft Store", "Share battle info"), (Lang::Ja, "Microsoft Storeで更新", "対戦情報を共有")] {
         let v = View { store: true, prefs: Prefs { lang, ..Prefs::default() }, ..view() };
         let settings_lists = Lists { mod_in: true, friends: Some(radar_core::streamer::Link::Missing), ..Lists::default() };
-        let settings = super::page(&Model::default(), &settings_lists, &View { tab: Tab::Settings, size: (840.0, 2000.0), prefs: Prefs { lang, streamer: true, ..v.prefs }, ..v }, &Flat);
-        assert_eq!(ours(&settings), asks, "{lang:?}");
-        assert!(settings.hits.iter().any(|h| h.1 == Hit::Privacy), "{lang:?}: missing Privacy link");
-        assert!(!settings.hits.iter().any(|h| h.1 == Hit::DropMod), "{lang:?}: DropMod must stay hidden in Store");
-        let settings_no_mod = super::page(&Model::default(), &Lists { mod_in: false, friends: Some(radar_core::streamer::Link::Missing), ..Lists::default() }, &View { tab: Tab::Settings, size: (840.0, 2000.0), prefs: Prefs { lang, streamer: true, ..v.prefs }, ..v }, &Flat);
-        assert!(settings_no_mod.hits.iter().any(|h| h.1 == Hit::OpenModFolder), "{lang:?}: missing OpenModFolder");
-        assert!(!said(&settings_no_mod).contains(crate::lang::t("好友 mod 没装上").as_ref()), "{lang:?}: Store must not show missing-mod error");
-        assert!(said(&settings).contains(by_store) && !said(&settings).contains(uploads), "{lang:?}");
+        // every page of 设置 as one
+        let all = |d: &Lists| -> (Vec<Hit>, Vec<Hit>, String) {
+            let pages = settings_pages(d, &View { size: (840.0, 2000.0), prefs: Prefs { streamer: true, ..v.prefs }, ..v });
+            (pages.iter().flat_map(ours).collect(), pages.iter().flat_map(|p| p.hits.iter().map(|h| h.1)).collect(), pages.iter().map(said).collect())
+        };
+        let (asked, hits, words) = all(&settings_lists);
+        assert_eq!(asked, asks, "{lang:?}");
+        assert!(hits.contains(&Hit::Privacy), "{lang:?}: missing Privacy link");
+        assert!(!hits.contains(&Hit::DropMod), "{lang:?}: DropMod must stay hidden in Store");
+        let (_, no_mod, bare) = all(&Lists { mod_in: false, ..settings_lists });
+        assert!(no_mod.contains(&Hit::OpenModFolder), "{lang:?}: missing OpenModFolder");
+        assert!(!bare.contains(crate::lang::t("好友 mod 没装上").as_ref()), "{lang:?}: Store must not show missing-mod error");
+        assert!(words.contains(by_store) && !words.contains(uploads), "{lang:?}");
         let help_nav = crate::lang::t("帮助").into_owned();
         let tip_nav = crate::lang::t("帮助/赞赏").into_owned();
         let help_page = super::page(&Model::default(), &Lists::default(), &View { tab: Tab::Help, help_tab: HelpTab::Sponsor, size: (1060.0, 900.0), ..v }, &Flat);
@@ -8389,7 +8869,7 @@ fn roster_layout_button_keeps_its_icon_and_hit_area_in_both_themes() {
                 let has = |color| color == Color::hex(ink, 1.0);
                 assert!(p.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. } if rect == r && color == Color::hex(bg, 1.0))));
                 assert!(p.scene.items.iter().any(|i| matches!(i.kind, Kind::Icon { rect, color, .. } if r.contains(rect.x, rect.y) && has(color))));
-                assert!(p.scene.items.iter().any(|i| matches!(&i.kind, Kind::Text { text, color, size: 14.0, weight: 700, .. } if text == "界面设置" && has(*color))));
+                assert!(p.scene.items.iter().any(|i| matches!(&i.kind, Kind::Text { text, color, size: NOTE, weight: 600, .. } if text == "界面设置" && has(*color))));
             }
         }
     }
@@ -8439,10 +8919,94 @@ fn dark_roster_separates_purple_and_neutral_names_from_solid_contributions() {
     for (dark, purple, neutral, impact, opacity) in [(false, 0xce9cf9, 0xc9d2dd, 0xce9cf9, 0.4), (true, 0x783394, 0x454b54, 0x603874, 0.75)] {
         let v = View { tab: Tab::Roster, size: (1060.0, 900.0), prefs: Prefs { dark, ..Default::default() }, ..view() };
         let p = page(&m, &v);
-        for (row, bg) in [("a1", purple), ("e1", neutral)] {
+        for (row, bg) in [("a1", Some(purple)), ("e1", None)] {
             let has = |w, ink| p.scene.items.iter().any(|i| i.id.0 == row && matches!(i.kind, Kind::Fill { rect, color, .. } if rect.w == w && color == ink));
-            assert!(has(130.0, Color::hex(bg, opacity)), "name {row} dark={dark}");
+            // the middle band has no ground, which is a hidden player's
+            assert!(bg.map_or(!has(130.0, Color::hex(neutral, opacity)), |bg| has(130.0, Color::hex(bg, opacity))), "name {row} dark={dark}");
             assert!(has(40.0, Color::hex(impact, 1.0)), "impact {row} dark={dark}");
+        }
+    }
+}
+
+#[test]
+fn neutral_dark_styles_keep_the_self_marker_and_grade_while_inspecting_a_player() {
+    let mut b = fixture();
+    let me = b.allies.players.iter().position(|p| p.is_self).unwrap();
+    b.allies.players[me].p13 = p13(5);
+    let m = Model { battle: Some(b), ..Default::default() };
+    let hit = Hit::Player(false, me);
+    let prefs = Prefs { dark: true, ..Default::default() };
+    for (hover, open) in [(None, None), (Some(hit), None), (None, Some((false, me))), (Some(hit), Some((false, me)))] {
+        let v = View { tab: Tab::Roster, size: (1450.0, 1100.0), hover, open, prefs, ..view() };
+        let original = page(&m, &v);
+        let row = original.hits.iter().find(|h| h.1 == hit).unwrap().0;
+        for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+            let p = page(&m, &View { prefs: Prefs { dark_style, ..prefs }, ..v });
+            assert_eq!(p.hits, original.hits);
+            assert_eq!(p.tips, original.tips);
+            assert!(p.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. }
+                if rect == row && color == Color::hex(0x203443, 1.0))));
+            assert!(p.scene.items.iter().any(|i| matches!(i.kind, Kind::Border { rect, color, .. }
+                if rect == row && color == Color::hex(0x79b1d1, 1.0))));
+            let base = if hover.is_some() || open.is_some() { HOVER } else { Color::hex(0xeef5f1, 1.0) };
+            let purple = side::blend(base, Color::hex(0xce9cf9, 1.0), 0.4);
+            assert!(p.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. }
+                if row.contains(rect.x, rect.y) && color == purple)));
+        }
+    }
+}
+
+#[test]
+fn neutral_dark_styles_preserve_the_light_scale_and_contribution_ink() {
+    use radar_core::live::divisions::PlayerPull;
+    let mut b = fixture();
+    let player = &mut b.allies.players[1];
+    // Exercise the ordinary white row. The self highlight is covered separately.
+    player.is_self = false;
+    player.p13 = p13(6);
+    let account = player.account_id.as_ref().unwrap().parse().unwrap();
+    let m = Model { battle: Some(b), frame: Some(Live {
+        pulls: vec![PlayerPull { account, points: 9.5 }], ..Default::default()
+    }), ..Default::default() };
+    let got = answer();
+    let d = lists(&got, &[]);
+    for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+        let prefs = Prefs { dark: true, dark_style, ..Default::default() };
+        let v = View { tab: Tab::Roster, size: (1450., 1200.), prefs, ..view() };
+        let p = page(&m, &v);
+        let row = || p.scene.items.iter().filter(|i| i.id.0 == "a1");
+        assert!(row().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. }
+            if rect.w == 40. && color == Color::hex(0xce9cf9, 1.))));
+        assert!(row().any(|i| matches!(i.kind, Kind::Text { color, .. } if color == Color::hex(0x431575, 1.))));
+        let plate = side::blend(WHITE, Color::hex(0xa887ff, 1.), 0.4);
+        assert!(row().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. } if rect.w == 130. && color == plate)));
+        let stats = super::page(&Model::default(), &d, &View { tab: Tab::Stats, ..v }, &Flat);
+        let scale: Vec<_> = stats.scene.items.iter().filter_map(|i| match i.kind {
+            Kind::Fill { rect, color, .. } if rect.w == 12. && rect.h == 12. => Some(color),
+            _ => None,
+        }).collect();
+        let levels = recent::LEVEL_COLORS.map(|rgb| Color::hex(rgb, 1.));
+        assert!(scale.windows(levels.len()).any(|row| row == levels));
+    }
+}
+
+#[test]
+fn neutral_dark_history_underlines_the_tab_and_highlights_the_thumb_without_resizing_it() {
+    let got = answer();
+    let d = lists(&got, &[]);
+    for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+        let prefs = Prefs { dark: true, dark_style, ..Default::default() };
+        let v = View { tab: Tab::History, size: (1450.0, 720.0), prefs, ..view() };
+        let p = super::page(&Model::default(), &d, &v, &Flat);
+        let tab = p.hits.iter().find(|h| h.1 == Hit::Tab(Tab::History)).unwrap().0;
+        assert!(p.scene.items.iter().any(|i| i.id.0 == "nav" && matches!(i.kind, Kind::Fill { rect, .. }
+            if rect.x == tab.x && rect.w == tab.w && rect.h == 2.0 && rect.y >= tab.bottom())));
+        let over = super::page(&Model::default(), &d, &View { hover: Some(Hit::ListBar), ..v }, &Flat);
+        assert_eq!(p.hits, over.hits);
+        let thumb = p.hits.iter().find(|h| h.1 == Hit::ListBar).unwrap().0;
+        for (frame, tone) in [(&p, 0x898989), (&over, 0xbebebe)] {
+            assert!(frame.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { rect, color, .. }
+                if thumb.contains(rect.x, rect.y) && color == Color::hex(tone, 1.0))));
         }
     }
 }
@@ -8759,10 +9323,10 @@ fn unstarted_live_history_entry_and_empty_did_keep_pr_and_opening_layout() {
     let mut b = fixture();
     b.allies.players[1].score = Some(2347.0);
     let m = Model { battle: Some(b), past: Some((None, None)), playing: true, ..Default::default() };
-    let p = page(&m, &View { tab: Tab::Roster, size: (1060.0, 900.0), ..view() });
+    let p = page(&m, &View { tab: Tab::Roster, size: (1060.0, 900.0), prefs: Prefs { score: Rating::Ship, ..Default::default() }, ..view() });
     let t = texts(&p);
-    assert!(t.contains(&"评分") && t.contains(&"2,347"), "unstarted live history entry must show PR: {t:?}");
-    assert!(!t.contains(&"本局"), "{t:?}");
+    assert!(t.contains(&"单船表现") && t.contains(&"2,347"), "unstarted live history entry must show PR: {t:?}");
+    assert!(!t.contains(&"本局伤害"), "{t:?}");
 
     // 2. Empty did uses figs (FIGS -> roster_account) for tooltip even when past.is_some() with differing figs_live.
     let prefs = Prefs { figs: FIGS, figs_live: Some(ship_first()), ..Default::default() };
@@ -8774,7 +9338,7 @@ fn unstarted_live_history_entry_and_empty_did_keep_pr_and_opening_layout() {
     m3.frame = Some(Live { stage: Some(0), ..Default::default() });
     let prefs3 = Prefs { figs: [None, None, Some(Fig::ShipDamage), None, None, None], figs_live: Some([None; 6]), ..Default::default() };
     let p3 = page(&m3, &View { tab: Tab::Roster, prefs: prefs3, size: (1060.0, 900.0), ..view() });
-    assert!(texts(&p3).contains(&"本船输出高"), "stage=0 empty did must keep ShipDamage hint from figs: {:?}", texts(&p3));
+    assert!(texts(&p3).contains(&"8.8w"), "stage=0 empty did must keep ShipDamage from figs: {:?}", texts(&p3));
 }
 
 #[test]
@@ -8818,7 +9382,7 @@ fn operation_with_null_p_keeps_frame_for_clock_alerts_and_mates() {
     let small = mini(&op, &View { size: mini_size(&bands), prefs: Prefs { mini: bands, ..Default::default() }, ..view() }, &Flat);
     let t = texts(&small);
     assert!(t.contains(&"爆发 5.0万"), "mini missing ally alert: {t:?}");
-    assert!(t.contains(&"4.2w+"), "mini missing mate damage row: {t:?}");
+    assert!(written(&small).iter().any(|t| t == "≈4.2w"), "mini missing mate damage row: {t:?}");
 }
 
 const REPLAY_FAILED: &str = "没打开：找不到这局的录像和记录";
@@ -8849,6 +9413,77 @@ fn replay_contrast(p: &Page, r: Rect) -> f32 {
     });
     let (a, b) = (light(ground.expect("no ground")), light(ink.expect("no words")));
     a.max(b) / a.min(b)
+}
+
+#[test]
+fn a_turn_jump_keeps_its_selected_node_in_a_narrow_replay_strip() {
+    let mut p = just_opened();
+    let v = View { tab: Tab::Focus, size: (480., 700.), ..view() };
+    p.swings = (0..6).map(|i| Swing { to: 600. + 30. * f64::from(i), ..p.swings[1].clone() }).collect();
+    (p.at, p.end, p.preview_turn) = (735., 900., Some(750));
+    let render = |p: &Playback| super::page(&p.model(), &Lists { playback: Some(p), ..Default::default() }, &v, &Flat);
+    let shot = render(&p);
+    assert!(shot.hits.iter().any(|(r, h)| *h == Hit::Node(5) && r.right() <= v.size.0));
+    assert!(texts(&shot).contains(&"12:15"));
+}
+
+#[test]
+fn a_turn_beyond_a_short_log_does_not_label_an_unrelated_event() {
+    let mut p = just_opened();
+    p.no_replay = true;
+    p.swings.truncate(1);
+    (p.at, p.end, p.preview_turn) = (395., 405., Some(410));
+    let v = View { tab: Tab::Focus, size: (480., 700.), ..view() };
+    let shot = super::page(&p.model(), &Lists { playback: Some(&p), ..Default::default() }, &v, &Flat);
+    assert!(texts(&shot).contains(&"6:35"));
+    assert!(texts(&shot).contains(&"记录只到 6:45"));
+}
+
+#[test]
+fn only_replayable_post_battle_rows_link_to_the_turns_that_are_shown() {
+    let p = just_opened();
+    let id = Id::of(&p.battle.id().unwrap());
+    let mut m = Model { battle: Some(p.battle.clone()), ended: true, swings: p.swings.clone(), ..Default::default() };
+    let mut start = p.swings[0].clone();
+    start.causes[0].kind = "start".into();
+    start.to = 120.;
+    m.swings.insert(0, start);
+    let hits = |p: &Page| p.hits.iter().filter_map(|(r, h)| match h {
+        Hit::ReplayTurn(key, sec) => Some((*key, *sec, *r)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let full = View { tab: Tab::Focus, size: (1060., 1800.), ..view() };
+    let none = Lists::default();
+    for mode in ["pvp", "ranked", "clan"] {
+        m.battle.as_mut().unwrap().mode = mode.into();
+        for lang in Lang::ALL.map(|(l, _)| l) {
+            for (width, dark) in [(480., false), (1060., true)] {
+                let v = View { size: (width, 1800.), prefs: Prefs { lang, dark, ..full.prefs }, ..full };
+                let shown = super::page(&m, &none, &v, &Flat);
+                let rows = hits(&shown);
+                assert_eq!(rows.iter().map(|(k, t, _)| (*k, *t)).collect::<Vec<_>>(), [(id, 200), (id, 400)]);
+                for (_, _, r) in rows {
+                    assert!(r.x >= 0. && r.right() <= width && r.h >= 38.);
+                    assert!(shown.tips.iter().any(|(area, tip)| *tip == "replay_turn" && *area == r));
+                }
+            }
+        }
+    }
+    for mode in ["pve", "cooperative"] {
+        m.battle.as_mut().unwrap().mode = mode.into();
+        assert!(hits(&page(&m, &full)).is_empty());
+    }
+    m.battle.as_mut().unwrap().mode = "pvp".into();
+    assert!(hits(&super::page(&m, &Lists { replay_at: Some(27), ..none }, &full, &Flat)).is_empty());
+    assert!(hits(&super::page(&m, &Lists { playback: Some(&p), ..none }, &full, &Flat)).is_empty());
+    m.ended = false;
+    assert!(hits(&page(&m, &full)).is_empty());
+    m.past = Some((None, None));
+    m.playing = true;
+    assert!(hits(&page(&m, &full)).is_empty());
+    m.playing = false;
+    m.battle.as_mut().unwrap().date_time.clear();
+    assert!(hits(&page(&m, &full)).is_empty());
 }
 
 #[test]
@@ -9050,6 +9685,788 @@ fn what_a_replay_failed_for_is_said_in_every_language() {
                 assert!(part != why && said.ends_with(part.as_ref()), "{lang:?}: {said} / {part}");
             }
         }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+/// A roster of a random battle to sort: who has which figures is set below; nobody is in a division.
+fn sortable() -> Model {
+    let mut m = with_combat();
+    (m.joint, m.frame) = (None, None);
+    for (i, p) in m.battle.as_mut().unwrap().allies.players.iter_mut().enumerate() {
+        (p.status, p.is_self, p.flags, p.estimate, p.p13, p.ranked) = ("ready".into(), false, Flags::default(), None, None, None);
+        p.name = format!("P{i}");
+        let overall = m_overall();
+        p.overall = Some(crate::battle::Overall { battles: 1000.0, win_rate: 50.0 + i as f64, pr: Some(1000.0 + 10.0 * i as f64), ..overall });
+        p.score = Some(2000.0 - 10.0 * i as f64);
+        p.p20 = Some(radar_core::p20::Card { band: 3, display: 1100 + 50 * ((i as u32 * 5) % 12) });
+    }
+    m
+}
+fn m_overall() -> crate::battle::Overall {
+    fixture().everyone().find_map(|p| p.overall.clone()).unwrap()
+}
+fn sorted_by(m: &Model, prefs: Prefs) -> (View, Vec<usize>) {
+    let mut v = View { tab: Tab::Roster, size: (1060.0, 1400.0), prefs, ..view() };
+    v.order = Order::keep(None, m, &v, 0.0, false);
+    let p = page(m, &v);
+    let mut rows: Vec<(f32, usize)> = p.hits.iter().filter_map(|(r, h)| if let Hit::Player(false, i) = h { Some((r.y, *i)) } else { None }).collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    (v, rows.into_iter().map(|r| r.1).collect())
+}
+
+/// 评分来源 moves the centre, 均分, the 评分 column and sorting by them; who is called 硬茬 or 留意 and 重点's own 队伍均分 stay.
+#[test]
+fn the_score_source_changes_the_figures_on_show_and_nothing_else() {
+    if radar_core::p20::is_stub() { return; }
+    let mut m = sortable();
+    let v = |score| View { tab: Tab::Roster, size: (1060.0, 1400.0), prefs: Prefs { score, ..Default::default() }, ..view() };
+    let said = |m: &Model, score| texts(&page(m, &v(score))).into_iter().map(String::from).collect::<Vec<_>>();
+    for (score, want, head, mean) in [(Rating::Ship, "1,990", "均分", "单船表现"), (Rating::Account, "1,010", "均分(账号表现)", "账号表现"), (Rating::Strength, "1,350", "均分(综合实力)", "综合实力")] {
+        let t = said(&m, score);
+        assert!(t.iter().any(|t| t == want) && t.iter().any(|t| t == head) && t.iter().any(|t| t == mean), "{score:?}: {t:?}");
+    }
+    // the mean is of what is on show
+    let players = &m.battle.as_ref().unwrap().allies.players;
+    let mean = players.iter().map(|p| f64::from(p.p20.unwrap().display)).sum::<f64>() / players.len() as f64;
+    assert!(said(&m, Rating::Strength).contains(&int(Some(mean))));
+    // the middle band of 综合实力 is plain as on the names, where the eight levels of PR are green
+    let ink = |m: &Model, score, text: &str| page(m, &v(score)).scene.items.iter().find_map(|i| match &i.kind { Kind::Text { text: t, color, weight: 500, .. } if t == text => Some(*color), _ => None });
+    assert_eq!(ink(&m, Rating::Strength, "1,350"), Some(INK));
+    // one without 综合实力 has a dash there, not another score; a hidden one keeps his estimate, which counts in the mean
+    m.battle.as_mut().unwrap().allies.players[1].p20 = None;
+    assert!(!said(&m, Rating::Strength).contains(&"1,990".into()) && ink(&m, Rating::Strength, "1,350").is_none());
+    let hidden = &mut m.battle.as_mut().unwrap().allies.players[2];
+    (hidden.status, hidden.estimate) = ("hidden".into(), Some(guess(1184.0)));
+    for score in [Rating::Ship, Rating::Account, Rating::Strength] {
+        assert!(said(&m, score).contains(&"约1,180".into()), "{score:?}");
+    }
+    // the picks and 重点 do not look at it
+    let focus = |score| page(&m, &View { tab: Tab::Focus, ..v(score) }).scene;
+    assert!(focus(Rating::Ship) == focus(Rating::Strength) && focus(Rating::Ship) == focus(Rating::Account));
+    // no 综合实力 outside random battles: the whole column goes back, and says so
+    m.battle.as_mut().unwrap().mode = "clan".into();
+    let t = said(&m, Rating::Strength);
+    assert!(t.contains(&"1,990".into()) && t.contains(&"均分".into()) && !t.contains(&"均分(实力)".into()), "{t:?}");
+}
+
+#[test]
+fn a_click_on_a_head_sorts_both_teams_and_puts_the_unknown_last() {
+    use crate::view::{next_order, Fig, SortBy::*};
+    // high to low, low to high, as in the game; another head starts anew
+    let win = Fig(Fig::ShipWin);
+    let mut sort = None;
+    for want in [Some((win, true)), Some((win, false)), None, Some((win, true))] {
+        sort = next_order(sort, win);
+        assert_eq!(sort, want);
+    }
+    assert_eq!(next_order(sort, Pull), Some((Pull, true)));
+
+    let mut m = sortable();
+    let by = |sort| Prefs { sort: Some(sort), score: Rating::Ship, figs: [Some(Fig::ShipWin), Some(Fig::Win), None, None, None, None], ..Default::default() };
+    assert_eq!(sorted_by(&m, Prefs { sort: None, ..by((Pull, true)) }).1, (0..12).collect::<Vec<_>>());
+    assert_eq!(sorted_by(&m, by((Centre, false))).1, (0..12).rev().collect::<Vec<_>>());
+    assert_eq!(sorted_by(&m, by((Fig(Fig::Win), true))).1, (0..12).rev().collect::<Vec<_>>());
+    let stats = fixture().everyone().find_map(|p| p.ship_stats.clone()).unwrap();
+    let set = |m: &mut Model, i: usize, battles: f64, win: f64| {
+        m.battle.as_mut().unwrap().allies.players[i].ship_stats = Some(ShipStats { battles, win_rate: Some(win), ..stats.clone() });
+    };
+    (0..12).for_each(|i| set(&mut m, i, 200.0, 50.0 + i as f64 / 10.0));
+    // one battle, one win: after everyone with twenty, before who has none, whichever way
+    set(&mut m, 3, 1.0, 100.0);
+    set(&mut m, 5, 0.0, 0.0);
+    for (desc, mut want) in [(true, vec![11, 10, 9, 8, 7, 6, 4, 2, 1, 0]), (false, vec![0, 1, 2, 4, 6, 7, 8, 9, 10, 11])] {
+        want.extend([3, 5]);
+        assert_eq!(sorted_by(&m, by((win, desc))).1, want, "desc {desc}");
+    }
+    // the clicked row is still that player, and the head has its arrow
+    let (v, _) = sorted_by(&m, by((win, true)));
+    let p = page(&m, &v);
+    let row = p.hits.iter().find(|h| h.1 == Hit::Player(false, 11)).unwrap().0;
+    let name = p.scene.items.iter().find_map(|i| match &i.kind { Kind::Text { text, y, .. } if text == "P11" => Some(*y), _ => None }).unwrap();
+    assert!((row.y..row.bottom()).contains(&name));
+    assert_eq!(texts(&p).iter().filter(|t| **t == "▾").count(), 2, "one head a team");
+    assert_eq!(p.hits.iter().filter(|h| matches!(h.1, Hit::Order(_))).count(), 8, "胜率贡献, two figures and the centre, twice");
+    // a column no longer there sorts nothing; neither does anything where no heads are drawn
+    let gone = Prefs { figs: [Some(Fig::Pr), None, None, None, None, None], ..by((win, true)) };
+    assert_eq!(sorted_by(&m, gone).1, (0..12).collect::<Vec<_>>());
+    let narrow = page(&m, &View { size: (330.0, 2200.0), ..v });
+    let ys: Vec<f32> = (0..12).map(|i| narrow.hits.iter().find(|h| h.1 == Hit::Player(false, i)).unwrap().0.y).collect();
+    assert!(narrow.hits.iter().all(|h| !matches!(h.1, Hit::Order(_))) && ys.is_sorted(), "{ys:?}");
+}
+
+/// Sorted, a division is split up whatever 组队的放在一起 says: a strip over the heads, a number before each ship; then together again.
+#[test]
+fn sorting_takes_divisions_apart() {
+    use crate::view::{Fig, SortBy};
+    use radar_core::live::divisions::{Division, Kind as DivKind};
+    let mut m = sortable();
+    let ids: Vec<i64> = [2, 7].iter().map(|&i| m.battle.as_ref().unwrap().allies.players[i].account_id.as_ref().unwrap().parse().unwrap()).collect();
+    m.frame = Some(Live { stage: Some(2), divisions: vec![Division { ally: true, accounts: ids, points: 3.0, record: None, kind: DivKind::Plain, core: None }], ..Default::default() });
+    let prefs = Prefs { sort: Some((SortBy::Fig(Fig::Win), true)), ..Default::default() };
+    let badges = |v: &View| page(&m, v).scene.items.iter().filter(|i| matches!(&i.kind, Kind::Text { text, .. } if text == "1")).count();
+    // the figures have a few of their own
+    let (v, rows) = sorted_by(&m, Prefs { sort: None, ..prefs });
+    let ones = badges(&v);
+    assert_eq!(rows, [2, 7, 0, 1, 3, 4, 5, 6, 8, 9, 10, 11]);
+    for group in [None, Some(false)] {
+        let (v, rows) = sorted_by(&m, Prefs { group, ..prefs });
+        assert_eq!((rows, badges(&v)), ((0..12).rev().collect(), ones + 3), "{group:?}: one on the strip, one a member");
+    }
+}
+
+/// Once settled the roster goes by base experience, unless the user sorted it.
+#[test]
+fn a_picked_order_outlasts_the_result() {
+    use crate::view::SortBy;
+    let mut m = sortable();
+    let ids: Vec<i64> = m.battle.as_ref().unwrap().allies.players.iter().map(|p| p.account_id.as_ref().unwrap().parse().unwrap()).collect();
+    m.did = ids.iter().enumerate().map(|(i, &account)| PlayerNow { account, damage: 1000.0 * ((i * 7) % 12) as f64, exact: true, xp: Some(100.0 * ((i * 5) % 12) as f64), ..Default::default() }).collect();
+    m.ended = true;
+    let by = |k: usize| { let mut v: Vec<usize> = (0..12).collect(); v.sort_by_key(|i| std::cmp::Reverse((i * k) % 12)); v };
+    assert_eq!(sorted_by(&m, Prefs::default()).1, by(5));
+    assert_eq!(sorted_by(&m, Prefs { sort: Some((SortBy::Centre, true)), ..Default::default() }).1, by(7));
+}
+
+/// Rows do not jump with every figure: ten seconds at least, longer while someone is about to click one.
+#[test]
+fn the_order_holds_still_for_ten_seconds() {
+    use crate::view::SortBy;
+    let mut m = sortable();
+    let first: i64 = m.battle.as_ref().unwrap().allies.players[0].account_id.as_ref().unwrap().parse().unwrap();
+    m.did = vec![PlayerNow { account: first, damage: 5e4, exact: true, ..Default::default() }, PlayerNow { account: first + 1, damage: 4e4, exact: true, ..Default::default() }];
+    let v = View { prefs: Prefs { sort: Some((SortBy::Centre, true)), score: Rating::Ship, ..Default::default() }, ..view() };
+    let top = |o: Option<Order>| o.unwrap().places[0][..2].to_vec();
+    let made = Order::keep(None, &m, &v, 100.0, false);
+    assert_eq!(top(made), [0, 1]);
+    m.did[1].damage = 9e4;
+    assert_eq!(top(Order::keep(made, &m, &v, 109.9, false)), [0, 1]);
+    assert_eq!(top(Order::keep(made, &m, &v, 200.0, true)), [0, 1]);
+    let next = Order::keep(made, &m, &v, 110.0, false);
+    assert_eq!(top(next), [1, 0]);
+    // another sort is not kept waiting, nor is the end of the lookups; no sort, no order
+    let up = View { prefs: Prefs { sort: Some((SortBy::Centre, false)), ..v.prefs }, ..v };
+    assert_eq!(top(Order::keep(next, &m, &up, 110.1, true)), [0, 1]);
+    assert!(Order::keep(next, &m, &View { prefs: Prefs::default(), ..v }, 110.1, true).is_none());
+    m.did.clear();
+    m.battle.as_mut().unwrap().allies.players[4].pending = vec!["stats".into()];
+    let waiting = Order::keep(None, &m, &v, 0.0, false);
+    (m.battle.as_mut().unwrap().allies.players[4].pending, m.battle.as_mut().unwrap().allies.players[4].score) = (vec![], Some(9000.0));
+    assert_eq!(Order::keep(waiting, &m, &v, 0.5, false).unwrap().places[0][4], 0);
+}
+
+/// `layout.json` and ui.json from before, from a newer version and back.
+#[test]
+fn the_score_source_and_the_order_are_kept_where_they_belong() {
+    use crate::view::{Fig, Layout, SortBy};
+    let read = |text: &str| serde_json::from_str::<Layout>(text).unwrap();
+    assert_eq!((read("{}").score, read(r#"{"score": "recent"}"#).score, read(r#"{"score": 3}"#).score), Default::default());
+    assert_eq!(read(r#"{"score": "strength"}"#).score, Rating::Strength);
+    // every field of the file gets into the settings and out again
+    let all = r#"{"ape":false,"figs":["Pr",null,"Win",null,null,"Karma"],"figs_live":["Dealt",null,null,null,null,null],"mini":["Goal","Sink",null,null,null,null,null],"mini_opacity":40,"group":false,"score":"account","one":true,"plain":["Win","Name"],"card":["Player","Div"],"hide":["本船场次","PR"]}"#;
+    let mut prefs = Prefs::default();
+    prefs.set_layout(read(all));
+    assert_eq!(serde_json::to_value(prefs.layout()).unwrap(), serde_json::from_str::<serde_json::Value>(all).unwrap());
+    // the order is the window's own, and one it cannot read costs the other settings nothing
+    prefs.sort = Some((SortBy::Fig(Fig::ShipWin), false));
+    let text = serde_json::to_string(&prefs).unwrap();
+    assert!(!text.contains("score") && !serde_json::to_string(&prefs.layout()).unwrap().contains("sort"));
+    assert_eq!(serde_json::from_str::<Prefs>(&text).unwrap().sort, prefs.sort);
+    let newer: Prefs = serde_json::from_str(r#"{"karma": false, "sort": [{"Fig": "Recent7"}, true]}"#).unwrap();
+    assert_eq!((newer.karma, newer.sort), (false, None));
+}
+
+#[test]
+fn adoption_checks_each_explanation_against_its_own_clock() {
+    let mut m = explained_deficit();
+    let read = |m: &Model| {
+        let raw = m.joint.as_ref().unwrap().story.as_ref().unwrap();
+        let s = crate::deficit::checked(m,raw);
+        (s.stand.is_some(), s.window.is_some(), s.rows[0].part.is_some())
+    };
+    assert_eq!(read(&m), (true,true,true));
+    m.joint.as_mut().unwrap().story.as_mut().unwrap().rows[2].part.as_mut().unwrap().0 = 560;
+    let raw = m.joint.as_ref().unwrap().story.as_ref().unwrap();
+    let filtered = crate::deficit::checked(&m, raw);
+    assert_eq!(filtered.rows.len(), 2);
+    assert!(filtered.extra[0].fact.is_some() && filtered.rows[0].part.is_some());
+    m.joint.as_mut().unwrap().curve[1].3 = 0.19;
+    assert_eq!(read(&m), (true,false,false));
+    m.joint.as_mut().unwrap().curve[1].3 = 0.18;
+    m.frame.as_mut().unwrap().sec = Some(630.);
+    assert_eq!(read(&m), (false,true,true));
+    m.frame.as_mut().unwrap().sec = Some(631.);
+    assert_eq!(read(&m), (false,true,false));
+    m.frame.as_mut().unwrap().sec = Some(600.);
+    m.joint.as_mut().unwrap().seats.swap(0,1);
+    assert_eq!(read(&m), (false,false,false));
+    m.joint.as_mut().unwrap().seats.swap(0,1);
+    m.stalled = true;
+    assert_eq!(read(&m), (false,false,false));
+    assert!(m.joint.as_ref().unwrap().story.as_ref().unwrap().rows[0].fact.is_some());
+}
+
+#[test]
+fn feedback_decoder_order_is_independent_of_ui_sort_and_bound_to_story() {
+    let mut m = explained_deficit();
+    let j = m.joint.as_mut().unwrap();
+    j.story_seats = Some(j.seats.clone());
+    m.battle.as_mut().unwrap().allies.players.swap(1, 3);
+    let valid = |m: &Model| crate::deficit::told(m, None, Some(0.18), true).is_some();
+    assert!(valid(&m));
+    m.joint.as_mut().unwrap().seats.swap(1, 3);
+    assert!(!valid(&m));
+    let j = m.joint.as_mut().unwrap();
+    j.seats.swap(1, 3);
+    j.seats.swap(1, 13);
+    j.story_seats = Some(j.seats.clone());
+    assert!(!valid(&m));
+}
+
+#[test]
+fn feedback_current_and_recent_expire_separately_even_without_worker_updates() {
+    let mut m = explained_deficit();
+    let read = |m: &Model| {
+        let raw = m.joint.as_ref().unwrap().story.as_ref().unwrap();
+        let s = crate::deficit::checked(m, raw);
+        (s.stand.is_some(), s.window.is_some(), s.rows[0].part.is_some())
+    };
+    let j = m.joint.as_mut().unwrap();
+    let story = j.story.as_mut().unwrap();
+    story.stand.as_mut().unwrap().t = 600;
+    story.stand.as_mut().unwrap().p = 18.;
+    story.stand.as_mut().unwrap().amounts[0] -= 2.;
+    m.frame.as_mut().unwrap().sec = Some(631.);
+    assert_eq!(read(&m), (true, true, false));
+    m.joint.as_mut().unwrap().story.as_mut().unwrap().window.as_mut().unwrap().rest += 1.;
+    assert_eq!(read(&m), (true, false, false));
+    m.frame.as_mut().unwrap().sec = Some(641.);
+    assert_eq!(read(&m), (false, false, false));
+}
+
+/// Input is a temporary, anonymous curve and two independently dated explanations.
+/// The expected answers never enter the model or the display packet.
+#[test]
+#[ignore = "tools/adoption/why.py, sealed low-chance readings"]
+fn adoption_frozen_readings() {
+    use crate::deficit::{self, Reason};
+    use radar_cli::story::{Kind, Part, Story, What, Window};
+    use std::io::{BufRead, BufReader};
+    type Term = (String, u8, f64);
+    type Shift = (i32, i32, [f64; 2], Option<Term>, Vec<Term>, f64);
+    type Level = (i32, f64, [f64; 10], f64, f64);
+    type Reading = (i32, Option<Level>, Option<Shift>);
+    type Answer = (u64, Option<i32>, Vec<(usize,f64)>, bool, bool, bool);
+    type Sample = (Vec<(i32,f64,Vec<Reading>)>, Vec<Answer>);
+    let component = |(name,i,v):Term| {
+        assert_eq!(name, "change");
+        Part {kind:Kind::Change,i,v,what:What::Rest,score:None}
+    };
+    let input = std::fs::File::open(std::env::var_os("RADAR_ADOPTION_WHY").unwrap()).unwrap();
+    let mut count = 0;
+    for line in BufReader::new(input).lines() {
+        let (curve, expected): Sample = serde_json::from_str(&line.unwrap()).unwrap();
+        let mut answers = expected.into_iter();
+        let mut m = explained_deficit();
+        let j = m.joint.as_mut().unwrap();
+        j.curve.clear();
+        let template = j.story.as_ref().unwrap().stand.as_ref().unwrap().clone();
+        for (t,p,readings) in curve {
+            m.frame.as_mut().unwrap().sec = Some(t.into());
+            let j = m.joint.as_mut().unwrap();
+            j.display_p = Some(p);
+            if j.curve.last().is_some_and(|c| c.0==t) { j.curve.pop(); }
+            j.curve.push((t,0,p,p));
+            for (st,level,shift) in readings {
+                let stand = level.map(|(t,p,amounts,hidden,personal)| radar_cli::story::Stand {
+                    t,p,amounts,hidden,personal,..template.clone()
+                });
+                let window = shift.map(|(from,t,p,main,parts,rest)| Window {
+                    from,t,p,main:main.map(component),parts:parts.into_iter().map(component).collect(),rest
+                });
+                let story = Story { t: st, stand, window, ..Default::default() };
+                m.joint.as_mut().unwrap().story = (st>=0).then_some(story.clone());
+                let got = deficit::told(&m,None,Some(p),true).unwrap_or_default();
+                let filtered = deficit::checked(&m,&story);
+                let (_,at,reasons,valid,recent,cause) = answers.next().unwrap();
+                assert_eq!(got.at,at);
+                assert_eq!(got.reasons.len(),reasons.len());
+                for (r,(i,value)) in got.reasons.iter().zip(reasons) {
+                    assert!(matches!(r,Reason::Factor(name,v) if *name==deficit::AMOUNTS[i] && (*v-value).abs()<1e-6));
+                }
+                assert_eq!(filtered.window.is_some(),valid);
+                let active = filtered.window.as_ref().filter(|w|t-w.t<=30);
+                assert_eq!(active.is_some(),recent);
+                assert_eq!(active.is_some_and(|w|w.main.as_ref().is_some_and(|p|p.v*(w.p[1]-w.p[0])>0.)),cause);
+                count+=1;
+            }
+        }
+        assert!(answers.next().is_none());
+    }
+    assert_eq!(count,100374+1875+280);
+}
+
+/// An opened battle with 本场交火.
+pub(crate) fn engaged() -> Model {
+    use radar_core::history::fire::{Mark,Span,Summary};
+    let mut b=fixture();
+    b.mode="pvp".into();
+    let me=b.allies.players.iter().find(|p|p.is_self).unwrap();
+    let s=Summary {
+        account:b.viewer().unwrap().parse().unwrap(),ship:me.ship.id.parse().unwrap(),date:b.date_time.clone(),
+        cumulative:Some(Mark{at:600,score:78.2,checked:true}),rated:2,observed:3,interrupted:true,
+        spans:vec![Span{peak:Some(radar_core::history::fire::Peak::Loss),from:91,to:121,damage:Some(37000),hp:Some(-33),mark:Some(Mark{at:120,score:12.3,checked:false})}],
+    };
+    let mut r=told();
+    r.engagement=Some(s);
+    Model{battle:Some(b),past:Some((Some(Outcome::Win),Some(1200.))),review:Some(r),..Default::default()}
+}
+
+#[test]
+fn feedback_postmatch_below_card_in_all_languages_and_themes() {
+    let mut m=engaged();
+    for (lang,_) in Lang::ALL {
+        for width in [480.,1060.] {
+            for dark in [false,true] {
+                let v=View{tab:Tab::Focus,size:(width,4000.),prefs:Prefs{lang,dark,..Default::default()},..view()};
+                let p=page(&m,&v);
+                let text=texts(&p).join(" ");
+                let title=crate::lang::t("本场交火");
+                let at=text.find(title.as_ref()).unwrap_or_else(||panic!("{lang:?} {text}"));
+                assert!(text[..at].contains(crate::lang::t("伤害").as_ref()));
+                assert!(text[at..].contains("78.2") && text[at..].contains("12.3") && text[at..].contains("-33"),"{text}");
+                if lang==Lang::Zh {assert!(text[at..].contains("赛后复盘"));}
+                if lang==Lang::En {assert!(!text[at..].contains("本段") && !text[at..].contains("未核对"));}
+            }
+        }
+    }
+    let v=View{tab:Tab::Focus,size:(1060.,4000.),..view()};
+    let absent=|m:&Model|!texts(&page(m,&v)).contains(&"本场交火");
+    m.review.as_mut().unwrap().settled=false;
+    assert!(absent(&m));
+    m.review.as_mut().unwrap().settled=true;
+    m.past=None;
+    assert!(absent(&m));
+    m.ended=true;
+    assert!(!absent(&m));
+    m.review.as_mut().unwrap().engagement.as_mut().unwrap().account+=1;
+    assert!(absent(&m));
+}
+
+#[test]
+fn feedback_mini_can_be_independent_empty_or_legacy() {
+    use crate::battle::SinkLists;
+    let mut m=sinking(&[(0,0.7,1)]);
+    let b=m.battle.as_ref().unwrap();
+    let account=b.enemies.players[1].account_id.as_ref().unwrap().parse().unwrap();
+    let j=m.joint.as_mut().unwrap();
+    j.battle=b.id();
+    j.viewer=b.viewer().and_then(|v|v.parse().ok());
+    j.lib_id=radar_cli::LIVE_LIBRARY.to_string();
+    let legacy=j.sink_rows[0].account;
+    j.sink_dual=Some(SinkLists{version:2,sec:90,rows:vec![],mini:Some(SinkRow{account,side:1,probability:0.67,alert:0})});
+    m.frame.as_mut().unwrap().sec=Some(94.);
+    assert!(m.sinking().unwrap().is_empty());
+    assert_eq!(side::sinker(&m).unwrap().account,account);
+    let j=m.joint.as_mut().unwrap();
+    j.sink_dual.as_mut().unwrap().rows=j.sink_rows.clone();
+    j.sink_dual.as_mut().unwrap().mini=None;
+    assert!(!m.sinking().unwrap().is_empty());
+    m.frame.as_mut().unwrap().sec=Some(96.);
+    assert!(m.sinking().unwrap().is_empty());
+    assert!(side::sinker(&m).is_none());
+    m.frame.as_mut().unwrap().sec=Some(94.);
+    assert!(side::sinker(&m).is_none());
+    m.stalled=true;
+    assert!(side::sinker(&m).is_none());
+    m.stalled=false;
+    m.joint.as_mut().unwrap().sink_dual.as_mut().unwrap().version=3;
+    assert_eq!(side::sinker(&m).unwrap().account,legacy);
+    m.ended=true;
+    assert!(side::sinker(&m).is_none());
+}
+
+/// The same settled roster for both the native page and the window event loop.
+pub(crate) fn contribution_match() -> Model {
+    use radar_core::research::contribution::panel::{Panel, Row, Target};
+    let b = fixture();
+    let mut r = told();
+    let viewer = b.viewer().unwrap().parse().unwrap();
+    let mut rows: Vec<_> = b.everyone().enumerate().map(|(i, p)| Row {
+        account: p.account_id.as_ref().unwrap().parse().unwrap(),
+        ship: p.ship.id.parse().unwrap(),
+        ally: i < b.allies.players.len(), raw: Some(1000 + i as u64), xp: Some(1000 + i as u64),
+        hp: Some(20000), damage: Some(0), spot: Some(0), kills: Some(0), targets: Some(vec![]), ..Default::default()
+    }).collect();
+    let target = rows[6].account;
+    for (slot, spot, damage) in [(0, 0, 16000), (1, 0, 12000), (7, 94000, 0)] {
+        let to = if slot == 7 { viewer } else { target };
+        rows[slot].targets = Some(vec![Target { account: to, damage, spot: Some(spot), killed: slot == 0 }]);
+        rows[slot].spot = Some(spot);
+        rows[slot].damage = Some(damage);
+        rows[slot].kills = Some(u64::from(slot == 0));
+    }
+    let did = rows.iter().map(|r| PlayerNow { account: r.account, exact: true, damage: r.damage.unwrap() as f64, xp: r.raw.map(|v| v as f64), ..Default::default() }).collect();
+    r.contribution = Some(Panel { date: b.date_time.clone(), viewer, rows, packet: None });
+    let brief = recent::Brief { v: "carry".into(), win: 1, rank: 1, xp: Some(1001.), ..Default::default() };
+    Model { battle: Some(b), brief: Some(brief), review: Some(r), did, ended: true, settled: true, ..Default::default() }
+}
+
+#[test]
+fn contribution_mvp_hover_jump_mine_wrap_and_languages() {
+    let mut m = contribution_match();
+    for (width, past) in [(1360., false), (360., true)] {
+        m.past = past.then_some((Some(Outcome::Win), Some(900.)));
+        m.ended = !past;
+        for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+            let v = View { size: (width, 2600.), prefs: Prefs { lang, ..Default::default() }, ..view() };
+            let p = page(&m, &v);
+            let links: Vec<_> = p.hits.iter().filter_map(|(r,h)| if let Hit::Contribution(Some(s)) = h {Some((*r,*s))} else {None}).collect();
+            assert_eq!(links.len(), 3);
+            let reason = p.tips.iter().find(|(_, key)| *key == "reason").unwrap().0;
+            let bars = p.tips.iter().find(|(_, key)| *key == "usual").unwrap().0;
+            assert!(links[2].0.bottom() <= bars.y);
+            if past { assert!(links[2].0.y >= reason.bottom()); } else { assert!(links[2].0.x >= reason.right()); }
+            assert_eq!(links[2].1.account, links[2].1.viewer);
+            if lang == Lang::Zh {
+                assert!(texts(&p).contains(&"带飞局"));
+                let id = m.battle.as_ref().unwrap().id().unwrap_or_default();
+                let verdict = crate::flags::verdict("carry", &id).unwrap();
+                assert!(texts(&p).join("").contains(verdict));
+                let tip = page(&m, &View { tip: Some((reason.x + 3., reason.y + 3.)), ..v });
+                assert!(texts(&tip).join("").contains("赢了，全队经验拿第一。"));
+            }
+            for (i, (r, pick)) in links.iter().enumerate().take(2) {
+                let mvp = &m.review.as_ref().unwrap().awards.as_ref().unwrap().mvp[i];
+                assert_eq!(pick.account, mvp.account);
+                let hover = page(&m,&View { tip: Some((r.x+3.,r.y+3.)), ..v });
+                let marker = if i == 0 { "80.0%" } else { "94,000" };
+                assert!(texts(&hover).join("").contains(marker), "{lang:?} {i} {:?}", texts(&hover));
+                let detail = page(&m, &View { contribution: Some(*pick), ..v });
+                let text = texts(&detail).join("");
+                for title in ["1 · 贡献总结","2 · 逐舰明细","3 · 经验构成推算","实得裸经验","计分板经验"] {
+                    let translated = crate::lang::t(title);
+                    assert!(lang == Lang::Zh || translated != title);
+                    assert!(text.contains(translated.as_ref()), "{title} {text}");
+                }
+                assert!(text.contains(marker) && detail.hits.iter().any(|h| h.1==Hit::Contribution(None)));
+                let mut loaded = View { contribution: Some(*pick), ..v };
+                loaded.estimate.value = Some(radar_core::research::contribution::local::Estimate {
+                    raw: 811, board: 1217, personal: 501., team: 230., fixed: 80.,
+                    limited: false, floor: false, fallback: false, without_spot: Some(713),
+                });
+                let page_text = texts(&page(&m, &loaded)).join("");
+                for value in ["811", "1217", "501.0", "230.0", "80.0", "713"] {
+                    assert!(page_text.contains(value), "{lang:?} {value} {page_text}");
+                }
+                // what it is worth is in the tip of its heading, not on the page
+                let unofficial = crate::lang::t("经验为非官方推算，不计入战绩。").into_owned();
+                assert!(!page_text.contains(&unofficial));
+                let title = crate::lang::t("3 · 经验构成推算").into_owned();
+                let at = page(&m, &loaded).scene.items.iter().find_map(|i| match &i.kind { Kind::Text { text, x, y, .. } if *text == title => Some((x + 4.0, y - 4.0)), _ => None }).unwrap();
+                assert!(texts(&page(&m, &View { tip: Some(at), ..loaded })).join("").contains(&unofficial), "{lang:?}");
+                if lang==Lang::En { assert!(!text.contains("队内") && !text.contains("这一条") && !text.contains("队友打")); }
+            }
+        }
+    }
+    crate::lang::set(Lang::Zh);
+}
+
+#[test]
+fn contribution_roster_hits_cover_both_teams_and_keep_drawer() {
+    let m = contribution_match();
+    let rows = &m.review.as_ref().unwrap().contribution.as_ref().unwrap().rows;
+    for width in [380., 1480.] {
+        let v = View { tab: Tab::Roster, size: (width, 2400.), prefs: Prefs { ape:true, figs_live:Some([Some(Fig::Dealt),Some(Fig::LiveXp),None,None,None,None]), ..Default::default() }, ..view() };
+        let p = page(&m,&v);
+        for row in rows {
+            let links = p.hits.iter().filter(|h| matches!(h.1,Hit::Contribution(Some(s)) if s.account==row.account)).collect::<Vec<_>>();
+            // the centre and the two picked figures; a narrow window has no room for these, and the experience goes with them
+            assert_eq!(links.len(), if width > 1000. {3} else {2});
+            for (r,h) in links {
+                assert_eq!(p.hits.iter().find(|(a,_)|a.contains(r.x+r.w/2.,r.y+r.h/2.)).unwrap().1,*h);
+            }
+        }
+        assert_eq!(p.hits.iter().filter(|h|matches!(h.1,Hit::Player(..))).count(),rows.len());
+        let drawer=page(&m,&View{open:Some((true,0)),..v});
+        assert_eq!(drawer.hits.iter().filter(|h|matches!(h.1,Hit::Contribution(Some(_)))).count(),p.hits.iter().filter(|h|matches!(h.1,Hit::Contribution(Some(_)))).count()+2);
+    }
+}
+
+#[test]
+fn contribution_legacy_unknown_empty_and_stale_are_distinct() {
+    let mut m = contribution_match();
+    let mut v = View { size:(1060.,2200.),..view() };
+    let panel = m.review.as_mut().unwrap().contribution.as_mut().unwrap();
+    let account = panel.rows[2].account;
+    v.contribution = contribution::link(contribution::current(&m).unwrap(), account);
+    assert!(texts(&page(&m,&v)).contains(&"没有对敌伤害、侦察或击沉记录"));
+    let row=&mut m.review.as_mut().unwrap().contribution.as_mut().unwrap().rows[2];
+    row.targets=None;
+    row.xp=None;
+    row.spot=None;
+    let p=page(&m,&v);
+    assert!(texts(&p).contains(&"逐舰明细缺失或未通过核对") && texts(&p).contains(&"1,002"));
+    m.ended=false;
+    assert!(!accepts_contribution(&m,v.contribution.unwrap()));
+    m.ended=true;
+    m.battle.as_mut().unwrap().date_time="11.12.2026 12:30:15".into();
+    assert!(!page(&m,&v).hits.iter().any(|h| matches!(h.1,Hit::Contribution(_))));
+    let mut old=contribution_match();
+    old.review.as_mut().unwrap().contribution=None;
+    assert!(page(&old,&v).tips.iter().any(|t|t.1=="mvp"));
+    assert!(!page(&old,&v).hits.iter().any(|h|matches!(h.1,Hit::Contribution(_))));
+}
+
+#[test]
+fn contribution_full_roster_ranks_ties_missing_field_and_overlay() {
+    let mut m = contribution_match();
+    let b = m.battle.as_mut().unwrap();
+    let panel = m.review.as_mut().unwrap().contribution.as_mut().unwrap();
+    for i in 0..12 {
+        let team = if i < 6 { &mut b.allies } else { &mut b.enemies };
+        let account = 101 + i as i64;
+        let mut p = team.players[i % 6].clone();
+        p.account_id = Some(account.to_string());
+        p.is_self = false;
+        team.players.push(p);
+        let mut row = panel.rows[i].clone();
+        row.account = account;
+        row.raw = Some(1000);
+        panel.rows.push(row);
+        m.did.push(PlayerNow {account, exact: true, xp: Some(1000.), ..Default::default()});
+    }
+    panel.rows[0].raw = Some(2100);
+    panel.rows[1].raw = Some(2100);
+    let account = panel.rows[0].account;
+    let (_, text) = contribution::preview(&m,account,true).unwrap();
+    assert!(text.contains("队内第 1。"));
+    let v = View {tab:Tab::Roster, size:(1400.,2500.), ..view()};
+    let p = page(&m,&v);
+    assert_eq!(p.hits.iter().filter(|h|matches!(h.1,Hit::Contribution(Some(_)))).count(),48);
+    let modal = page(&m,&View {share_ask:true,..v});
+    assert!(!modal.hits.iter().any(|h|matches!(h.1,Hit::Contribution(_))));
+    let panel = m.review.as_mut().unwrap().contribution.as_mut().unwrap();
+    panel.rows[2].raw=None;
+    panel.rows[6].hp=None;
+    let (_,text) = contribution::preview(&m,account,true).unwrap();
+    assert!(!text.contains("队内第") && !text.contains('%') && text.contains("2,100"));
+    m.playing=true;
+    assert!(contribution::preview(&m,account,true).is_none());
+}
+
+pub(crate) fn important_scene() -> Model {
+    let mut m = explained();
+    let b = m.battle.as_mut().unwrap();
+    b.mode = "pvp".into();
+    b.date_time = "25.12.2026 12:00:00".into();
+    for (i, player) in b.allies.players.iter_mut().enumerate() {
+        player.is_self = i == 0;
+    }
+    let j = m.joint.as_mut().unwrap();
+    j.viewer = Some(j.seats[0]);
+    j.battle = b.id();
+    j.lib_id = radar_cli::LIVE_LIBRARY.to_owned();
+    m.clock = 301.;
+    j.curve = vec![(301, 301000, 0.58, 0.579)];
+    j.important = Some(radar_cli::important::Important {
+        version: 1, seq: 42, second: 301, arrival: 301000, heavy: Some(301),
+        urgent: true, home: Some([12, 9]), slipped: None,
+    });
+    let f = m.frame.as_mut().unwrap();
+    f.stage = Some(0);
+    f.sec = Some(301.);
+    f.alerts = vec![Alert { account: j.seats[0], ally: true, kind: "burst".into(), value: 52_000.0 }];
+    j.sink_status = "on".into();
+    j.sink_rows = vec![SinkRow { account: j.seats[1], side: 0, probability: 0.88, alert: 4 }];
+    assert!(m.important().is_some());
+    m
+}
+
+#[test]
+fn important_first_once_including_recent_and_mini_preserves_sink() {
+    let mut m = important_scene();
+    for tab in [None, Some(WhyTab::Last), Some(WhyTab::Recent)] {
+        let p = page(&m, &why_view(tab, Some(3)));
+        let text = texts(&p).join("|");
+        assert_eq!(text.matches("回港要排队了").count(), 1, "{text}");
+        assert!(text.find("回港要排队了").unwrap() < text.find("敌方抢家").unwrap());
+        assert!(text.contains("5:01") && text.contains("头班船") && text.contains("爆发") && text.contains("沉没风险"),"{text}");
+    }
+    let mut v = View { size: MINI, ..why_view(None, None) };
+    let compact = |m: &Model, v: &View| texts(&mini(m, v, &Flat)).join("|");
+    let s = compact(&m, &v);
+    assert!(s.split('|').filter(|&word| word == "要互相开始送了").count() == 1 && s.contains("88%沉") && !s.contains("爆发") && !s.contains("偷家慢了3秒"), "{s}");
+    v.prefs.why = false;
+    assert!(compact(&m, &v).contains("偷家慢了3秒"));
+    assert!(!texts(&page(&m, &View { prefs:v.prefs, ..why_view(None,None) })).join("|").contains("回港要排队了"));
+    v.prefs.why = true;
+    let f = m.joint.as_mut().unwrap().important.as_mut().unwrap();
+    f.urgent = false;
+    f.home = None;
+    assert!(compact(&m, &v).contains("爆发"));
+    assert!(!texts(&page(&m, &why_view(None,None))).contains(&"回港要排队了"));
+    assert!(texts(&page(&m, &why_view(Some(WhyTab::Recent),None))).contains(&"回港要排队了"));
+}
+
+#[test]
+fn important_invalid_bindings_and_seeks_are_silent() {
+    for fault in 0..12 {
+        let mut m = important_scene();
+        let j = m.joint.as_mut().unwrap();
+        match fault {
+            0 => m.stalled = true,
+            1 => m.ended = true,
+            2 => j.battle = None,
+            3 => j.viewer = Some(j.seats[1]),
+            4 => j.lib_id.clear(),
+            5 => j.seats.swap(0, 1),
+            6 => m.frame.as_mut().unwrap().sec = Some(300.),
+            7 => j.important.as_mut().unwrap().version = 0,
+            8 => j.important.as_mut().unwrap().arrival += 1,
+            9 => m.clock += 0.15,
+            10 => m.battle.as_mut().unwrap().allies.players[1].is_self = true,
+            _ => j.important = None,
+        }
+        assert!(m.important().is_none(), "{fault}");
+    }
+}
+
+#[test]
+fn important_four_languages_mini_and_volatility() {
+    let mut m = important_scene();
+    for (lang, _) in Lang::ALL {
+        let v = View { size: (220., MINI.1), prefs: Prefs { lang, ..view().prefs }, ..view() };
+        let p = mini(&m, &v, &Flat);
+        let word = crate::lang::t("要互相开始送了");
+        assert!(texts(&p).contains(&word.as_ref()), "{:?}",texts(&p));
+        for (s,r) in boxes(&p) {
+            if s == word { assert!(r.right() <= 220., "{lang:?} {s} {r:?}"); }
+        }
+    }
+    crate::lang::set(Lang::Zh);
+    let j = m.joint.as_mut().unwrap();
+    let f = j.important.as_mut().unwrap();
+    f.heavy = None;
+    f.urgent = false;
+    f.home = None;
+    f.slipped = Some(true);
+    j.volatility = Some(crate::joint::Volatility { second:300, probability:0.67, level:1, first_alert:false });
+    let p = page(&m, &why_view(None,None));
+    let t = texts(&p);
+    assert!(t.contains(&"我方回落") && t.contains(&"67%"),"{t:?}");
+    let label = |m:&Model| texts(&mini(m,&View { size:(500.,MINI.1), ..view() },&Flat)).join("|");
+    assert!(label(&m).contains("别浪了"));
+    m.joint.as_mut().unwrap().volatility.as_mut().unwrap().level=0;
+    assert!(!label(&m).contains("别浪了"));
+}
+
+/// Uses the same font files, DirectWrite fallback and renderer as the mini panel.
+#[test]
+#[ignore = "Windows desktop and Direct2D"]
+fn important_native_width() {
+    use windows::{core::w, Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP}};
+    // SAFETY: a hidden, process-owned stock window. No user profile or message loop.
+    let hwnd = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 220, 210, None, None, None, None) }.unwrap();
+    let renderer = kit::renderer::Renderer::<Style>::plain(hwnd);
+    let measure = renderer.as_ref().unwrap().measure();
+    drop(renderer);
+    // SAFETY: same thread that created the window, renderer dropped.
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+    let mut m = important_scene();
+    for (lang, _) in Lang::ALL {
+        let mut widest = 0_f32;
+        for width in [MINI_MIN_W, 260., 560.] {
+            let v = View { size: (width, MINI.1), prefs: Prefs { lang, ..view().prefs }, ..view() };
+            for eta in [None,Some([0,15]),Some([15,0]),Some([1,9]),Some([88,8]),Some([1,1200]),Some([1199,15])] {
+                let j = m.joint.as_mut().unwrap();
+                let f = j.important.as_mut().unwrap();
+                f.heavy = eta.is_none().then_some(301);
+                f.urgent = eta.is_none();
+                f.home = eta;
+                f.slipped = None;
+                let p = mini(&m, &v, &*measure);
+                let mut count = 0;
+                for item in &p.scene.items {
+                    if let Kind::Text { text, x, size, weight, color, .. } = &item.kind
+                        && *color == side::ALERT
+                    {
+                        count += 1;
+                        assert_eq!(*size, 15.);
+                        let w = measure.width(text, Style::face(Font::Ui), *size, *weight);
+                        assert!(*x + w <= width - 14., "{lang:?} {text} {w}");
+                        if lang == Lang::Zh && let Some([a,b]) = eta {
+                            let exact = match (a,b) {
+                                (0,_) => format!("家要没了！{b}秒"),
+                                (_,0) => format!("偷家还剩{a}秒"),
+                                _ if a < b => format!("偷家快了{}秒", b - a),
+                                _ => format!("偷家慢了{}秒", a - b),
+                            };
+                            assert_eq!(text, &exact);
+                        }
+                        if eta.is_none() {
+                            assert_eq!(text.as_str(), crate::lang::t("要互相开始送了").as_ref());
+                            if lang == Lang::Zh {
+                                assert_eq!(text.as_str(), "要互相开始送了");
+                                assert_eq!(text.chars().count(), 7);
+                            }
+                            if width == MINI_MIN_W { println!("{lang:?} heavy {w:.1} / 192 DIP"); }
+                        }
+                        if width == MINI_MIN_W { widest = widest.max(w); }
+                    }
+                }
+                assert_eq!(count, 1, "{:?}",texts(&p));
+                if width == MINI_MIN_W && matches!(eta,None|Some([1,1200])) {
+                    for scale in [MINI_MIN_SCALE, 1., 2.] {
+                        let px = kit::offscreen::pixels(&p.scene, width, scale, false).unwrap();
+                        assert_eq!(px.width, (width*scale).round() as u32);
+                    }
+                }
+            }
+            for ours in [true,false] {
+                for level in 1..=3 {
+                    let j = m.joint.as_mut().unwrap();
+                    let p = if ours {0.61} else {0.39};
+                    j.p=Some(p);
+                    j.display_p=Some(p);
+                    j.curve=vec![(301,301000,p,p)];
+                    let f = j.important.as_mut().unwrap();
+                    f.home = None;
+                    f.slipped = Some(ours);
+                    j.volatility=Some(crate::joint::Volatility { second:300, probability:0.7,level, first_alert:false });
+                    let page=mini(&m,&v,&*measure);
+                    let s = m.joint.as_ref().unwrap().volatility.as_ref().unwrap();
+                    let word = crate::lang::t(if ours { "别浪了" } else { "对面在犯病机会来了" });
+                    let grades = [s.said(), s.short(), ["易变·中","易变·高","易变·很高"][level as usize - 1]].map(crate::lang::t);
+                    let mut spans = vec![];
+                    for item in &page.scene.items {
+                        if let Kind::Text { text, x, y, size, weight, align: Align::Left, .. } = &item.kind
+                            && (text == word.as_ref() || grades.iter().any(|g| text == g.as_ref()))
+                        {
+                            assert_eq!((*size, *weight), (11.5, 700));
+                            let end = x + measure.width(text, Style::face(Font::Ui), *size, *weight);
+                            assert!(end <= width - 14.);
+                            spans.push((text.as_str(), *x, *y, end));
+                        }
+                    }
+                    assert_eq!(spans.len(), 2, "{width} {lang:?} {:?}", texts(&page));
+                    assert_eq!(spans[1].0, word.as_ref());
+                    if lang == Lang::Tw {
+                        assert_eq!(spans[1].0, if ours { "別浪了" } else { "對面在犯病機會來了" });
+                    }
+                    assert_eq!(spans[0].2, spans[1].2);
+                    assert!(spans[0].3 < spans[1].1);
+                    if width == MINI_MIN_W && level == 3 {
+                        println!("{lang:?} {word} with grade {:.1} / 192 DIP", spans[1].3 - spans[0].1 + 12.);
+                        for scale in [MINI_MIN_SCALE, 1., 2.] {
+                            let px = kit::offscreen::pixels(&page.scene, width, scale, false).unwrap();
+                            assert_eq!(px.width, (width * scale).round() as u32);
+                        }
+                    }
+                }
+            }
+        }
+        println!("{lang:?} 220 DIP alert max {widest:.1} / 192");
     }
     crate::lang::set(Lang::Zh);
 }

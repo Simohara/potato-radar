@@ -11,6 +11,7 @@ mod deficit;
 mod flags;
 mod joint;
 mod lang;
+mod misans;
 mod news;
 mod recent;
 mod review;
@@ -18,7 +19,7 @@ mod takeover;
 mod update;
 mod view;
 
-use kit::window::{self, Config};
+use kit::window::Config;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -323,7 +324,7 @@ fn main() {
     if given.is_none() {
         std::thread::spawn(watch);
     }
-    let closed = window::run(config, |start| app::Radar::new(port, given.is_none(), start));
+    let closed = app::Radar::run(config, port, given.is_none());
     stop();
     closed.inspect_err(|e| runtime_note(format_args!("窗口打不开: {e:?}"))).expect("窗口打不开");
 }
@@ -527,3 +528,4 @@ mod tests {
         assert!(SERVER.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }
+

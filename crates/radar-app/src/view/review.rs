@@ -25,66 +25,71 @@ pub(super) fn review(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
 fn strip(pen: &mut Pen, r: &Review, top: f32) -> f32 {
     let (left, right) = pen.pane;
     let whole: f32 = r.stages.iter().map(|s| (s.to - s.from) as f32).sum();
-    let room = right - left - 6.0 * (r.stages.len().max(1) - 1) as f32;
+    let room = right - left - S2 * (r.stages.len().max(1) - 1) as f32;
+    let h = S2 + LH + LH + S2;
     let mut x = left;
     for (i, s) in r.stages.iter().enumerate() {
         let w = room * (s.to - s.from) as f32 / whole.max(1.0);
         let moved = s.p1 - s.p0;
         let tone = if moved.abs() < 0.03 { Tone::Plain } else if moved > 0.0 { Tone::Good } else { Tone::Bad };
         let (ground, ink) = inks(tone);
-        pen.fill(x, top, w, 64.0, 6.0, ground);
+        pen.fill(x, top, w, h, 6.0, ground);
         if r.decided == Some(i) {
-            pen.item(Kind::Border { rect: Rect::new(x, top, w, 64.0), radius: 6.0, color: ink, width: 1.5 });
+            pen.item(Kind::Border { rect: Rect::new(x, top, w, h), radius: 6.0, color: ink, width: 1.5 });
         }
         // a short stage has room for its name and its points only
-        let line = top + 8.0 + base(22.5, 15.0);
+        let (left, right, room) = (x + S3, x + w - S3, w - 2.0 * S3);
+        let line = top + S2 + base(LH, BODY);
         let name = review::STAGES[i.min(2)];
-        pen.text(name, x + 10.0, line, Align::Left, (15.0, 600, INK));
+        pen.text(name, left, line, Align::Left, SENTENCE);
         let lost = review::lost(s);
-        if !lost.is_empty() && w >= 20.0 + pen.width(name, (15.0, 600, INK)) + 10.0 + pen.width(&lost, (15.0, 500, MUTE)) {
-            pen.text(&lost, x + w - 10.0, line, Align::Right, (15.0, 500, MUTE));
+        if !lost.is_empty() && pen.width(name, SENTENCE) + S2 + pen.width(&lost, SMALL) <= room {
+            pen.text(&lost, right, line, Align::Right, SMALL);
         }
-        let points = review::points(moved);
-        pen.text(&points, x + 10.0, top + 29.0 + base(30.0, 24.0), Align::Left, (24.0, 600, ink));
+        let (points, big) = (review::points(moved), (TITLE, 600, ink));
+        let line = top + S2 + LH + base(LH, TITLE);
+        pen.text(&points, left, line, Align::Left, big);
         let span = review::span(s);
-        if w >= 20.0 + pen.width(&points, (24.0, 600, ink)) + 10.0 + pen.width(&span, (15.0, 500, MUTE)) {
-            pen.text(&span, x + w - 10.0, top + 34.0 + base(22.5, 15.0), Align::Right, (15.0, 500, MUTE));
+        if pen.width(&points, big) + S2 + pen.width(&span, SMALL) <= room {
+            pen.text(&span, right, line, Align::Right, SMALL);
         }
-        x += w + 6.0;
+        x += w + S2;
     }
-    top + 64.0
+    top + h
 }
 
+/// The least width of the labels' column (two characters and `S3`), and the width of that of the times.
 const LABEL: f32 = 42.0;
-const SENTENCE: Ink = (16.0, 600, INK);
-pub(super) const SMALL: Ink = (15.0, 500, MUTE);
-const FIGURE: f32 = 19.0;
+pub(super) const WHEN: f32 = 48.0;
+const SENTENCE: Ink = (BODY, 600, INK);
+pub(super) const SMALL: Ink = (TEXT, 400, MUTE);
+/// A row of one line, and of a line with the small print under it.
+const ONE: f32 = S2 + LH + S2;
+const TWO: f32 = S2 + LH + LH_NOTE + S2;
 
-/// A line of 长期画像 in `row`: what it is about, the sentence, the small print, the number. In a row of 40 the small
-/// print stands beside the sentence, in a taller one under it.
+/// A line of 长期画像 in `row`: what it is about, the sentence, the small print, the number. In a row of `ONE` the
+/// small print stands beside the sentence, in a taller one under it.
 fn line(pen: &mut Pen, l: &Line, row: Rect, label: f32) {
-    let c = row.y + row.h / 2.0 + pen.hair / 2.0;
-    let (x, right) = (row.x + 12.0, row.right() - 12.0);
-    let figure = (FIGURE, 600, inks(l.figure.1).1);
-    mid(pen, &l.figure.0, right, c, Align::Right, figure);
-    let (at, end) = (x + label, right - pen.width(&l.figure.0, figure) - 12.0);
-    if row.h <= 40.0 {
-        mid(pen, l.label, x, c, Align::Left, SMALL);
-        let w = mid_ell(pen, &l.title, at, c, end - at, SENTENCE);
-        mid_ell(pen, &l.detail, at + w + 10.0, c, end - at - w - 10.0, SMALL);
+    let line = row.y + S2 + base(LH, BODY) + pen.hair / 2.0;
+    let (x, right) = (row.x + INSET, row.right() - INSET);
+    let figure = (BODY, 400, inks(l.figure.1).1);
+    pen.text(&l.figure.0, right, line, Align::Right, figure);
+    let (at, end) = (x + label, right - pen.width(&l.figure.0, figure) - S3);
+    pen.text(l.label, x, line, Align::Left, SMALL);
+    let w = pen.ell(&l.title, at, line, end - at, Align::Left, SENTENCE);
+    if row.h <= ONE {
+        pen.ell(&l.detail, at + w + S2, line, end - at - w - S2, Align::Left, SMALL);
     } else {
-        let first = row.y + 7.0 + base(24.0, 16.0);
-        pen.text(l.label, x, first, Align::Left, SMALL);
-        pen.ell(&l.title, at, first, end - at, Align::Left, SENTENCE);
-        pen.ell(&l.detail, at, row.y + 30.0 + base(22.5, 15.0), end - at, Align::Left, SMALL);
+        pen.ell(&l.detail, at, row.y + S2 + LH + base(LH_NOTE, TEXT), end - at, Align::Left, SMALL);
     }
 }
 
-/// A row of a white card: where its text starts and ends, and its middle.
+/// A row of a white card: where its text starts and ends, its middle, and the baseline of its line.
 pub(super) struct Row {
     pub x: f32,
     pub right: f32,
     pub c: f32,
+    pub line: f32,
 }
 impl Row {
     /// `under`: another row stands above it.
@@ -92,13 +97,14 @@ impl Row {
         if under {
             pen.hairline(at.x, at.y, at.w);
         }
-        Row { x: at.x + 12.0, right: at.right() - 12.0, c: at.y + at.h / 2.0 + pen.hair / 2.0 }
+        let c = at.y + at.h / 2.0 + pen.hair / 2.0;
+        Row { x: at.x + INSET, right: at.right() - INSET, c, line: c - LH / 2.0 + base(LH, BODY) }
     }
 }
 
 /// Whether the whole of a line fits one row of a card `w` wide.
 fn fits(pen: &mut Pen, l: &Line, label: f32, w: f32) -> bool {
-    label + pen.width(&l.title, SENTENCE) + 10.0 + pen.width(&l.detail, SMALL) + 12.0 + pen.width(&l.figure.0, (FIGURE, 600, INK)) <= w - 24.0
+    label + pen.width(&l.title, SENTENCE) + S2 + pen.width(&l.detail, SMALL) + S3 + pen.width(&l.figure.0, (BODY, 400, INK)) <= w - 2.0 * INSET
 }
 
 /// 赛后复盘: the stages as a strip, then a line each for what else the data supports; the small print under the sentence
@@ -112,11 +118,11 @@ pub(super) fn analysis(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
     let mut at = top;
     if !r.stages.is_empty() {
-        at = strip(pen, r, top) + if lines.is_empty() { 0.0 } else { 8.0 };
+        at = strip(pen, r, top) + if lines.is_empty() { 0.0 } else { S2 };
     }
-    let label = lines.iter().map(|l| pen.width(l.label, SMALL) + 10.0).fold(LABEL, f32::max);
-    let heights: Vec<f32> = lines.iter().map(|l| if l.detail.is_empty() || fits(pen, l, label, w) { 38.0 } else { 56.0 }).collect();
-    pen.fill(left, at, w, heights.iter().sum(), 8.0, WHITE);
+    let label = lines.iter().map(|l| pen.width(l.label, SMALL) + S3).fold(LABEL, f32::max);
+    let heights: Vec<f32> = lines.iter().map(|l| if l.detail.is_empty() || fits(pen, l, label, w) { ONE } else { TWO }).collect();
+    pen.fill(left, at, w, heights.iter().sum(), RADIUS, WHITE);
     for (i, (l, h)) in lines.iter().zip(heights).enumerate() {
         if i > 0 {
             pen.hairline(left, at, w);
@@ -124,7 +130,7 @@ pub(super) fn analysis(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
         line(pen, l, Rect::new(left, at, w, h), label);
         at += h;
     }
-    pen.tip(Rect::new(left, y + 14.0, w, at - y - 14.0), "review");
+    pen.tip(Rect::new(left, y + S4, w, at - y - S4), "review");
     at
 }
 
@@ -132,9 +138,9 @@ pub(super) fn analysis(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
 fn rows(pen: &mut Pen, lines: &[Line], mut at: f32) -> f32 {
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
     // the labels' column as wide as the widest of them: "Normal", "時間帯" are wider than "平时"
-    let label = lines.iter().map(|l| pen.width(l.label, SMALL) + 10.0).fold(LABEL, f32::max);
+    let label = lines.iter().map(|l| pen.width(l.label, SMALL) + S3).fold(LABEL, f32::max);
     // every line in one row when all of them fit so, else every line in two
-    let h = if lines.iter().all(|l| fits(pen, l, label, w)) { 40.0 } else { 56.0 };
+    let h = if lines.iter().all(|l| fits(pen, l, label, w)) { ONE } else { TWO };
     for (i, l) in lines.iter().enumerate() {
         if i > 0 {
             pen.hairline(left, at, w);
@@ -152,11 +158,11 @@ pub(super) fn portrait(pen: &mut Pen, a: &crate::recent::Answer, v: &View, y: f3
     if lines.is_empty() {
         return y;
     }
-    let top = pen.heading(y, review::PORTRAIT, review::PORTRAIT_OF);
+    let top = pen.heading(y, review::PORTRAIT, "");
     let card = pen.card(top);
     let at = rows(pen, &lines, top);
     pen.grow(card, at - top);
-    pen.tip(Rect::new(pen.pane.0, y + 14.0, pen.pane.1 - pen.pane.0, at - y - 14.0), "portrait");
+    pen.tip(Rect::new(pen.pane.0, y + S4, pen.pane.1 - pen.pane.0, at - y - S4), "portrait");
     at
 }
 
@@ -180,28 +186,27 @@ pub(super) fn fit_ell(pen: &mut Pen, text: &str, x: f32, y: f32, room: f32, ink:
 /// A word on a tint of its side's colour, from `x`, centred on `c`. Returns its width.
 pub(super) fn side_tag(pen: &mut Pen, label: &str, ally: bool, x: f32, c: f32) -> f32 {
     let (ground, ink) = inks(if ally { Tone::Good } else { Tone::Bad });
-    let w = pen.width(label, (15.0, 600, ink)) + 12.0;
-    pen.fill(x, c - 11.5, w, 23.0, 4.0, ground);
-    pen.text(label, x + 6.0, c - 11.5 + base(23.0, 15.0), Align::Left, (15.0, 600, ink));
+    let w = pen.width(label, (NOTE, 600, ink)) + 12.0;
+    pen.fill(x, c - 10.0, w, 20.0, 4.0, ground);
+    pen.text(label, x + 6.0, c - 10.0 + base(20.0, NOTE), Align::Left, (NOTE, 600, ink));
     w
 }
 
 /// A line of 精彩瞬间 or 军团战 in `row`: when, the tag in the colour of its side, the ship, who and what, the number.
 #[allow(clippy::too_many_arguments)]
 fn told(pen: &mut Pen, b: &Battle, row: Rect, when: &str, (label, ally): (&str, bool), account: Option<i64>, what: &str, (figure, color): (&str, Color)) {
-    let c = row.y + row.h / 2.0 + pen.hair / 2.0;
-    let (mut x, right) = (row.x + 12.0, row.right() - 12.0);
-    mid(pen, when, x, c, Align::Left, SMALL);
-    x += 44.0;
-    x += side_tag(pen, label, ally, x, c) + 10.0;
-    let ink = (FIGURE, 600, color);
-    mid(pen, figure, right, c, Align::Right, ink);
-    let end = right - pen.width(figure, ink) - 12.0;
+    let Row { mut x, right, c, line } = Row::new(pen, row, false);
+    pen.text(when, x, line, Align::Left, SMALL);
+    x += WHEN;
+    x += side_tag(pen, label, ally, x, c) + S2;
+    let ink = (BODY, 400, color);
+    pen.text(figure, right, line, Align::Right, ink);
+    let end = right - pen.width(figure, ink) - S3;
     let p = account.and_then(|a| b.player(a));
-    let w = p.map_or(0.0, |p| mid_ell(pen, p.ship_name(pen.zh), x, c, end - x, (17.0, 600, INK)) + 8.0);
+    let w = p.map_or(0.0, |p| pen.ell(p.ship_name(pen.zh), x, line, end - x, Align::Left, SENTENCE) + S2);
     let what_t = crate::lang::t(what);
     let small = if let Some(p) = p { format!("{} · {what_t}", p.short_name()) } else { what_t.into_owned() };
-    fit_ell(pen, &small, x + w, c - SMALL.0 * 0.75 + base(SMALL.0 * 1.5, SMALL.0), end - x - w, SMALL);
+    fit_ell(pen, &small, x + w, line, end - x - w, SMALL);
 }
 
 fn clan(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
@@ -209,10 +214,10 @@ fn clan(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
     if lines.is_empty() {
         return y;
     }
-    let top = pen.heading(y, review::CLAN, review::CLAN_OF);
+    let top = pen.heading(y, review::CLAN, "");
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
     let h = 44.0 * lines.len() as f32;
-    pen.fill(left, top, w, h, 8.0, WHITE);
+    pen.fill(left, top, w, h, RADIUS, WHITE);
     for (i, (who, m)) in lines.into_iter().enumerate() {
         let Some((label, what, figure)) = m.says() else { continue };
         let row = Rect::new(left, top + 44.0 * i as f32, w, 44.0);
@@ -223,7 +228,7 @@ fn clan(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
         let (figure, color) = who.moved(m).map_or((figure, INK), |(points, tone)| (points, inks(tone).1));
         told(pen, b, row, &m.when(), (label, who.own), Some(who.account), &what, (&figure, color));
     }
-    pen.tip(Rect::new(left, y + 14.0, w, top + h - y - 14.0), "clan_marks");
+    pen.tip(Rect::new(left, y + S4, w, top + h - y - S4), "clan_marks");
     top + h
 }
 
@@ -237,7 +242,7 @@ pub(super) fn moments(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
     let top = pen.heading(y, review::MOMENTS, "");
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
     let h = 44.0 * told.len() as f32;
-    pen.fill(left, top, w, h, 8.0, WHITE);
+    pen.fill(left, top, w, h, RADIUS, WHITE);
     for (i, m) in told.into_iter().enumerate() {
         let row = Rect::new(left, top + 44.0 * i as f32, w, 44.0);
         if i > 0 {
@@ -245,27 +250,28 @@ pub(super) fn moments(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
         }
         moment(pen, m, b, row);
     }
-    pen.tip(Rect::new(left, y + 14.0, w, top + h - y - 14.0), "moments");
+    pen.tip(Rect::new(left, y + S4, w, top + h - y - S4), "moments");
     top + h
 }
 
 /// One of 超常发挥 or 战犯 in `cell`: the ship and how many times his due, then whose he is, who, and his numbers.
 fn stood(pen: &mut Pen, s: &Stood, b: &Battle, cell: Rect) {
     let Some(p) = b.player(s.account) else { return };
-    let (x, right) = (cell.x + 12.0, cell.right() - 12.0);
+    let (x, right) = (cell.x + INSET, cell.right() - INSET);
     let times = s.times();
-    let w = (pen.width(&times, (15.0, 600, WHITE)) + 12.0).max(52.0);
-    let at = Rect::new(right - w, cell.y + 7.0, w, 22.5);
-    roster::pill(pen, &times, s.band, false, at, at.y + base(22.5, 15.0));
-    pen.ell(p.ship_name(pen.zh), x, cell.y + 6.0 + base(24.0, 16.0), at.x - 8.0 - x, Align::Left, (16.0, 600, INK));
-    let line = cell.y + 30.0 + base(22.5, 15.0);
+    let w = (pen.width(&times, (TEXT, 600, WHITE)) + 12.0).max(52.0);
+    let first = cell.y + S2 + base(LH, BODY);
+    let at = Rect::new(right - w, cell.y + S2 + (LH - 22.5) / 2.0, w, 22.5);
+    roster::pill(pen, &times, s.band, false, at, first);
+    pen.ell(p.ship_name(pen.zh), x, first, at.x - S2 - x, Align::Left, SENTENCE);
+    let line = cell.y + S2 + LH + base(LH_NOTE, TEXT);
     let (word, color) = if s.ally { ("我方", US) } else { ("敌方", THEM) };
-    pen.text(word, x, line, Align::Left, (15.0, 600, color));
+    pen.text(word, x, line, Align::Left, (TEXT, 400, color));
     // the numbers whole, the name as far as there is room left
     let figures = s.figures();
     pen.text(&figures, right, line, Align::Right, SMALL);
-    let after = x + pen.width(word, (15.0, 600, color)) + 6.0;
-    fit_ell(pen, &p.short_name(), after, line, right - pen.width(&figures, SMALL) - 10.0 - after, SMALL);
+    let after = x + pen.width(word, (TEXT, 400, color)) + S2;
+    fit_ell(pen, &p.short_name(), after, line, right - pen.width(&figures, SMALL) - S2 - after, SMALL);
 }
 
 /// 超常发挥 and 战犯 face to face: who carried and who is to blame, of both sides.
@@ -276,27 +282,26 @@ pub(super) fn people(pen: &mut Pen, r: &Review, b: &Battle, y: f32) -> f32 {
     }
     let (left, right) = pen.pane;
     let half = (right - left) / 2.0;
-    let top = y + 14.0;
-    let line = top + base(25.5, 17.0);
-    pen.text(review::BEST, left + 2.0, line, Align::Left, (17.0, 600, INK));
-    pen.text(review::BLAMED, left + half + 2.0, line, Align::Left, (17.0, 600, INK));
-    if pen.width(review::BLAMED, (17.0, 600, INK)) + pen.width(review::FIGURES, SMALL) + 28.0 <= half {
-        pen.text(review::FIGURES, right - 16.0, line, Align::Right, (15.0, 400, MUTE));
+    let (line, title) = (heading_line(y), (HEAD, 600, INK));
+    pen.text(review::BEST, left + INSET, line, Align::Left, title);
+    pen.text(review::BLAMED, left + half + INSET, line, Align::Left, title);
+    if pen.width(review::BLAMED, title) + S3 + pen.width(review::FIGURES, SMALL) <= half - 2.0 * INSET {
+        pen.text(review::FIGURES, right - INSET, line, Align::Right, SMALL);
     }
-    let top = top + 25.5 + 6.0;
+    let top = y + S4 + LH + S2;
     let rows = r.best.len().max(r.blamed.len()).max(1) as f32;
-    let h = 56.0 * rows;
-    pen.fill(left, top, right - left, h, 8.0, WHITE);
-    pen.fill(left + half, top + 8.0, pen.hair, h - 16.0, 0.0, LINE);
+    let h = TWO * rows;
+    pen.fill(left, top, right - left, h, RADIUS, WHITE);
+    pen.fill(left + half, top + S2, pen.hair, h - 2.0 * S2, 0.0, LINE);
     for (k, (list, tip)) in [(&r.best, "best"), (&r.blamed, "blamed")].into_iter().enumerate() {
         let x = left + half * k as f32;
         for (i, s) in list.iter().enumerate() {
-            stood(pen, s, b, Rect::new(x, top + 56.0 * i as f32, half, 56.0));
+            stood(pen, s, b, Rect::new(x, top + TWO * i as f32, half, TWO));
         }
         if list.is_empty() {
-            pen.text(review::NONE, x + 12.0, top + 16.0 + base(24.0, 16.0), Align::Left, (16.0, 400, MUTE));
+            pen.text(review::NONE, x + INSET, top + (TWO - LH) / 2.0 + base(LH, TEXT), Align::Left, SMALL);
         }
-        pen.tip(Rect::new(x, y + 14.0, half, top + h - y - 14.0), tip);
+        pen.tip(Rect::new(x, y + S4, half, top + h - y - S4), tip);
     }
     top + h
 }

@@ -1,6 +1,6 @@
 [package]
 name = "radar-app"
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 
 [features]
@@ -22,7 +22,7 @@ reqwest.workspace = true
 tokio.workspace = true
 ring = "0.17"
 # the user's own Win32 + Direct2D toolkit
-kit = { git = "https://github.com/Simohara/windows-widget-kit", rev = "a948e911b989deeaccf383a8c36616d1e30c3382" }
+kit = { git = "https://github.com/Simohara/windows-widget-kit", rev = "3d74986791183e70f8bf8e8f3062c1a651522f09" }
 
 [dev-dependencies]
 radar-core = { path = "../radar-core", features = ["test-util"] }

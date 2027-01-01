@@ -5,6 +5,12 @@ pub enum Error {
     Internal,
 }
 
+pub struct DualSession(());
+impl DualSession {
+    pub fn open(_data: &[u8]) -> Option<Self> { None }
+    pub fn push<'a>(&mut self, _data: &[u8], _buf: &'a mut [u8]) -> Option<&'a [u8]> { None }
+}
+
 pub struct Session(());
 
 impl Session {

@@ -15,6 +15,9 @@ mod verdicts;
 use crate::battle::{int, lean, map_name, mmss, pct};
 pub use radar_core::recent::{BlameSpared, TierRole, TierRoom};
 use serde::Deserialize;
+
+pub const DEFAULT_DAYS: u16 = radar_core::recent::summary::DAYS as u16;
+pub const MAX_DAYS: u16 = radar_core::recent::summary::MAX_DAYS as u16;
 use std::collections::{BTreeMap, HashMap};
 pub use format::*;
 pub use levels::*;
@@ -81,6 +84,8 @@ impl BattleMode {
 #[derive(Deserialize, Clone, Default, Debug)]
 #[serde(default)]
 pub struct Answer {
+    /// Only sent for an explicitly requested, non-default statistics window.
+    pub stats_days: Option<u16>,
     pub history_revision: u64,
     pub profile: Option<radar_core::recent::profile::Profile>,
     pub summary: Summary,
@@ -106,6 +111,10 @@ pub struct Answer {
 }
 
 impl Answer {
+    pub fn window_days(&self) -> u16 {
+        self.stats_days.filter(|n| (1..=MAX_DAYS).contains(n)).unwrap_or(DEFAULT_DAYS)
+    }
+
     /// Summary for `mode` (`"pvp"`, `"ranked"`, `"clan"`). Older backends omit `summaries`,
     /// so `"pvp"` falls back to `self.summary`. Prefer `self.summary` when populated for `"pvp"`
     /// (the contract guarantees `summaries["pvp"] == summary`, and existing tests mutate `answer.summary`).
@@ -152,6 +161,13 @@ pub struct Summary {
     /// `2026-12-11` -> its card, oldest first.
     pub days: BTreeMap<String, Card>,
     pub verdicts: BTreeMap<String, String>,
+}
+
+impl Summary {
+    /// A missing key is the legacy week. An explicitly empty selection stays empty.
+    pub fn window(&self) -> Option<&Card> {
+        self.periods.get("selected").or_else(|| self.periods.get("7d"))?.as_ref()
+    }
 }
 
 /// Averages of a set of battles. `win`, `survive` and `hit` are percent; `dr` and `fr` are ratios to the ship's average.
@@ -311,10 +327,12 @@ pub fn room_label(r: TierRoom) -> String {
     if r.my == 0 || r.top == 0 || r.min == 0 {
         return String::new();
     }
+    // a room of superships is said in words, not by their ★ (user, 2026-12-30: "★这个叫超战")
+    let supers = r.is_supership_room();
     if r.top == r.min {
-        return format!("全 {} 房", tier(r.top));
+        return if supers { "全超战房".into() } else { format!("全 {} 房", tier(r.top)) };
     }
-    let span = format!("{}–{} 房", tier(r.min), tier(r.top));
+    let span = if supers { format!("{}–超战房", tier(r.min)) } else { format!("{}–{} 房", tier(r.min), tier(r.top)) };
     let role = match r.role() {
         TierRole::Pulled => " · 拉壮丁",
         TierRole::BigBottom => " · 大壮丁",

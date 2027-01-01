@@ -73,6 +73,27 @@ fn sane(v: Option<f64>) -> Option<f64> {
 }
 
 impl JointDisplay {
+    /// The decoder orders seats within each team. The UI independently sorts ships.
+    pub(crate) fn same_seats(&self, b: &Battle) -> bool {
+        if (!self.lib_id.is_empty() && self.lib_id != radar_cli::LIVE_LIBRARY)
+            || b.allies.players.len() != 12 || b.enemies.players.len() != 12 || self.seats.len() != 24
+            || b.everyone().filter(|p| p.is_self).count() != 1 {
+            return false;
+        }
+        let bound = self.story_seats.as_deref();
+        if bound.is_some_and(|ids| ids != self.seats) { return false; }
+        self.seats.iter().enumerate().all(|(i, id)| {
+            let team = if i < 12 { &b.allies } else { &b.enemies };
+            let matches = |p: &Player| p.account_id.as_deref().and_then(|s| s.parse().ok()) == Some(*id);
+            *id > 0 && !self.seats[..i].contains(id) && if bound.is_some() {
+                team.players.iter().any(matches)
+            } else {
+                // An older sender cannot attest a different permutation.
+                matches(&team.players[i % 12])
+            }
+        })
+    }
+
     /// Whether it is of `b`, seen by the same player. A backend that does not say is believed.
     fn is_of(&self, b: &Battle) -> bool {
         let same = |said: Option<String>, ours: Option<String>| said.is_none() || ours.is_none() || said == ours;
@@ -94,14 +115,44 @@ impl Model {
             let kept = self.joint.as_ref().filter(|old| old.active).and_then(|old| old.volatility);
             j.volatility = kept.filter(|v| j.newest().is_none_or(|now| now >= v.second));
         }
+        if let Some(old) = self.joint.as_ref()
+            && old.battle == j.battle && old.viewer == j.viewer
+            && (old.newest() > j.newest() || old.rev > j.rev || old.important.zip(j.important).is_some_and(|(a,b)| a.seq > b.seq))
+        {
+            j.important = None;
+        }
         self.joint = Some(j);
         true
     }
 
+    /// Never infer an alert from a story, the win estimate or the sink list.
+    pub(crate) fn important(&self) -> Option<radar_cli::important::Important> {
+        let j = self.shown_joint()?;
+        let b = self.battle.as_ref()?;
+        let frame = self.frame.as_ref()?;
+        let mut f = j.important?;
+        let &(second, arrival, raw, shown) = j.curve.last()?;
+        if self.ended || self.stalled || frame.stage != Some(0) || b.mode != "pvp"
+            || j.battle.as_ref()? != &b.id()? || j.viewer? != b.viewer()?.parse::<i64>().ok()?
+            || j.lib_id != radar_cli::LIVE_LIBRARY || !j.same_seats(b) || f.version != 1 || f.seq == 0
+            || (second, arrival) != (f.second, f.arrival) || frame.sec? != f64::from(second)
+            || !self.clock.is_finite() || ((self.clock * 1000.).round() - f64::from(arrival)).abs() > 1.
+            || j.display_p != Some(shown) || j.p != Some(raw)
+        {
+            return None;
+        }
+        f.heavy = f.heavy.filter(|t| (301..=302).contains(t) && (*t..480).contains(&second));
+        f.urgent &= f.heavy.is_some_and(|t| second - t < 5);
+        f.home = f.home.filter(|&[a, b]| a != b && a.max(b) <= 1200
+            && [a,b].iter().any(|t| (1..=15).contains(t)));
+        f.slipped = f.slipped.filter(|&ours| !f.urgent && f.home.is_none()
+            && if ours { shown > 0.5 && raw > 0.5 } else { shown < 0.5 && raw < 0.5 });
+        Some(f)
+    }
+
     /// Player details may be opened after sorting the roster. Match the whole identity,
-    /// including the side. The last verified cumulative score and the opening estimate
-    /// survive a connection gap. Only the active engagement needs fresh observations.
-    pub fn combat_entry(&self, b: &Battle, p: &Player) -> Option<(&radar_cli::combat::Player, Option<f64>, bool)> {
+    /// including the side. The last verified cumulative score survives a connection gap.
+    pub fn combat_entry(&self, b: &Battle, p: &Player) -> Option<&radar_cli::combat::Player> {
         let j = self.shown_joint()?;
         let snapshot = j.combat.as_ref()?;
         if b.mode != "pvp" || b.allies.players.len() != 12 || b.enemies.players.len() != 12
@@ -111,21 +162,18 @@ impl Model {
         {
             return None;
         }
-        let fresh = if self.ended {
-            false
-        } else {
+        if !self.ended {
             let age = self.frame.as_ref()?.sec? - f64::from(snapshot.second);
             if !age.is_finite() || age < 0.0 {
                 return None;
             }
-            !self.stalled && age <= 5.0
-        };
+        }
         let account = p.account_id.as_deref()?.parse::<u64>().ok()?;
         let ship = p.ship.id.parse::<u64>().ok()?;
-        let (i, row) = snapshot.players.iter().enumerate().find(|(_, r)| r.account == account && r.ship == ship)?;
+        let row = snapshot.players.iter().find(|r| r.account == account && r.ship == ship)?;
         let team = if row.ally { &b.allies } else { &b.enemies };
         team.players.iter().any(|member| member.account_id == p.account_id && member.ship.id == p.ship.id)
-            .then(|| (row, snapshot.opening.as_ref().and_then(|v| v[i]), fresh))
+            .then_some(row)
     }
 
     /// The first prediction may precede the live curve. Its identity is still mandatory.

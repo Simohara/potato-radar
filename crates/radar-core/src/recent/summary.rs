@@ -13,6 +13,8 @@ pub const DAY_STARTS_H: u32 = 6;
 pub const PERIODS: [(&str, i64); 3] = [("today", 1), ("3d", 3), ("7d", 7)];
 /// Days with a card of their own.
 pub const DAYS: i64 = 7;
+/// Upper bound for the optional statistics window requested by the desktop app.
+pub const MAX_DAYS: i64 = 365;
 
 #[derive(Debug, Serialize)]
 pub struct Summary {
@@ -383,6 +385,12 @@ pub fn brief(b: &Row, v: &'static str, expected: &ExpectedMap) -> Brief {
 
 /// The recent-battles page of one mode (`"pvp"`, `"ranked"`, `"clan"`) as of `now` (`2026-12-12T04:30:00`, local time).
 pub fn summary_of(rows: &[Row], now: &str, expected: &ExpectedMap, mode: &str) -> Summary {
+    summary_for_days(rows, now, expected, mode, DAYS)
+}
+
+/// Keep the standard period cards and the complete verdict index for history. A custom
+/// window adds one aggregate and limits the daily cards to those same game days.
+pub fn summary_for_days(rows: &[Row], now: &str, expected: &ExpectedMap, mode: &str, days: i64) -> Summary {
     let mut picked: Vec<&Row> = rows.iter().filter(|b| b.mode == mode).collect();
     picked.sort_by(|a, b| a.start.cmp(&b.start));
     let verdicts: BTreeMap<String, &'static str> = picked
@@ -391,9 +399,16 @@ pub fn summary_of(rows: &[Row], now: &str, expected: &ExpectedMap, mode: &str) -
         .collect();
     let today = day_of(now);
     let within = |n: i64| -> Vec<&Row> { picked.iter().copied().filter(|b| today - day_of(&b.start) < n).collect() };
-    let periods = PERIODS.iter().map(|&(k, n)| (k, card(&within(n), expected, &verdicts, mode))).collect();
+    let mut periods: BTreeMap<_, _> = PERIODS.iter().map(|&(k, n)| (k, card(&within(n), expected, &verdicts, mode))).collect();
+    let selected = if days != DAYS && (1..=MAX_DAYS).contains(&days) {
+        let rows: Vec<_> = picked.iter().copied().filter(|b| (0..days).contains(&(today - day_of(&b.start)))).collect();
+        periods.insert("selected", card(&rows, expected, &verdicts, mode));
+        rows
+    } else {
+        within(DAYS)
+    };
     let mut by_day: BTreeMap<i64, Vec<&Row>> = BTreeMap::new();
-    for b in within(DAYS) {
+    for b in selected {
         by_day.entry(day_of(&b.start)).or_default().push(b);
     }
     let days = by_day.into_iter().filter_map(|(d, rs)| Some((civil(d), card(&rs, expected, &verdicts, mode)?))).collect();
@@ -421,6 +436,38 @@ mod tests {
         assert_eq!(d("2027-01-01T06:00:00"), "2027-01-01");
         assert_eq!(day_of("1970-01-01T06:00:00"), 0);
         assert_eq!(day_of("2028-03-01T06:00:00") - day_of("2028-02-28T06:00:00"), 2);
+    }
+
+    #[test]
+    fn selected_days_follow_the_six_am_boundary_and_include_only_the_selected_battles() {
+        let input: Value = serde_json::from_str(include_str!("../../tests/fixtures/recent_rows.json")).unwrap();
+        let base: Row = serde_json::from_value(input["rows"][0].clone()).unwrap();
+        let battle = |start: &str, damage: f64, win: bool, div: u8| Row {
+            id: start.replace(['-', ':'], "").replace('T', "_"),
+            start: start.into(), mode: "pvp".into(), damage, win, draw: false, div, ..base.clone()
+        };
+        let rows = [
+            battle("2028-02-17T05:59:59", 1., false, 1),   // one second too early
+            battle("2028-02-17T06:00:00", 30_000., true, 1),
+            battle("2028-03-01T05:59:59", 60_000., false, 2),
+            battle("2028-03-01T06:00:00", 90_000., true, 3), // next game day
+        ];
+        let window = |now, days| summary_for_days(&rows, now, &ExpectedMap::default(), "pvp", days);
+        let before = window("2028-03-01T05:59:59", 13);
+        assert_eq!(before.days.keys().map(String::as_str).collect::<Vec<_>>(), ["2028-02-17", "2028-02-29"]);
+        let period = before.periods["selected"].as_ref().unwrap();
+        assert_eq!((period.total.battles, period.total.wins, period.total.damage), (2, 1, 45_000.));
+        assert_eq!(period.ships[0].group.battles, 2);
+        assert_eq!(period.div["1"].battles, 1);
+        assert_eq!(period.div["2"].battles, 1);
+        assert_eq!(period.rows.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["20280217_060000", "20280301_055959"]);
+        assert_eq!(before.verdicts.len(), 4);
+        let after = window("2028-03-01T06:00:00", 13);
+        assert_eq!(after.days.keys().map(String::as_str).collect::<Vec<_>>(), ["2028-02-29", "2028-03-01"]);
+        assert_eq!(after.periods["selected"].as_ref().unwrap().total.damage, 75_000.);
+        let empty = window("2028-03-02T06:00:00", 1);
+        assert!(empty.days.is_empty() && empty.periods["selected"].is_none());
+        assert_eq!(empty.periods["7d"].as_ref().unwrap().total.battles, 2);
     }
 
     #[test]

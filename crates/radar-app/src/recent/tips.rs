@@ -113,6 +113,13 @@ pub fn daily_win_tip(day: &str, c: &Card) -> String {
     let wo = c.lean.map_or(String::new(), |l| format!("，分房波动 {}，整体优劣 {}", spread_text(&l), net_text(&l)));
     format!("{}：{} 场，胜率 {}{wo}。点开看这天", day_name(day), c.total.battles, p2(Some(c.total.win)))
 }
+/// A week's or a month's rooms, after its dates and win rate. Says how many battles they rest on: draws and battles
+/// the app did not log are left out.
+pub fn period_lean_tip(l: &Lean) -> String {
+    crate::lang::fmt("。{} 局有分房记录：分房波动 {}，整体优劣 {}（制裁 {} / 躺赢 {}），按分房该赢 {} 局，实际赢了 {} 局", &[
+        &l.n.to_string(), &spread_text(l), &net_text(l), &format!("{:.1}", l.punish), &format!("{:.1}", l.carry), &format!("{:.1}", l.expected), &l.wins.to_string(),
+    ])
+}
 /// `12-13 分房波动 50%，整体优劣 −16%（制裁 16.6 / 躺赢 8.5），按分房该赢 4.3 局，实际赢了 6 局`.
 pub fn daily_lean_tip(day: &str, l: &Lean) -> String {
     let (d, s, n) = (day.get(5..).unwrap_or(day), spread_text(l), net_text(l));

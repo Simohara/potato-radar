@@ -1,13 +1,53 @@
 //! D: graphite controls and roster, with a separate palette for the battle summary.
+use super::DarkStyle;
 use kit::scene::{Color, Item, Kind, Look};
 
-pub(super) const CANVAS: Color = Color::hex(0x101419, 1.0);
+// The two neutral surfaces share the original score, badge and text palettes.
+struct Surfaces {
+    canvas: u32,
+    card: u32,
+    hover: u32,
+    expanded: u32,
+    selected: u32,
+    divider: u32,
+    rule: u32,
+    muted: u32,
+    sunk: u32,
+}
+
+fn surfaces(style: DarkStyle) -> Option<&'static Surfaces> {
+    match style {
+        DarkStyle::Original => None,
+        DarkStyle::Graphite => Some(&Surfaces {
+            canvas: 0x161616, card: 0x232323, hover: 0x303030, expanded: 0x383838,
+            selected: 0x424242, divider: 0x626262, rule: 0x3c3c3c, muted: 0xb3bec7, sunk: 0xaab2ba,
+        }),
+        DarkStyle::Fog => Some(&Surfaces {
+            canvas: 0x252525, card: 0x323232, hover: 0x3d3d3d, expanded: 0x434343,
+            selected: 0x4b4b4b, divider: 0x707070, rule: 0x4c4c4c, muted: 0xbbc3cb, sunk: 0xb4bdc5,
+        }),
+    }
+}
+
+pub(super) fn canvas(style: DarkStyle) -> Color {
+    Color::hex(surfaces(style).map_or(0x101419, |s| s.canvas), 1.0)
+}
+
+// Distinguish states that share a fill in the original palette.
+pub(super) const EXPANDED: Color = Color::hex(0xe9ebee, 1.0);
+pub(super) const SELECTED: Color = Color::hex(0xd9dee5, 1.0);
+pub(super) const ACTIVE_THUMB: Color = Color::hex(0xadb4bc, 1.0);
+
 pub(super) const SIDE_TEXT: Color = Color::hex(0xe3f3ff, 1.0);
 
 /// Background and accent of the left column or the compact top bar.
-pub(super) fn battle(side: super::Side) -> (Color, Color) {
+pub(super) fn battle(side: super::Side, style: DarkStyle) -> (Color, Color) {
     use super::Side;
+    let vivid = style != DarkStyle::Original;
     let (bg, accent) = match side {
+        Side::Ally if vivid => (0x0c492a, 0x58e7c0),
+        Side::Even if vivid => (0x303030, 0xe3e6e9),
+        Side::Enemy if vivid => (0x7a1b26, 0xff99ab),
         Side::Ally => (0x083938, 0x58e7c0),
         Side::Even => (0x102d49, 0xa2dfff),
         Side::Enemy => (0x482036, 0xff99ab),
@@ -75,9 +115,30 @@ fn accent(rgb: u32, c: Color) -> Option<usize> {
     })
 }
 
-fn paint(c: Color, role: Role) -> Color {
+fn paint(c: Color, role: Role, palette: Option<&Surfaces>) -> Color {
     let byte = |v: f32| (v * 255.0).round() as u32;
     let rgb = byte(c.r) << 16 | byte(c.g) << 8 | byte(c.b);
+    if let Some(s) = palette {
+        let opaque = Color { a: 1.0, ..c };
+        let tone = match (role, rgb) {
+            (Role::Ink, _) if super::recent::LEVEL_COLORS.contains(&rgb) || super::roster::rating_ink(rgb) => return c,
+            (Role::Ink, 0x6b747d) => Some(s.muted),
+            (Role::Ink, 0x9aa2ab) => Some(s.sunk),
+            (Role::Surface, 0x14171b | 0xf6f7f8) => Some(s.canvas),
+            (Role::Surface, 0xffffff) if c.a >= 0.5 => Some(s.card),
+            (Role::Surface, 0xf0f2f4 | 0xeceef0) => Some(s.hover),
+            (Role::Surface, _) if opaque == EXPANDED => Some(s.expanded),
+            (Role::Surface, _) if opaque == SELECTED => Some(s.selected),
+            (Role::Stroke, 0xe3e6ea) => Some(s.divider),
+            (Role::Stroke, 0xe8ebee | 0xf0f2f4) => Some(s.rule),
+            (Role::Stroke, 0xc9ced4) => Some(0x898989),
+            (Role::Stroke, _) if opaque == ACTIVE_THUMB => Some(0xbebebe),
+            _ => None,
+        };
+        if let Some(value) = tone {
+            return Color::hex(value, c.a);
+        }
+    }
     // The opaque contribution and translucent name share a light swatch. Give the name its own hue on graphite.
     let band = |impact, player| if c.a < 1.0 { player } else { impact };
     let out = match (role, rgb) {
@@ -92,8 +153,6 @@ fn paint(c: Color, role: Role) -> Color {
         (Role::Ink, 0x4c3700) => 0xffe69a,
         (Role::Surface, 0xc9d2dd) => band(0x39485c, 0x454b54),
         (Role::Ink, 0x303f50) => 0xe3eaf5,
-        (Role::Surface, 0x9bdb72) => band(0x2b5235, 0x21613a),
-        (Role::Ink, 0x103f08) => 0xc4f59e,
         (Role::Surface, 0x65d1e9) => band(0x0a5064, 0x006179),
         (Role::Ink, 0x003e4c) => 0x9fecff,
         (Role::Surface, 0xce9cf9) => band(0x603874, 0x783394),
@@ -133,24 +192,54 @@ fn paint(c: Color, role: Role) -> Color {
     Color::hex(out, c.a)
 }
 
-pub(super) fn apply<L: Look>(items: &mut [Item<L>]) {
+// The daily legend and its marks must agree even when a bar is thin enough to
+// be classified as a stroke. The same oranges and cyans elsewhere are PR tiers.
+fn daily<L: Look>(kind: &mut Kind<L>) -> bool {
+    use super::{DEAD, recent};
+    let is = |c: &Color, solid| Color { a: 1.0, ..*c } == solid;
+    let (color, tone) = match kind {
+        Kind::Line { color, dash: Some(_), .. } if is(color, DEAD) => (color, 0x787878),
+        Kind::Line { color, .. } | Kind::Fill { color, .. } if is(color, super::parts::SAY) => (color, 0xeeeeee),
+        Kind::Line { color, .. } | Kind::Border { color, .. } if is(color, DEAD) => (color, 0x9da6af),
+        Kind::Fill { color, .. } if is(color, Color::hex(recent::HEAD_WIND, 1.0)) => (color, 0xd58a50),
+        Kind::Fill { color, .. } if is(color, Color::hex(recent::TAIL_WIND, 1.0)) => (color, 0x42b5c7),
+        _ => return false,
+    };
+    *color = Color::hex(tone, color.a);
+    true
+}
+
+/// In the number of an item's id: it keeps its light colours (`Pen::rating_from`).
+pub(super) const LIT: usize = 1 << 31;
+
+pub(super) fn apply(items: &mut [Item<super::Style>], style: DarkStyle) {
+    let palette = surfaces(style);
     for item in items {
-        match &mut item.kind {
-            Kind::Text { color, .. } | Kind::Styled { color, .. } | Kind::Icon { color, .. } => {
-                *color = paint(*color, Role::Ink);
-            }
-            Kind::Fill { color, rect, .. } => {
-                *color = paint(*color, if rect.w.min(rect.h) <= 6.0 { Role::Stroke } else { Role::Surface });
-            }
-            Kind::Line { color, .. } | Kind::Border { color, .. } => *color = paint(*color, Role::Stroke),
-            _ => {}
+        if item.id.1 & LIT != 0 {
+            continue;
         }
+        if palette.is_some() && item.id.0 == "daily-plot" && daily(&mut item.kind) {
+            continue;
+        }
+        let (color, role) = match &mut item.kind {
+            Kind::Text { color, .. } | Kind::Styled { color, .. } | Kind::Icon { color, .. } => (color, Role::Ink),
+            Kind::Fill { color, rect, .. } => {
+                (color, if rect.w.min(rect.h) <= 6.0 { Role::Stroke } else { Role::Surface })
+            }
+            Kind::Line { color, .. } | Kind::Border { color, .. } => (color, Role::Stroke),
+            _ => continue,
+        };
+        *color = paint(*color, role, palette);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paint(c: Color, role: Role) -> Color {
+        super::paint(c, role, None)
+    }
 
     fn metrics(rgb: u32) -> (f64, f64) {
         let c = Color::hex(rgb, 1.0);
@@ -162,6 +251,26 @@ mod tests {
         let m = (0.2119035*r + 0.68069955*g + 0.10739696*b).cbrt();
         let s = (0.08830246*r + 0.28171884*g + 0.6299787*b).cbrt();
         (0.21045426*l + 0.79361779*m - 0.00407205*s, 0.2126*r + 0.7152*g + 0.0722*b)
+    }
+
+    #[test]
+    fn neutral_surfaces_keep_state_contrast_and_light_rating_inks() {
+        let lum = |rgb| metrics(rgb).1 + 0.05;
+        for style in [DarkStyle::Graphite, DarkStyle::Fog] {
+            let s = surfaces(style).unwrap();
+            assert!(s.canvas < s.card && s.card < s.hover && s.hover < s.expanded && s.expanded < s.selected);
+            assert!(lum(s.divider) / lum(s.expanded) > 1.8);
+            for rgb in [s.muted, s.sunk] {
+                assert!(lum(rgb) / lum(s.selected) >= 4.5);
+            }
+            for code in super::super::recent::LEVEL_COLORS {
+                let c = Color::hex(code, 1.0);
+                assert_eq!(super::paint(c, Role::Ink, Some(s)), c);
+                // Scope colour blocks to the draw site, since the same colours
+                // also appear on buttons and on the daily wind chart.
+                assert_eq!(super::paint(c, Role::Surface, Some(s)), paint(c, Role::Surface));
+            }
+        }
     }
 
     #[test]
@@ -183,7 +292,7 @@ mod tests {
         assert_eq!(swatch(0xeef5f1, Role::Surface), Color::hex(0x203443, 1.0));
         assert_eq!(swatch(0x14171a, Role::Ink), Color::hex(0xe1e6eb, 1.0));
         let damage = [0x723331, 0x693c1d, 0x574712, 0x215539, 0x194c78, 0x5e356f, 0x413d86];
-        for (rgb, want) in super::super::BANDS.into_iter().zip(damage) {
+        for (rgb, want) in [0xcf3030, 0xe7781b, 0xd9a800, 0x2f9a56, 0x2a7bd6, 0x8a4ed6, 0x47208c].into_iter().zip(damage) {
             assert_eq!(swatch(rgb, Role::Surface), Color::hex(want, 1.0));
         }
     }
@@ -202,7 +311,7 @@ mod tests {
 
     #[test]
     fn tiers_keep_their_hue_and_opacity() {
-        use super::super::roster::{PULL_GROUND, PULL_T};
+        use super::super::roster::{GRADE_GROUND, GRADE_T};
         let lum = |c: Color| {
             let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
             0.05 + 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
@@ -210,7 +319,7 @@ mod tests {
         assert_eq!(paint(Color::hex(0x52606d, 1.0), Role::Surface), Color::hex(0x394654, 1.0));
         let mut seen = Vec::new();
         let surface = paint(Color::hex(0xffffff, 1.0), Role::Surface);
-        for (bg, fg) in PULL_GROUND.into_iter().zip(PULL_T) {
+        for (bg, fg) in GRADE_GROUND.into_iter().zip(GRADE_T) {
             let tint = paint(Color::hex(bg, 1.0), Role::Surface);
             let ink = paint(Color::hex(fg, 1.0), Role::Ink);
             assert!(!seen.contains(&tint));

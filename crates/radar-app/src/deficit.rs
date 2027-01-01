@@ -64,29 +64,89 @@ pub fn points(v: f64) -> String {
     }
 }
 
-fn from_stand(m: &Model, f: &Live) -> Option<Deficit> {
+fn source(m: &Model) -> Option<(&JointDisplay, &radar_cli::story::Story, i32)> {
     let (b, j) = (m.battle.as_ref()?, m.shown_joint()?);
-    if m.stalled || b.mode != "pvp" || j.seats.len() != 24 || j.battle.as_ref()? != &b.id()? || j.viewer? != b.viewer()?.parse::<i64>().ok()? {
+    if m.ended || m.stalled || b.mode != "pvp" || !j.same_seats(b)
+        || j.battle.as_ref()? != &b.id()? || j.viewer? != b.viewer()?.parse::<i64>().ok()? {
         return None;
     }
+    let frame = m.frame.as_ref()?.sec?.floor();
     let story = j.story.as_ref()?;
+    let latest = j.curve.last()?.0;
+    if !(0.0..=1200.0).contains(&frame) || story.t < 0 || story.t.max(latest) > frame as i32
+        || !j.curve.windows(2).all(|w| w[0].0 < w[1].0) {
+        return None;
+    }
+    Some((j, story, frame as i32))
+}
+
+fn matched(j: &JointDisplay, t: i32, p: f64) -> Option<f64> {
+    let k = j.curve.binary_search_by_key(&t, |c| c.0).ok()?;
+    let screen = 100.0 * j.curve[k].3;
+    let actual = shown(&j.away, p, t);
+    ((0.0..=100.0).contains(&p) && (0.0..=100.0).contains(&screen)
+        && (actual - screen).abs() <= 1e-6).then_some(actual)
+}
+
+fn stand(j: &JointDisplay, story: &radar_cli::story::Story, now: i32) -> Option<f64> {
     let s = story.stand.as_ref()?;
-    let at = f64::from(s.t);
-    let frame = f.sec?.floor();
-    let now = frame.max(f64::from(j.curve.last()?.0)).max(f64::from(story.t));
-    if s.t < 0 || s.t > story.t || !frame.is_finite() || at > frame || now - at > 40.0 {
-        return None;
-    }
-    // The joint curve keeps the last prediction of each second. A changed or missing frame cannot be explained.
-    let point = j.curve.binary_search_by_key(&s.t, |c| c.0).ok()?;
-    let screen = 100.0 * j.curve[point].3;
-    let displayed = shown(&j.away, s.p, s.t);
     let sum = 50.0 + s.amounts.iter().sum::<f64>() + s.hidden + s.personal;
-    // A prior lead can still be inside the time window after the battle turns.
-    // Show the board facts until a breakdown on the losing side arrives.
-    if !((0.0..50.0).contains(&screen) && (sum - s.p).abs() <= 1e-6 && (displayed - screen).abs() <= 1e-6) {
+    if !(0..=story.t).contains(&s.t) || now - s.t > 40 || !sum.is_finite() || (sum - s.p).abs() > 1e-6 {
         return None;
     }
+    matched(j, s.t, s.p)
+}
+
+fn window(j: &JointDisplay, story: &radar_cli::story::Story) -> Option<f64> {
+    let w = story.window.as_ref()?;
+    if w.from < 0 || w.t <= w.from || w.t > story.t { return None; }
+    let mut sum = w.rest;
+    for part in w.main.iter().chain(&w.parts) {
+        if part.kind != radar_cli::story::Kind::Change { return None; }
+        sum += part.v;
+    }
+    if !sum.is_finite() || (w.p[1] - w.p[0] - sum).abs() > 1e-6 { return None; }
+    Some(matched(j, w.t, w.p[1])? - matched(j, w.from, w.p[0])?)
+}
+
+/// Validate at read time, even when the story worker hasn't sent a new packet.
+/// Keep dated history separate from "just now". Never edit the prediction or the news feed.
+pub(crate) fn checked<'a>(m: &Model, s: &'a radar_cli::story::Story) -> std::borrow::Cow<'a, radar_cli::story::Story> {
+    use radar_cli::story::Kind;
+    use std::borrow::Cow;
+    let mut out = Cow::Borrowed(s);
+    let src = source(m);
+    if src.is_none() && s.origin.is_some() { out.to_mut().origin = None; }
+    let current = src.and_then(|(j, s, now)| stand(j,s,now)).is_some();
+    let delta = src.and_then(|(j,s,_)| window(j,s));
+    if !current && s.stand.is_some() { out.to_mut().stand = None; }
+    if delta.is_none() && s.window.is_some() { out.to_mut().window = None; }
+    let now = src.map_or(s.t, |(_,_,now)| now);
+    let valid = |(at, p): &(i32, radar_cli::story::Part)| match p.kind {
+        Kind::Change => delta.is_some() && s.window.as_ref().is_some_and(|w| {
+            *at == w.t && now - w.t <= 30 && (w.main.as_ref() == Some(p) && delta.is_some_and(|v| v * p.v > 0.0) || w.parts.contains(p))
+        }),
+        Kind::Now => current && s.stand.as_ref().is_some_and(|v| v.t == *at),
+        Kind::Past(..) => current && s.stand.as_ref().is_some_and(|v| *at <= v.t && v.past.contains(p)),
+    };
+    if s.rows.iter().chain(&s.extra).any(|r| r.part.as_ref().is_some_and(|p| !valid(p))) {
+        let copy = out.to_mut();
+        for rows in [&mut copy.rows, &mut copy.extra] {
+            rows.retain_mut(|r| {
+                if r.part.as_ref().is_some_and(|p| !valid(p)) { r.part = None; }
+                r.part.is_some() || r.fact.is_some()
+            });
+        }
+    }
+    out
+}
+
+fn from_stand(m: &Model, f: &Live) -> Option<Deficit> {
+    let b = m.battle.as_ref()?;
+    let (j, story, now) = source(m)?;
+    let displayed = stand(j, story, now)?;
+    let s = story.stand.as_ref()?;
+    if displayed >= 50.0 { return None; }
     // Neither the events of 刚才 nor the children of 综合局势 are additional contributions.
     let mut losses: Vec<_> = AMOUNTS.into_iter().zip(s.amounts)
         .chain([("隐藏战绩估计", s.hidden), ("个人修正", s.personal), ("掉线", displayed - s.p)])

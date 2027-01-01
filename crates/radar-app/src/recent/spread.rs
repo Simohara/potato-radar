@@ -21,6 +21,33 @@ pub struct Lean {
     pub sd: f64,
 }
 
+impl Lean {
+    /// Several days' rooms as one set of battles, each battle weighing the same: what the core's `lean` gives for
+    /// them all together. No `cell`: a week or a month has no line of its own.
+    pub fn pooled(days: &[Lean]) -> Option<Lean> {
+        let n: u32 = days.iter().map(|l| l.n).sum();
+        if n == 0 {
+            return None;
+        }
+        let mean = |part: fn(&Lean) -> f64| days.iter().map(|l| f64::from(l.n) * part(l)).sum::<f64>() / f64::from(n);
+        let (punish, carry) = (mean(|l| l.punish), mean(|l| l.carry));
+        let spread = ((punish + carry) / 100.0).sqrt();
+        let bias = if punish + carry > 0.0 { (carry - punish) / (punish + carry) } else { 0.0 };
+        Some(Lean {
+            n,
+            punish,
+            carry,
+            spread,
+            bias,
+            net: bias * spread,
+            cell: None,
+            expected: days.iter().map(|l| l.expected).sum(),
+            wins: days.iter().map(|l| l.wins).sum(),
+            sd: days.iter().map(|l| l.sd * l.sd).sum::<f64>().sqrt(),
+        })
+    }
+}
+
 /// Up to this many battles a cell's line says it rests on few.
 const FEW_UP_TO: u32 = 5;
 
@@ -77,6 +104,47 @@ pub const LEAN_COPY: [[[&str; 2]; 5]; 7] = [
     ],
 ];
 
+/// What follows `12 局里 5 局…` on a day with rooms two tiers apart (user, 2026-12-30: "全部做进去"): the user's ship
+/// at the bottom in under half of the battles, in half or more, at the top, and both in one day.
+pub const TIER_COPY: [[&str; 7]; 4] = [
+    [
+        "全场就我坐小孩那桌",
+        "像小学生误入高考考场",
+        "别人开大炮，我拿呲水枪",
+        "进门先喊了一圈叔叔好",
+        "说好来凑人数，还真有人打我",
+        "对面的炮弹都比我个头大",
+        "像拿着儿童票进了鬼屋",
+    ],
+    [
+        "门卫都认识我了",
+        "就差给我办张月卡",
+        "食堂阿姨都记得我不吃香菜",
+        "拖鞋和牙刷都放那边了",
+        "再抓下去该给我交社保了",
+        "点名册上都有我学号了",
+        "我妈以为我换单位了",
+    ],
+    [
+        "满级大号回了新手村",
+        "像高三学长混进初中运动会",
+        "对面看我像看教导主任",
+        "进门就有人给我让座",
+        "像开着挖掘机进了小孩的沙坑",
+        "像家长亲自下场拔河",
+        "像在儿童泳池里游蝶泳",
+    ],
+    [
+        "WG 拿我当电梯使",
+        "辈分算是捋不清了",
+        "挂号都不知道该挂儿科还是老年科",
+        "工牌都来不及换",
+        "跷跷板两头都让我坐了",
+        "上下铺我都睡了一遍",
+        "匹配员今天是抓阄排的班",
+    ],
+];
+
 /// The four tiles under a card's rooms (user 2026-12-14: "这几个就行"; names and hover lines picked from
 pub const LEAN_TILES: [(&str, &str); 4] = [
     ("分房波动", "每局两边实力平均差多远，不管谁占优；越小越五五开，越大局越一边倒。"),
@@ -120,23 +188,3 @@ pub fn cell_line(l: &Lean, lost_more: bool) -> Option<String> {
     Some(if l.n <= FEW_UP_TO { format!("{line}（局数少，仅供参考）") } else { line.to_string() })
 }
 
-/// `按分房该赢 4.3 局，实际赢了 6 局，跟预期差不多。`: within one σ about even, two σ more or fewer by a lot.
-pub fn due_line(l: &Lean) -> Runs {
-    let (t, b) = (|s: &str| (s.to_string(), false), |s: String| (s, true));
-    let mut r = vec![t("按分房该赢 "), b(format!("{:.1}", l.expected)), t(" 局，实际赢了 "), b(l.wins.to_string()), t(" 局")];
-    if l.cell.is_some() {
-        let d = f64::from(l.wins) - l.expected;
-        let sd = l.sd.max(1e-9);
-        r.push(t(if d.abs() < sd {
-            "，跟预期差不多"
-        } else if d.abs() < 2.0 * sd {
-            if d > 0.0 { "，比预期多赢一点" } else { "，比预期少赢一点" }
-        } else if d > 0.0 {
-            "，多赢了不少"
-        } else {
-            "，少赢了不少"
-        }));
-    }
-    r.push(t("。"));
-    r
-}

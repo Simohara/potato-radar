@@ -61,6 +61,7 @@ fn states() -> Vec<(&'static str, Model, View, [usize; 2])> {
         ("new alert", battle(), View { fx: Fx { alert: 0.1, ..v.fx }, ..v }, [6, 3]),
         ("locked", battle(), View { locked: true, ..v }, [6, 3]),
         ("opening", opening(), v, [6, 3]),
+        ("asking to be locked", opening(), View { fx: Fx { lock: 0.17, ..v.fx }, ..v }, [6, 3]),
         ("shaky", shaky(), View { fx: Fx { volatile: 0.1, ..v.fx }, ..v }, [6, 4]),
         ("ended", ended(), v, [3, 2]),
         ("goal reached", done, v, [5, 2]), // the gold is no ground
@@ -157,6 +158,8 @@ fn what_stands_on_a_faded_ground_is_outlined() {
         let blocks = ["8.1w"; 3];
         let (bare, shapes): (Vec<&str>, usize) = match state {
             "opening" => ([&["胜率", "小优", "64%"][..], &blocks].concat(), 14),
+            // the padlock's body and shackle have the tile for a ground
+            "asking to be locked" => ([&["胜率", "小优", "64%"][..], &blocks].concat(), 12),
             "shaky" => ([&["局势易变 · 高"][..], &blocks].concat(), 14),
             "ended" => ([&["已打够 40%"][..], &blocks].concat(), 2),
             "goal reached" => ([&["开局五五开线已够", "333%"][..], &blocks].concat(), 14),
@@ -187,8 +190,8 @@ fn what_stands_on_a_faded_ground_is_outlined() {
             assert_eq!(without, bare, "{state} at {opacity}");
             let dark: Vec<_> = items.iter().filter(|i| is_outline(i, opacity)).collect();
             let of_text = dark.iter().filter(|i| matches!(i.kind, Kind::Text { .. })).count();
-            // unlocked, the × and the corner to pull at are two strokes each
-            let shapes = shapes + if v.locked { 0 } else { 4 };
+            // unlocked, the corner to pull at is two strokes
+            let shapes = shapes + if v.locked { 0 } else { 2 };
             assert_eq!((of_text, dark.len() - of_text), (under, shapes * 4), "{state} at {opacity}");
         }
     }

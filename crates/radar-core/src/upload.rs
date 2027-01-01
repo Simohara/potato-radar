@@ -117,8 +117,12 @@ pub fn battle_of(head: &Value, utc_bias_minutes: i64) -> Option<Battle> {
 }
 
 /// line as it is written then: the same fingerprint and start the pack's upload will name, and everyone's account and
-/// ship. `mode` is the arena's match group (`pvp`, `ranked`, `clan`, `pve`).
-pub fn registration(head: &Value, mode: &str, region: &str) -> Option<relay_proto::Register> {
+/// ship. `mode` is the arena's match group (`pvp`, `ranked`, `clan`, `pve`). None for a battle the player sails a test
+/// ship in, whose pack stays off the server too (`own_test_ship`).
+pub fn registration(head: &Value, mode: &str, region: &str, catalog: &crate::ships::Catalog) -> Option<relay_proto::Register> {
+    if own_test_ship(head, catalog).is_some() {
+        return None;
+    }
     let b = battle_of(head, utc_bias())?;
     let number = |v: &Value| v.as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let players: Vec<&Value> = ["allies", "enemies"].iter().flat_map(|side| head["battle"][side]["players"].as_array().into_iter().flatten()).collect();
@@ -180,6 +184,15 @@ pub fn settled(log: &[u8]) -> Option<relay_proto::Settled> {
         won: r["results"]["winner_team"].as_u64()?.try_into().ok()?,
         players: seats.into_values().map(player).collect::<Option<_>>()?,
     })
+}
+
+/// `settled`, as it goes to the server: None too for a battle the player sailed a test ship in (`own_test_ship`).
+pub fn settled_to_send(log: &[u8], catalog: &crate::ships::Catalog) -> Option<relay_proto::Settled> {
+    let head: Value = serde_json::from_slice(log.split(|b| *b == b'\n').next()?).ok()?;
+    if own_test_ship(&head, catalog).is_some() {
+        return None;
+    }
+    settled(log)
 }
 
 /// Minutes to add to local time for UTC, as Windows has it now (daylight saving included).
@@ -437,13 +450,33 @@ mod tests {
             "players": of(&|i| json!({"account_id": i, "team_id": u64::from(i > 12), "raw_exp": 1000.0 + i as f64, "damage": if i == 5 { Value::Null } else { json!(i * 1000) }, "kills": 1, "alive": i % 2 == 0}))}});
         let log = |head: &Value, results: &Value| format!("{head}\n{}\n", json!({"live": {"settled": true}, "research_labels": results.to_string()})).into_bytes();
         let s = settled(&log(&head, &results)).unwrap();
-        let told = registration(&head, "pvp", "eu").unwrap();
+        let told = registration(&head, "pvp", "eu", &crate::ships::Catalog::load(None)).unwrap();
         assert_eq!((&s.battle, s.start, &s.region, s.arena, s.at, s.won), (&told.battle, told.start, &told.region, 4242, 1_797_000_000, 1));
         let by = |id: u64| s.players.iter().find(|p| p.id == id).unwrap();
         assert_eq!((s.players.len(), by(1).div, by(3).div, by(13).team, by(5).dmg, by(6).dmg), (24, 9, 0, 1, None, Some(6000)));
         assert_eq!(by(1).rec, Some([Some(55.5), Some(56.0), Some(1.2), Some(1.1), Some(40.0), Some(100f64.ln()), None, Some(54.0)]));
         assert!(by(2).rec.is_none(), "hidden");
         assert!(by(3).rec.is_some() && by(4).rec.is_some(), "as it was entered with");
+
+        // nothing of a battle the player sails a test ship in goes to the server, neither at its start nor at its end
+        // (user, 2026-12-30: "开局登记和结算摘要都跳过"); the others' ships do not count, and Lesta's battles all go
+        let catalog = crate::ships::Catalog::load(None);
+        let sailing = |mine: &str, others: &str, region: &str| {
+            let mut h = head.clone();
+            h["battle"]["region"] = json!(region);
+            h["battle"]["allies"]["players"][0]["account_id"] = json!("500000001"); // an EU account: 1 would be Lesta's
+            for side in ["allies", "enemies"] {
+                for p in h["battle"][side]["players"].as_array_mut().unwrap() {
+                    p["ship"]["id"] = json!(if p["is_self"] == true { mine } else { others });
+                }
+            }
+            (registration(&h, "pvp", "eu", &catalog).is_some(), settled_to_send(&log(&h, &results), &catalog).is_some())
+        };
+        let (known, testing) = ("3760175088", "3248437232"); // Franklin D. Roosevelt; North Carolina 2, in testing
+        assert_eq!(sailing(known, testing, "EU"), (true, true));
+        assert_eq!(sailing(testing, known, "EU"), (false, false));
+        assert_eq!(sailing("1", known, "EU"), (false, false), "a ship in no table");
+        assert_eq!(sailing(testing, known, "RU"), (true, true), "Lesta's battles are not filtered");
 
         let mut draw = results.clone();
         draw["results"]["winner_team"] = json!(-1);
@@ -493,7 +526,7 @@ mod tests {
         h["battle"]["allies"]["players"][0]["account_id"] = json!("2001");
         h["battle"]["allies"]["players"][0]["is_self"] = json!(true);
         h["battle"]["enemies"]["players"][0]["account_id"] = json!("2003");
-        let r = registration(&h, "pvp", "asia").unwrap();
+        let r = registration(&h, "pvp", "asia", &crate::ships::Catalog::load(None)).unwrap();
         assert_eq!(r.battle, battle_of(&h, utc_bias()).unwrap().fingerprint);
         assert_eq!((r.account, r.roster), (2001, vec![(2001, 101), (0, 102), (2003, 103)]), "a bot or an unknown account is 0");
         assert_eq!((r.mode.as_str(), r.region.as_str()), ("pvp", "asia"));
@@ -709,7 +742,7 @@ mod tests {
         h["battle"]["allies"]["players"][0]["account_id"] = json!("2001");
         h["battle"]["allies"]["players"][0]["is_self"] = json!(true);
         let b = battle_of(&h, utc_bias()).unwrap();
-        let r = registration(&h, "pvp", "asia").unwrap();
+        let r = registration(&h, "pvp", "asia", &crate::ships::Catalog::load(None)).unwrap();
         assert_eq!((r.battle, r.start), (b.fingerprint, b.start));
     }
 

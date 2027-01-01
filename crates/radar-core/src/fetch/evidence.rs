@@ -278,6 +278,11 @@ impl Evidence {
         }
     }
 
+    /// Age at comparison time, including time spent waiting for the shared cache.
+    pub(crate) fn local_age(&self, now: u64) -> Option<u64> {
+        self.fetched_at.filter(|_| self.source == Some("local")).and_then(|at| now.checked_sub(at))
+    }
+
     pub(super) fn carry_xp(&mut self, previous: &Self) {
         let h = previous.hint;
         self.hint.retained_xp = Some(h.retained_xp.unwrap_or(RetainedXp {

@@ -2,7 +2,7 @@
 use super::alerts::{Alert, Who};
 use super::decoder::{Decoder, RawSnap, Snap, Zone};
 use super::divisions::{self, Division, PlayerPull};
-use super::due;
+use super::{due, probe};
 use crate::win::{Players, Token};
 use anyhow::{bail, Result};
 use radar_model_sys::{call, event, feed_op, op, Event, Feed, FrameIn, FrameOut, FramePlayer, Info, M5In, Personal, PlanView, Record, RichSnap, Thresholds};
@@ -125,12 +125,16 @@ pub struct LiveModel {
     div_wr: HashMap<i64, f64>,
     /// Accounts exempt from live 战犯 marking (big bottom-tier: `top_tier >= tier + 2`).
     bottom_exempt: HashSet<i64>,
+    /// The alerts' sample of now and the one it is compared with, kept from frame to frame (`alert_samples_kept`).
+    samples: [Option<super::decoder::KeptSample>; 2],
+    /// `Decoder::streamer` as last asked, with the roster and the rule it was asked under.
+    streamer: Option<((u64, u64, Option<i64>), crate::streamer::Rule, Vec<(i64, String)>)>,
 }
 
 impl LiveModel {
     pub fn new() -> Result<Self> {
         let Some(feed) = Feed::new() else { bail!("没有实况模型") };
-        Ok(Self { feed, m5_done: false, alerts: call::<_, Option<Thresholds>>(op::THRESHOLDS, &()).flatten(), clan: None, div_wr: HashMap::new(), bottom_exempt: HashSet::new() })
+        Ok(Self { feed, m5_done: false, alerts: call::<_, Option<Thresholds>>(op::THRESHOLDS, &()).flatten(), clan: None, div_wr: HashMap::new(), bottom_exempt: HashSet::new(), samples: [None, None], streamer: None })
     }
 
     /// clan battle's, "fires without result" measured by `usual`. Before `players`.
@@ -294,28 +298,35 @@ impl LiveModel {
     pub fn estimate(&mut self, dec: &Decoder, snaps: &[RawSnap]) -> Result<(Estimate, Vec<Event>)> {
         let my_team = dec.me().and_then(|p| p.team);
         let teams_map = super::decoder::vehicle_teams(dec.players());
-        let (stage, picks, record) = dec.snapshot_for_frame(my_team.is_some(), &teams_map)?.unwrap_or((None, None, None));
+        let (stage, picks, record) = probe::time(probe::SNAPSHOT, || dec.snapshot_for_frame(my_team.is_some(), &teams_map))?.unwrap_or((None, None, None));
         let sec = record.as_ref().and_then(|r| r.snaps.first()).map(|s| s.0);
-        let mut teams: Vec<i64> = dec.players().iter().filter_map(|p| p.team).collect();
-        teams.sort_unstable();
-        teams.dedup();
-        let fi = FrameIn {
-            stage,
-            my_team,
-            me: dec.me().map(|p| p.id),
-            group: dec.group(),
-            own_damage: dec.own_damage(),
-            named: teams.into_iter().map(|t| (t, dec.named(t))).collect(),
-            players: frame_players(dec),
-            record,
-            m5: (!self.m5_done && sec.is_some_and(|s| s as f64 >= crate::plan_a::M5_S)).then(|| m5_in(dec, snaps)).flatten(),
-            picks,
-            own_spot: dec.own_stat(super::decoder::OWN_SPOT),
-            own_agro: dec.own_stat(super::decoder::OWN_AGRO),
-        };
-        let Some(out) = self.feed.call::<_, FrameOut>(feed_op::FRAME, &fi) else { bail!("实况模型没算出这一帧") };
+        let fi = probe::time(probe::FRAME_IN, || {
+            let mut teams: Vec<i64> = dec.players().iter().filter_map(|p| p.team).collect();
+            teams.sort_unstable();
+            teams.dedup();
+            FrameIn {
+                stage,
+                my_team,
+                me: dec.me().map(|p| p.id),
+                group: dec.group(),
+                own_damage: dec.own_damage(),
+                named: teams.into_iter().map(|t| (t, dec.named_among(t, &teams_map))).collect(),
+                players: frame_players_among(dec, &teams_map),
+                record,
+                m5: (!self.m5_done && sec.is_some_and(|s| s as f64 >= crate::plan_a::M5_S)).then(|| m5_in(dec, snaps)).flatten(),
+                picks,
+                own_spot: dec.own_stat(super::decoder::OWN_SPOT),
+                own_agro: dec.own_stat(super::decoder::OWN_AGRO),
+            }
+        });
+        let Some(out) = probe::time(probe::FFI_FRAME, || self.feed.call::<_, FrameOut>(feed_op::FRAME, &fi)) else { bail!("实况模型没算出这一帧") };
         self.m5_done = out.m5_done;
-        let mut e = assemble(dec, &fi, &out, &self.bottom_exempt);
+        let stamp = dec.roster_stamp();
+        if !self.streamer.as_ref().is_some_and(|(at, rule, _)| *at == stamp && *rule == dec.streamer_rule) {
+            self.streamer = Some((stamp, dec.streamer_rule.clone(), dec.streamer()));
+        }
+        let streamer = self.streamer.as_ref().map(|s| s.2.clone()).unwrap_or_default();
+        let mut e = probe::time(probe::ASSEMBLE, || assemble(dec, &fi, &out, &self.bottom_exempt, streamer));
         (e.pulls, e.divisions) = divisions::read(&out.pulls, &self.div_wr);
         Ok((e, out.events.clone()))
     }
@@ -323,7 +334,8 @@ impl LiveModel {
     /// The alerts standing at the latest of `snaps`; none once the battle is no longer running.
     pub fn alerts(&mut self, dec: &Decoder, snaps: &[RawSnap], sights: &[super::decoder::Sight], stage: Option<i64>) -> Result<Vec<Alert>> {
         let (Some(a), Some(0)) = (&self.alerts, stage) else { return Ok(Vec::new()) };
-        let Some((now, old)) = dec.alert_samples(snaps, a.span)? else { return Ok(Vec::new()) };
+        let Some((now, old)) = probe::time(probe::ALERT_SAMPLES, || dec.alert_samples_kept(&mut self.samples, snaps, a.span))? else { return Ok(Vec::new()) };
+        let (now, old) = (now.clone(), old.cloned()); // the model takes them by value
         // 「实时预警」)
         if let Some((classes, usual)) = &self.clan {
             // the closing packet of a replay carries time 0: never before the last sample
@@ -336,15 +348,22 @@ impl LiveModel {
             let fired: Vec<Option<(f64, f64, f64, f64, f64)>> = dec.players().iter().zip(&shells).map(fired).collect();
             return Ok(self.feed.call(feed_op::CLAN_ALERTS, &(dec.roster(), now, old, health, torps, fired, taken)).unwrap_or_default());
         }
-        Ok(self.feed.call(feed_op::ALERTS, &(dec.roster(), now, old)).unwrap_or_default())
+        let asked = (dec.roster(), now, old);
+        Ok(probe::time(probe::FFI_ALERTS, || self.feed.call(feed_op::ALERTS, &asked)).unwrap_or_default())
     }
 }
 
 /// The roster with what the decoder knows of everyone now.
 pub fn frame_players(dec: &Decoder) -> Vec<FramePlayer> {
+    frame_players_among(dec, &super::decoder::vehicle_teams(dec.players()))
+}
+
+/// `frame_players` by teams the caller already has (`vehicle_teams` of the roster as it stands).
+fn frame_players_among(dec: &Decoder, teams: &super::ids::IdMap<i64, Option<i64>>) -> Vec<FramePlayer> {
     dec.players()
         .iter()
-        .map(|p| FramePlayer {
+        .zip(dec.credits(teams))
+        .map(|(p, credit)| FramePlayer {
             id: p.id,
             account: p.account,
             team: p.team,
@@ -354,7 +373,7 @@ pub fn frame_players(dec: &Decoder) -> Vec<FramePlayer> {
             vehicle: p.vehicle,
             name: p.name.clone(),
             sunk: dec.sunk(p),
-            credit: dec.credit(p),
+            credit,
         })
         .collect()
 }
@@ -377,11 +396,11 @@ pub fn m5_in(dec: &Decoder, snaps: &[RawSnap]) -> Option<M5In> {
 
 fn m5_chance(events: &[Event]) -> Option<f64> {
     let ev = events.iter().find(|ev| ev.kind == event::M5)?;
-    Some(radar_model_sys::prepared::number(15, &ev.x[..2]))
+    Some(probe::time(probe::FFI_PREPARED, || radar_model_sys::prepared::number(15, &ev.x[..2])))
 }
 
 /// The line of the watch output from the frame and the module's numbers for it.
-fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut, bottom_exempt: &HashSet<i64>) -> Estimate {
+fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut, bottom_exempt: &HashSet<i64>, streamer: Vec<(i64, String)>) -> Estimate {
     let m5 = m5_chance(&out.events);
     let mut e = Estimate {
         stage: fi.stage,
@@ -402,7 +421,7 @@ fn assemble(dec: &Decoder, fi: &FrameIn, out: &FrameOut, bottom_exempt: &HashSet
         divisions: Vec::new(),
         places: Vec::new(),
         picks: fi.picks,
-        streamer: dec.streamer(),
+        streamer,
     };
     let (Some(r), Some(my_team)) = (&fi.record, fi.my_team) else { return e };
     let Some(Snap(sec, s0, s1, zones, _, dealt)) = r.snaps.first().cloned() else { return e };
@@ -636,7 +655,7 @@ mod tests {
             ..Default::default()
         };
         let exempt = HashSet::from([10i64]);
-        let est = assemble(&dec, &fi, &out, &exempt);
+        let est = assemble(&dec, &fi, &out, &exempt, dec.streamer());
         assert_eq!(est.players[0].blame, None);
         assert_eq!(est.players[0].band, Some(due::band(1.3, false)));
         assert_eq!(est.players[1].blame, Some([400.0, 20_000.0]));

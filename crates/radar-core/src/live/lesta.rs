@@ -238,7 +238,7 @@ fn opposing_teams(a: Option<i64>, b: Option<i64>) -> bool {
 /// A single non-finite or negative record marks that attacker invalid (`None`), matching `total_damage`.
 /// If a roster has several players with the same vehicle, `teams` keeps the first matching player's team.
 fn enemy_damage_sums(
-    teams: &std::collections::HashMap<i64, Option<i64>>,
+    teams: &super::ids::IdMap<i64, Option<i64>>,
     damage: &[(f64, i64, i64, f64)],
 ) -> std::collections::HashMap<i64, Option<f64>> {
     let team = |v: i64| teams.get(&v).copied().flatten();

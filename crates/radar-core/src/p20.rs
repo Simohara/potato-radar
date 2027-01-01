@@ -14,6 +14,10 @@ pub fn is_stub() -> bool {
     true
 }
 
+pub fn band_of(_: f64) -> usize {
+    3
+}
+
 pub fn score(_: Account, _: Option<Ship>) -> Option<f64> {
     None
 }

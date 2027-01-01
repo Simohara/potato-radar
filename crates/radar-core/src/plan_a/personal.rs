@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 
 pub use radar_model_sys::{Adapter, Hyper, Personal};
 
-/// The rules the file's battles were learned under; with the module's build it is the file's `learned` (`stamp`).
+/// These rules and the forecast version form the file's `learned` stamp.
 /// 3 (2026-12-17): only from what the models were given while the battle was played (`history::seats`), and only
 /// 4 separates errors with visible stats from errors with a hidden seat.
 const RULES: u32 = 4;
 
-/// What a file must carry as `learned` to be used: these rules and this build of the win module. The file is what
+/// Relearn from logs when the rules or forecasts change. Builds verified to give the same
+/// forecasts can share a stamp via `stamp_lib_id`.
 pub fn stamp() -> String {
     format!("{RULES}/{}", model())
 }

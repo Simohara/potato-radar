@@ -50,8 +50,9 @@ pub mod damage;
 mod feed;
 mod http;
 mod import;
+pub mod important;
 pub(crate) mod joint;
-pub use radar_joint::{combat, lineup, story};
+pub use radar_joint::{combat, lineup, story, LIB_ID as LIVE_LIBRARY};
 mod learn;
 mod one_battle;
 mod opening;
@@ -63,6 +64,7 @@ mod refresh_build;
 mod replay_joint;
 mod serve;
 mod sink;
+pub use sink::dual;
 
 use anyhow::{bail, Context, Result};
 use feed::{LiveFeed, Plans, Poll};

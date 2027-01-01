@@ -65,9 +65,15 @@ pub struct Live {
     /// The step of `EVERY` last asked for.
     pub(crate) asked: Option<i64>,
     /// The last question will be answered: the library knew the user's ship and the clock by then.
-    due: bool,
+    pub(crate) due: bool,
     /// Clock of the last frame of the running battle.
     ran: f64,
+    #[cfg(test)]
+    pending_sync: usize,
+    #[cfg(test)]
+    from_seen: bool,
+    #[cfg(test)]
+    asks_sent: u64,
 }
 
 impl Live {
@@ -80,7 +86,19 @@ impl Live {
         };
         let ((to, batches), (answers, from)) = (channel(), channel());
         std::thread::Builder::new().name("damage".into()).spawn(move || work(mode, strategy, batches, answers)).ok()?;
-        Some(Self { to: Some(to), from, asked: None, due: false, ran: 0.0 })
+        Some(Self {
+            to: Some(to),
+            from,
+            asked: None,
+            due: false,
+            ran: 0.0,
+            #[cfg(test)]
+            pending_sync: 0,
+            #[cfg(test)]
+            from_seen: false,
+            #[cfg(test)]
+            asks_sent: 0,
+        })
     }
 
     /// Hands over what the decoder has kept since the last time, and asks anew when it is time.
@@ -100,6 +118,15 @@ impl Live {
     fn send(&mut self, dec: &mut Decoder, ask: Option<Ask>) {
         let Some(tap) = dec.ledger() else { return };
         let batch = Batch { events: tap.take(), from: tap.me.zip(tap.start), ask };
+        #[cfg(test)]
+        {
+            crate::joint::perf_tap::record_damage_batch(&batch.events, batch.from, &batch.ask);
+            self.from_seen |= batch.from.is_some();
+            if batch.ask.is_some() && self.from_seen {
+                self.pending_sync += 1;
+                self.asks_sent += 1;
+            }
+        }
         self.due |= batch.ask.is_some() && batch.from.is_some();
         if self.to.as_ref().is_some_and(|to| to.send(batch).is_err()) {
             self.to = None; // no library, or it failed for good
@@ -108,12 +135,40 @@ impl Live {
 
     /// The newest estimates since the last time.
     pub fn latest(&mut self) -> Option<Answer> {
-        self.from.try_iter().last()
+        let mut last = None;
+        for a in self.from.try_iter() {
+            #[cfg(test)]
+            {
+                self.pending_sync = self.pending_sync.saturating_sub(1);
+            }
+            last = Some(a);
+        }
+        last
     }
 
     /// The answer to the question just asked, if one was: a replay is not to run ahead of it.
     pub fn wait(&mut self) -> Option<Answer> {
         std::mem::take(&mut self.due).then(|| self.from.recv_timeout(LAST_WAIT).ok()).flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_sync(&mut self) -> Option<Answer> {
+        let mut last = self.latest();
+        while self.pending_sync > 0 {
+            if let Ok(a) = self.from.recv_timeout(LAST_WAIT) {
+                self.pending_sync = self.pending_sync.saturating_sub(1);
+                last = Some(a);
+            } else {
+                break;
+            }
+        }
+        self.due = false;
+        last
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asks_sent(&self) -> u64 {
+        self.asks_sent
     }
 
     /// D19 is of the last frame of the battle, and the library takes none more than 2 s behind the end: asked as of

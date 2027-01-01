@@ -6,9 +6,10 @@ use radar_core::notes::Notes;
 use radar_core::plan_a::personal;
 use radar_core::recorder;
 use radar_core::recent::store::replay_id;
+use radar_core::recent::Row;
 use radar_core::zip::{Archive, Writer};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,6 +34,51 @@ pub(crate) struct Backup {
     learner: Option<Learner>,
     /// One export or import at a time.
     busy: Mutex<()>,
+}
+
+/// Ownership and logs are checked together before any battle data is published.
+struct Incoming<'a> {
+    theirs: Vec<Row>,
+    result_rows: Map<String, Value>,
+    logs: Vec<(&'a str, String, Staged)>,
+    settings: Vec<(&'static str, Staged)>,
+    conflicts: HashSet<String>,
+}
+
+/// Count only completed writes. If a disk error occurs after publication starts, a retry merges
+/// what is left. Replacing files with old copies could undo edits made meanwhile by the game or UI.
+#[derive(Default)]
+struct Imported {
+    battles: usize,
+    logs: usize,
+    rows: usize,
+    results: usize,
+    seen: usize,
+    notes: usize,
+    notes_changed: bool,
+    personal: usize,
+    ui: bool,
+}
+
+impl Imported {
+    fn other(&self) -> bool {
+        self.results + self.seen + self.personal > 0 || self.notes_changed || self.ui
+    }
+
+    fn report(&self) -> Value {
+        json!({ "battles": self.battles, "logs": self.logs, "rows": self.rows, "results": self.results,
+                "seen": self.seen, "notes": self.notes, "personal": self.personal, "ui": self.ui, "other": self.other() })
+    }
+}
+
+/// A checked zip entry, kept beside the destination until every required entry has passed its CRC.
+/// Keep only paths in memory, and remove the temporary names on early returns too.
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = radar_core::own::remove_file(&self.0);
+    }
 }
 
 /// Whether a `hard_link` error means the filesystem does not support hard links.
@@ -62,7 +108,8 @@ impl Backup {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return json!({ "error": "上一次还没做完" }).to_string(),
         };
-        let done = if import { self.import(zip) } else { self.export(zip, at) };
+        let mut added = Imported::default();
+        let done = if import { self.import(zip, &mut added).map(|()| added.report()) } else { self.export(zip, at) };
         done.unwrap_or_else(|e| {
             eprintln!("{}没成 {}: {e:#}", if import { "导入" } else { "导出" }, zip.display());
             json!({ "error": e.to_string() }) // the outermost reason, which is worded for the user
@@ -122,9 +169,109 @@ impl Backup {
         Ok(json!({ "battles": battles.len(), "files": files, "bytes": std::fs::metadata(zip)?.len() }))
     }
 
-    /// it is, so taking the same zip in twice changes nothing the second time. `{battles, logs, rows, results, seen,
-    /// notes, personal, ui, other}`: how much came in, `battles` being the battles new to 历史 or 战绩.
-    fn import(&self, zip: &Path) -> Result<Value> {
+    fn incoming<'a>(&self, names: &'a [String], mut read: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Incoming<'a>> {
+        // An id is a local timestamp. A different recording account rules out the whole
+        // battle, including observations and openings that carry no owner.
+        let mut theirs = Vec::new();
+        if names.iter().any(|n| n == RECENT) {
+            theirs = read(RECENT)?
+                .split(|b| *b == b'\n')
+                .filter_map(|l| serde_json::from_slice::<Row>(l).ok())
+                .filter(|r| radar_core::history::is_id(&r.id))
+                .collect();
+        }
+        let result_rows: Map<String, Value> = if names.iter().any(|n| n == RESULTS) {
+            serde_json::from_slice(&read(RESULTS)?).unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        let log_dir = self.data.join(LOGS);
+        let mut files = Vec::new();
+        walk(&log_dir, LOGS, &mut files);
+        let have: HashSet<String> = files.iter().filter(|n| is_log(n)).filter_map(|n| battle(n)).collect();
+        let local_log_owner = |id: &str| {
+            radar_core::history::try_read_head(&log_dir, id).map(|head| head.and_then(|h| radar_core::history::battle_owner(&h["battle"]).0))
+        };
+        let mut owners: HashMap<String, i64> = self.recent.with_rows(|rows| rows.iter().filter_map(|r| Some((r.id.clone(), confirmed(r)?))).collect());
+        let mut conflicts = HashSet::new();
+        let mut checked = HashSet::new();
+        let from_rows = theirs.iter().filter_map(|r| Some((&r.id, confirmed(r)?)));
+        let from_results = result_rows.iter().filter_map(|(id, v)| Some((id, v["account"].as_i64().filter(|a| *a > 0)?)));
+        for (id, owner) in from_rows.chain(from_results) {
+            let mut local = owners.insert(id.clone(), owner);
+            if have.contains(id) {
+                checked.insert(id.as_str());
+                if local.is_none() {
+                    let Ok(account) = local_log_owner(id) else {
+                        conflicts.insert(id.clone());
+                        continue;
+                    };
+                    local = account;
+                }
+            }
+            if local.is_some_and(|a| a != owner) {
+                conflicts.insert(id.clone());
+            }
+        }
+
+        // If both sides already have logs and their rows agreed, don't decompress them again.
+        // Otherwise a log can be the only evidence of who recorded a battle.
+        let mut logs = Vec::new();
+        let mut taken = HashSet::new();
+        for name in names.iter().filter(|n| is_log(n)) {
+            let Some(id) = battle(name) else { continue };
+            if conflicts.contains(&id) || checked.contains(id.as_str()) {
+                continue;
+            }
+            let exists = have.contains(&id);
+            // a second copy in the zip (.jsonl and .pack) is no log of this machine: the first one is enough
+            if !exists && !taken.insert(id.clone()) {
+                continue;
+            }
+            let mut local = owners.get(&id).copied();
+            if exists && local.is_none() {
+                let Ok(account) = local_log_owner(&id) else {
+                    conflicts.insert(id);
+                    continue;
+                };
+                local = account;
+                if local.is_none() {
+                    continue;
+                }
+            }
+            // A duplicate log is only opened to compare owners. If this optional copy
+            // is damaged, keep the local log and still import the rest of the backup.
+            let bytes = match read(name) {
+                Ok(bytes) => bytes,
+                Err(_) if exists => continue,
+                Err(e) => return Err(e),
+            };
+            if local.is_some_and(|a| log_owner(name, &bytes).is_some_and(|b| a != b)) {
+                conflicts.insert(id);
+                continue;
+            }
+            if exists {
+                continue;
+            }
+            logs.push((name.as_str(), id, self.stage(name, &bytes)?));
+        }
+        // The UI belongs to this machine. Ignore even a broken saved copy when a local file exists.
+        let mut settings = Vec::new();
+        for file in [UI, LAYOUT] {
+            if names.iter().any(|n| n == file) {
+                let path = self.data.join(file);
+                if radar_core::own::absent(&path) {
+                    settings.push((file, self.stage(file, &read(file)?)?));
+                } else if !radar_core::own::file(&path) {
+                    bail!("{} 不是普通文件", path.display());
+                }
+            }
+        }
+        Ok(Incoming { theirs, result_rows, logs, settings, conflicts })
+    }
+
+    /// Taking the same zip in twice changes nothing the second time. `battles` counts those new to 历史 or 战绩.
+    fn import(&self, zip: &Path, added: &mut Imported) -> Result<()> {
         let mut zip = std::fs::File::open(zip).context("打不开这个文件").and_then(|f| Archive::open(f).context("不是 zip 文件"))?;
         let names = zip.names();
         let known = |n: &str| [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES, recorder::FILE].contains(&n) || account(n).is_some() || is_log(n);
@@ -136,71 +283,62 @@ impl Backup {
             bail!("不是海猴通鉴的备份");
         }
         let mut read = |name: &str| zip.read(name).with_context(|| format!("备份里的 {name} 坏了"));
+        let Incoming { mut theirs, result_rows, logs, settings, conflicts } = self.incoming(&names, &mut read)?;
         let mut battles = BTreeSet::new();
 
+        let extra = self.stage_other(&names, known, &mut read)?;
+        let read = |name: &str| extra.get(name).with_context(|| format!("导入临时文件 {name} 找不到"))?.read();
+
         // logs first: by the time a row or a result is here, so is the log it goes with
-        let mut have = Vec::new();
-        walk(&self.data.join(LOGS), LOGS, &mut have);
-        let mut have: HashSet<String> = have.iter().filter(|n| is_log(n)).map(|n| stem(n).to_ascii_lowercase()).collect();
-        let mut logs = 0;
-        // one battle, one log: under another extension (the format changed) it is still here
-        for name in names.iter().filter(|n| is_log(n) && have.insert(stem(n).to_ascii_lowercase())) {
-            match self.write_new(name, &read(name)?) {
-                Ok(()) => {
-                    battles.extend(battle(name));
-                    logs += 1;
-                }
-                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == ErrorKind::AlreadyExists) => {}
-                Err(e) => return Err(e),
+        // Notes have their own cross-process lock. Merge first so a locked or unreadable local
+        // notebook leaves all the battles untouched, without holding the lock during other writes.
+        if names.iter().any(|n| n == NOTES) {
+            (added.notes, added.notes_changed) = self.merge_notes(&read(NOTES)?)?;
+        }
+        for (name, id, file) in logs {
+            if !conflicts.contains(&id) && self.publish(name, file)? {
+                battles.insert(id);
+                added.logs += 1;
+                added.battles = battles.len();
             }
         }
-
-        let results = if names.iter().any(|n| n == RESULTS) { self.merge_results(&read(RESULTS)?)? } else { 0 };
-
-        let mut rows = 0;
-        if names.iter().any(|n| n == RECENT) {
-            let theirs: Vec<radar_core::recent::Row> = read(RECENT)?
-                .split(|b| *b == b'\n')
-                .filter_map(|l| serde_json::from_slice::<radar_core::recent::Row>(l).ok())
-                .filter(|r| radar_core::history::is_id(&r.id))
-                .collect();
-            let added = self.recent.merge(theirs).context("近期战绩没存上")?;
-            rows = added.len();
-            battles.extend(added);
+        if !result_rows.is_empty() {
+            added.results = self.merge_results(result_rows, &conflicts)?;
         }
-
-        let seen = if names.iter().any(|n| n == SEEN) { self.merge_seen(&read(SEEN)?)? } else { 0 };
-        let (notes, notes_changed) = if names.iter().any(|n| n == NOTES) { self.merge_notes(&read(NOTES)?)? } else { (0, false) };
+        if names.iter().any(|n| n == RECENT) {
+            theirs.retain(|r| !conflicts.contains(&r.id));
+            let ids = self.recent.merge(theirs).context("近期战绩没存上")?;
+            added.rows = ids.len();
+            battles.extend(ids);
+            added.battles = battles.len();
+        }
+        if names.iter().any(|n| n == SEEN) {
+            added.seen = self.merge_seen(&read(SEEN)?, &conflicts)?;
+        }
 
         // the openings 个人修正 holds the results against; those of another model are left out (`recorder::add`)
-        let openings = if names.iter().any(|n| n == recorder::FILE) {
-            recorder::add(&self.data.join(recorder::FILE), recorder::parse(&read(recorder::FILE)?)).context("个人修正没存上")?
-        } else { 0 };
+        if names.iter().any(|n| n == recorder::FILE) {
+            let mut new = recorder::parse(&read(recorder::FILE)?);
+            new.retain(|o| !conflicts.contains(&o.id));
+            let openings = recorder::add(&self.data.join(recorder::FILE), new).context("个人修正没存上")?;
+            added.personal += usize::from(openings > 0);
+        }
         let adapters: Vec<&String> = names.iter().filter(|n| account(n).is_some()).collect();
-        let mut swap = || adapters.iter().map(|name| self.merge_personal(name, &read(name)?)).sum::<Result<usize>>();
-        let personal = match &self.learner {
+        let mut swap = || {
+            for name in &adapters {
+                added.personal += self.merge_personal(name, &read(name)?)?;
+            }
+            anyhow::Ok(())
+        };
+        match &self.learner {
             Some(learner) if !adapters.is_empty() => learner.swapping(swap),
             _ => swap(),
-        }? + usize::from(openings > 0);
+        }?;
 
-        // 设置 is this machine's (the game folder, the window): only a machine without any takes the backup's
-        let mut ui = false;
-        for file in [UI, LAYOUT] {
-            if names.iter().any(|n| n == file) {
-                let path = self.data.join(file);
-                if radar_core::own::absent(&path) {
-                    match self.write_new(file, &read(file)?) {
-                        Ok(()) => ui = true,
-                        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == ErrorKind::AlreadyExists) => {}
-                        Err(e) => return Err(e),
-                    }
-                } else if !radar_core::own::file(&path) {
-                    bail!("{} 不是普通文件", path.display());
-                }
-            }
+        for (name, staged) in settings {
+            added.ui |= self.publish(name, staged)?;
         }
-        let other = results + seen + notes + personal > 0 || notes_changed || ui;
-        Ok(json!({ "battles": battles.len(), "logs": logs, "rows": rows, "results": results, "seen": seen, "notes": notes, "personal": personal, "ui": ui, "other": other }))
+        Ok(())
     }
 
     /// The backup's 玩家备注 merged into the ones here (`Notes::merge`). Returns how many people changed and whether
@@ -219,13 +357,31 @@ impl Backup {
         Ok((changed, wrote))
     }
 
-    /// A file that is not here yet, written whole elsewhere in the data folder and linked atomically: nothing reads
-    /// half of it and an existing file is never overwritten.
-    fn write_new(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        self.write_new_with(name, bytes, |a, b| std::fs::hard_link(a, b))
+    fn stage(&self, name: &str, bytes: &[u8]) -> Result<Staged> {
+        let to = self.data.join(name);
+        let parent = to.parent().unwrap_or(&self.data);
+        if !radar_core::own::under(&self.data, parent) {
+            bail!("{} 不是本程序自己的目录", parent.display());
+        }
+        std::fs::create_dir_all(&self.data).context("数据目录写不了")?;
+        let (path, mut file) = unique_tmp(&self.data, "backup-import").context("导入临时文件写不了")?;
+        let staged = Staged(path);
+        let saved = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        saved.with_context(|| format!("{name} 写不进数据目录"))?;
+        Ok(staged)
     }
 
-    fn write_new_with(&self, name: &str, bytes: &[u8], link: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
+    /// Link the complete file without replacing a log or settings saved while the zip was being read.
+    fn publish(&self, name: &str, staged: Staged) -> Result<bool> {
+        match self.publish_with(name, staged, |a, b| std::fs::hard_link(a, b)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == ErrorKind::AlreadyExists) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn publish_with(&self, name: &str, staged: Staged, link: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
         let to = self.data.join(name);
         let parent = to.parent().unwrap_or(&self.data);
         let not_own = || std::io::Error::new(ErrorKind::InvalidInput, format!("{} 不是本程序自己的目录", parent.display()));
@@ -237,34 +393,25 @@ impl Backup {
             if !radar_core::own::under(&self.data, parent) {
                 return Err(not_own());
             }
-            let (tmp, mut tmp_file) = unique_tmp(&self.data, "backup-import")?;
-            let step = (|| -> std::io::Result<()> {
-                tmp_file.write_all(bytes)?;
-                tmp_file.sync_all()?;
-                drop(tmp_file);
-                match link(&tmp, &to) {
-                    Ok(()) => Ok(()),
-                    Err(e) if hard_link_unsupported(&e) => {
-                        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
-                        if let Err(we) = f.write_all(bytes) {
-                            drop(f);
-                            let _ = radar_core::own::remove_file(&to);
-                            return Err(we);
-                        }
-                        Ok(())
+            match link(&staged.0, &to) {
+                Err(e) if hard_link_unsupported(&e) => {
+                    let mut source = std::fs::File::open(&staged.0)?;
+                    let mut dest = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)?;
+                    if let Err(e) = std::io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all()) {
+                        drop(dest);
+                        let _ = radar_core::own::remove_file(&to);
+                        return Err(e);
                     }
-                    Err(e) => Err(e),
+                    Ok(())
                 }
-            })();
-            let _ = radar_core::own::remove_file(&tmp);
-            step
+                result => result,
+            }
         })();
         res.with_context(|| format!("{name} 写不进数据目录"))
     }
 
     /// The results of battles that have none here. Returns how many.
-    fn merge_results(&self, theirs: &[u8]) -> Result<usize> {
-        let Ok(theirs) = serde_json::from_slice::<Map<String, Value>>(theirs) else { return Ok(0) };
+    fn merge_results(&self, theirs: Map<String, Value>, conflicts: &HashSet<String>) -> Result<usize> {
         let _held = self.results.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.data.join(RESULTS);
         let mut mine = match std::fs::read(&path) {
@@ -280,7 +427,7 @@ impl Backup {
         };
         let before = mine.len();
         for (id, result) in theirs {
-            if radar_core::history::is_id(&id) {
+            if radar_core::history::is_id(&id) && !conflicts.contains(&id) {
                 mine.entry(id).or_insert(result);
             }
         }
@@ -292,7 +439,18 @@ impl Backup {
     }
 
     /// The lines of battles that have none here, added at the end of the table as its owner adds them. Returns how many.
-    fn merge_seen(&self, theirs: &[u8]) -> Result<usize> {
+    fn merge_seen(&self, theirs: &[u8], conflicts: &HashSet<String>) -> Result<usize> {
+        let filtered;
+        let theirs = if conflicts.is_empty() {
+            theirs
+        } else {
+            filtered = theirs
+                .split_inclusive(|&b| b == b'\n')
+                .filter(|line| serde_json::from_slice::<radar_core::seen::Battle>(line).is_ok_and(|b| !conflicts.contains(&b.id)))
+                .collect::<Vec<_>>()
+                .concat();
+            &filtered
+        };
         match self.recent.seen_table() {
             Some(table) => table.merge_bytes(theirs).context("观察表没存上"),
             None => radar_core::seen::merge_file(&self.data.join(SEEN), theirs).context("观察表没存上"),
@@ -319,9 +477,70 @@ impl Backup {
     }
 }
 
+impl Staged {
+    fn read(&self) -> Result<Vec<u8>> {
+        read_own(&self.0).context("导入临时文件读不了")
+    }
+}
+
+impl Backup {
+    fn stage_other<'a>(
+        &self, names: &'a [String], known: impl Fn(&str) -> bool, mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    ) -> Result<HashMap<&'a str, Staged>> {
+        // Check the remaining inputs and local destinations before publishing the first battle.
+        let mut extra = HashMap::new();
+        for name in names.iter().map(String::as_str).filter(|n| known(n) && !is_log(n)) {
+            let path = self.data.join(name);
+            if matches!(name, UI | LAYOUT) { continue; }
+            if !radar_core::own::absent(&path) {
+                if !radar_core::own::file(&path) {
+                    bail!("{} 不是普通文件", path.display());
+                }
+                if name != NOTES {
+                    check_merge(&path, matches!(name, SEEN | recorder::FILE)).with_context(|| format!("本机的 {name} 无法合并"))?;
+                }
+            }
+            if !matches!(name, RECENT | RESULTS) {
+                extra.insert(name, self.stage(name, &read(name)?)?);
+            }
+        }
+        Ok(extra)
+    }
+}
+
+/// Open without creating, truncating or changing the file. On Windows a readable file can still
+/// have a handle that forbids replacement. Ask for the access a rename needs, not just a read.
+fn check_merge(path: &Path, append: bool) -> std::io::Result<()> {
+    let mut open = std::fs::File::options();
+    open.read(true).append(append);
+    #[cfg(windows)]
+    if !append {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        open.access_mode(windows_sys::Win32::Foundation::GENERIC_READ | DELETE);
+    }
+    open.open(path).map(drop)
+}
+
 /// The account of `personal-<account>.json`, the personal correction's file.
 fn account(name: &str) -> Option<u64> {
     personal::account_of(name)
+}
+
+fn confirmed(row: &Row) -> Option<i64> {
+    row.account.filter(|&id| id > 0 && !row.owner_inferred)
+}
+
+fn log_owner(name: &str, bytes: &[u8]) -> Option<i64> {
+    let packed;
+    let line = if name.ends_with(".pack") {
+        packed = radar_core::log_pack::head(bytes).ok()?;
+        packed.as_slice()
+    } else {
+        bytes.split(|&b| b == b'\n').next()?
+    };
+    let head: Value = serde_json::from_slice(line).ok()?;
+    radar_core::history::battle_owner(&head["battle"]).0
 }
 
 fn read_own(p: &Path) -> std::io::Result<Vec<u8>> {
@@ -694,6 +913,138 @@ mod tests {
     }
 
     #[test]
+    fn an_import_keeps_different_owners_at_the_same_second_apart() {
+        let [log_only, row_only, both, same, guessed] = ["20261201_100000", "20261201_110000", "20261201_120000", "20261201_130000", "20261201_140000"];
+        let (a, b) = (2_000_000_001i64, 2_000_000_002i64);
+        let row = |id: &str, owner: i64, inferred: bool| {
+            let mut r: Row = serde_json::from_str(&rows(&[id], 10000.0)).unwrap();
+            (r.account, r.owner_inferred, r.log) = (Some(owner), inferred, Default::default());
+            format!("{}\n", serde_json::to_string(&r).unwrap())
+        };
+        let log = |owner: i64| format!("{}\n", json!({"battle":{"allies":{"players":[{"is_self":true,"account_id":owner.to_string()}]},"win":{"margin":0.91}}}));
+        let mine = row(log_only, a, false) + &row(both, a, false) + &row(same, a, false) + &row(guessed, a, true)
+            + &row("20261201_150000", a, false);
+        let (data, _) = folder("owners", &[(RECENT, &mine), (&format!("{LOGS}/{row_only}.jsonl"), &log(a))]);
+        let table = Arc::new(radar_core::seen::Table::open(data.join(SEEN)));
+        let store = radar_core::recent::store::Store::open(data.join(RECENT)).with_seen(table.clone());
+        let backup = Backup::new(data.clone(), Arc::new(Recent::open(store)), Arc::default(), None);
+        let mut out = Writer::new(Vec::new(), AT);
+        out.add(RECENT, (row(row_only, b, false) + &row(both, b, false)).as_bytes()).unwrap();
+        out.add(&format!("{LOGS}/{log_only}.pack"), &radar_core::log_pack::pack(log(b).as_bytes()).unwrap()).unwrap();
+        for (id, owner) in [(both, b), (same, a), (guessed, b)] {
+            out.add(&format!("{LOGS}/{id}.jsonl"), log(owner).as_bytes()).unwrap();
+        }
+        let ids = [log_only, row_only, both, same];
+        let mut results: Map<String, Value> = ids.map(|id| (id.to_owned(), json!({"result":"win","duration":500}))).into_iter().collect();
+        results.insert("20261201_150000".into(), json!({"result":"loss","duration":600,"account":b}));
+        out.add(RESULTS, Value::Object(results).to_string().as_bytes()).unwrap();
+        out.add(SEEN, ids.map(|id| format!("{}\n", json!({"id":id,"p":[[a,1,1,500,10000,1,600]]}))).concat().as_bytes()).unwrap();
+        out.add(recorder::FILE, ids.map(|id| format!("{}\n", serde_json::to_string(&recorder::Opening::new(id, 0.7)).unwrap())).concat().as_bytes()).unwrap();
+        let zip = data.join("accounts.zip");
+        std::fs::write(&zip, out.finish().unwrap()).unwrap();
+
+        for expected in [2, 0] {
+            let said = run(&backup, true, &zip);
+            assert_eq!(said["logs"], expected, "{said}");
+            assert_eq!(said["rows"], 0);
+            backup.recent.sync_now(&[], &data.join(LOGS));
+        }
+        let reopened = radar_core::recent::store::Store::open(data.join(RECENT));
+        assert_eq!(reopened.rows(), backup.recent.rows());
+        let find = |id: &str| reopened.rows().iter().find(|r| r.id == id);
+        assert!(find(row_only).is_none());
+        assert_eq!(find(same).unwrap().log.forecast(), Some(0.91));
+        assert_eq!(confirmed(find(guessed).unwrap()), Some(b));
+        let results: Value = serde_json::from_slice(&std::fs::read(data.join(RESULTS)).unwrap()).unwrap();
+        assert!(results.get("20261201_150000").is_none(), "a result may be the only evidence of the foreign owner");
+        let openings = recorder::openings(&data.join(recorder::FILE));
+        for id in ids {
+            assert_eq!((results.get(id).is_some(), table.has(id), openings.contains_key(id)), (id == same, id == same, id == same));
+        }
+        for id in [log_only, both] {
+            assert_eq!(find(id).unwrap().log.forecast(), None);
+            assert!(radar_core::history::read_head(&data.join(LOGS), id).is_none());
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_log_does_not_turn_an_unknown_owner_into_a_match() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let id = "20261201_150000";
+        let file = format!("{LOGS}/{id}.jsonl");
+        let head = json!({"battle":{"allies":{"players":[{"is_self":true,"account_id":"2000000001"}]}}});
+        let (data, backup) = folder("locked-owner", &[(&file, &head.to_string())]);
+        let archive = |name: &str, account| {
+            let mut r: Row = serde_json::from_str(&rows(&[id], 10000.0)).unwrap();
+            r.account = Some(account);
+            let mut out = Writer::new(Vec::new(), AT);
+            out.add(RECENT, &serde_json::to_vec(&r).unwrap()).unwrap();
+            let zip = data.join(name);
+            std::fs::write(&zip, out.finish().unwrap()).unwrap();
+            zip
+        };
+        let wrong = archive("other.zip", 2_000_000_002);
+        let lock = std::fs::File::options().read(true).share_mode(0).open(data.join(&file)).unwrap();
+        let first = run(&backup, true, &wrong);
+        drop(lock);
+        assert!(backup.recent.rows().is_empty(), "{first}");
+        assert_eq!(run(&backup, true, &wrong)["rows"], 0);
+        assert_eq!(run(&backup, true, &archive("own.zip", 2_000_000_001))["rows"], 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn readable_damaged_logs_allow_missing_rows_and_results_to_be_restored() {
+        let ids = ["20261201_100000", "20261201_110000"];
+        let (data, backup) = folder("damaged-head", &[("live-log/20261201_100000.jsonl", ""), ("live-log/20261201_110000.jsonl", "{\"battle\":")]);
+        let mut out = Writer::new(Vec::new(), AT);
+        let mut restored = String::new();
+        for id in ids {
+            let mut r: Row = serde_json::from_str(&rows(&[id], 12345.0)).unwrap();
+            r.account = Some(2_000_000_001);
+            restored += &format!("{}\n", serde_json::to_string(&r).unwrap());
+        }
+        out.add(RECENT, restored.as_bytes()).unwrap();
+        let results: Map<String, Value> = ids.map(|id| (id.into(), json!({"result":"loss","duration":600}))).into_iter().collect();
+        out.add(RESULTS, &serde_json::to_vec(&results).unwrap()).unwrap();
+        let zip = data.join("restore.zip");
+        std::fs::write(&zip, out.finish().unwrap()).unwrap();
+        let said = run(&backup, true, &zip);
+        assert_eq!(said["rows"], 2, "{said}");
+        assert_eq!(said["results"], 2);
+        assert_eq!(backup.recent.rows().len(), 2);
+        assert_eq!(serde_json::from_slice::<Map<String, Value>>(&std::fs::read(data.join(RESULTS)).unwrap()).unwrap(), results);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_bad_crc_on_a_duplicate_log_does_not_abort_the_other_imports() {
+        let bad = "live-log/20261201_100000.jsonl";
+        let good = "live-log/20261201_110000.jsonl";
+        let mine = r#"{"battle":{"allies":{"players":[{"is_self":true,"account_id":"2000000001"}]}}}"#;
+        let (data, backup) = folder("duplicate-crc", &[(bad, mine)]);
+        let mut out = Writer::new(Vec::new(), AT);
+        out.add(bad, b"x").unwrap();
+        out.add(good, b"{}\n").unwrap();
+        let mut bytes = out.finish().unwrap();
+        bytes[30 + bad.len()] ^= 1; // first stored payload, after local header and name
+        let mut check = Archive::open(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(check.read(bad).unwrap_err().to_string().contains("CRC"));
+        let zip = data.join("duplicate.zip");
+        std::fs::write(&zip, &bytes).unwrap();
+        let said = run(&backup, true, &zip);
+        assert_eq!(said["logs"], 1, "{said}");
+        assert_eq!(std::fs::read_to_string(data.join(bad)).unwrap(), mine);
+        assert_eq!(std::fs::read(data.join(good)).unwrap(), b"{}\n");
+        let (fresh, empty) = folder("missing-crc", &[]);
+        assert!(run(&empty, true, &zip)["error"].is_string(), "a required log must still pass CRC");
+        std::fs::remove_dir_all(fresh).unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn an_empty_folder_takes_everything_and_then_equals_the_source() {
         let (from, theirs) = folder("whole", &[
             (RECENT, &rows(&["20261201_000000", "20261202_000000"], 2.0)),
@@ -722,6 +1073,27 @@ mod tests {
         assert_eq!(backup.recent.rows(), theirs.recent.rows());
         std::fs::remove_dir_all(&from).unwrap();
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// An export made while a log was being packed has it as .jsonl and .pack. Nothing here says who recorded it, and
+    /// the second copy is not a log of this machine: the battle was dropped without a word (2026-12-31).
+    #[test]
+    fn a_battle_whose_log_is_in_the_zip_twice_still_comes_in() {
+        let id = "20261215_100000";
+        let head = |account: &str| format!("{{\"battle\":{{\"mode\":\"pvp\",\"allies\":{{\"players\":[{{\"is_self\":true,\"account_id\":\"{account}\"}}]}}}}}}\n");
+        for owner in [None, Some("7")] {
+            let (data, backup) = folder(&format!("log-twice-{}", owner.is_some()), &[]);
+            let mut out = Writer::new(Vec::new(), AT);
+            out.add(&format!("live-log/{id}.jsonl"), head(owner.unwrap_or_default()).as_bytes()).unwrap();
+            out.add(&format!("live-log/{id}.pack"), b"packed").unwrap();
+            out.add(RESULTS, format!("{{\"{id}\":{{\"result\":\"win\",\"duration\":600}}}}").as_bytes()).unwrap();
+            let zip = data.join("a.zip");
+            std::fs::write(&zip, out.finish().unwrap()).unwrap();
+            let said = run(&backup, true, &zip);
+            assert_eq!((said["battles"].as_u64(), said["logs"].as_u64(), said["results"].as_u64()), (Some(1), Some(1), Some(1)), "{said}");
+            assert!(data.join(format!("live-log/{id}.jsonl")).exists() && !data.join(format!("live-log/{id}.pack")).exists());
+            std::fs::remove_dir_all(data).unwrap();
+        }
     }
 
     #[test]
@@ -776,22 +1148,22 @@ mod tests {
     #[test]
     fn write_new_falls_back_on_windows_unsupported_hard_link_errors() {
         let (data, backup) = folder("write_new_fallback", &[]);
+        let write_new = |name, bytes: &[u8], code| {
+            backup.publish_with(name, backup.stage(name, bytes).unwrap(), |_, _| Err(std::io::Error::from_raw_os_error(code)))
+        };
         // ERROR_INVALID_FUNCTION (1, FAT32/exFAT) and ERROR_NOT_SUPPORTED (50, SMB/network)
-        backup
-            .write_new_with("live-log/20261215_000001.jsonl", b"first\n", |_, _| Err(std::io::Error::from_raw_os_error(1)))
+        write_new("live-log/20261215_000001.jsonl", b"first\n", 1)
             .expect("os error 1 should fall back to create_new");
         assert_eq!(std::fs::read_to_string(data.join("live-log/20261215_000001.jsonl")).unwrap(), "first\n");
         assert!(!data.join("backup-import.tmp").exists());
 
-        backup
-            .write_new_with("live-log/20261215_000002.jsonl", b"second\n", |_, _| Err(std::io::Error::from_raw_os_error(50)))
+        write_new("live-log/20261215_000002.jsonl", b"second\n", 50)
             .expect("os error 50 should fall back to create_new");
         assert_eq!(std::fs::read_to_string(data.join("live-log/20261215_000002.jsonl")).unwrap(), "second\n");
         assert!(!data.join("backup-import.tmp").exists());
 
         // Existing file must never be overwritten even on fallback
-        let err = backup
-            .write_new_with("live-log/20261215_000001.jsonl", b"overwrite\n", |_, _| Err(std::io::Error::from_raw_os_error(1)))
+        let err = write_new("live-log/20261215_000001.jsonl", b"overwrite\n", 1)
             .unwrap_err();
         assert_eq!(err.downcast_ref::<std::io::Error>().map(|io| io.kind()), Some(ErrorKind::AlreadyExists));
         assert_eq!(std::fs::read_to_string(data.join("live-log/20261215_000001.jsonl")).unwrap(), "first\n");

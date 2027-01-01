@@ -366,6 +366,21 @@ fn commit_log(logs: &Path, staged: &Path, dest: &Path, account: i64) -> Result<L
 
 /// One import of the random battles since `since`. Returns how many it left for the next (their lookups failed for a
 /// reason that may pass).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
+pub(crate) async fn bench_once(
+    cfg: &Arc<Cfg>,
+    recent: &Arc<Recent>,
+    state: &Mutex<Served>,
+    status: &Arc<Status>,
+    since: i64,
+    read: &Arc<Read>,
+    fill: &Arc<Fill>,
+) -> Result<usize> {
+    once(cfg, recent, state, status, since, read, fill).await
+}
+
 async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, status: &Arc<Status>, since: i64, read: &Arc<Read>, fill: &Arc<Fill>) -> Result<usize> {
     let started = Instant::now();
     let logs = cfg.data.join("live-log");
@@ -528,8 +543,10 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
                     };
                 }
             }
+            let mut recorder = None;
             let committed = match done {
                 Ok(Staged::File { path, account }) => {
+                    recorder = Some(account);
                     let dest = self.logs.join(format!("{id}.jsonl"));
                     let res = commit_log(self.logs, &path, &dest, account);
                     let _ = radar_core::own::remove_dir_all(&self.stage.join(&id));
@@ -551,7 +568,7 @@ async fn once(cfg: &Arc<Cfg>, recent: &Arc<Recent>, state: &Mutex<Served>, statu
                     self.recent.recovery.revision.fetch_add(1, Ordering::Release);
                     // Only persist this battle's result into history-results.json (O(1) instead of rescanning all logs).
                     let _held = self.cfg.listing.lock().unwrap_or_else(|e| e.into_inner());
-                    history::record_result(&self.cfg.data.join("history-results.json"), &self.cfg.replays, &self.cfg.models.join("defs"), &id, outcome);
+                    history::record_result_for(&self.cfg.data.join("history-results.json"), &self.cfg.replays, &self.cfg.models.join("defs"), &id, outcome, recorder);
                 }
                 Err(e) => {
                     self.failed_ids.insert(id.clone());

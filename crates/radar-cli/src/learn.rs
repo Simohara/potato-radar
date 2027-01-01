@@ -1,5 +1,6 @@
 //! what the models were given of its players while it was played, kept in its log, or what was looked up of them
 //! afterwards (`import::seats_for_learning`: the user, 2026-12-17, "没有数据就主动去拉，有缓存就用缓存"). At the server's
+//! Each battle, import and round of lookups triggers another check for missing battles.
 use anyhow::{bail, Context, Result};
 use radar_core::live::{self, replay};
 use radar_core::plan_a::personal::{self, Adapter, Personal};
@@ -152,7 +153,7 @@ pub fn learn(game_dir: &Path, data: &Path, models: &Path, looked: &mut HashSet<S
         return Ok(0);
     }
     // only the first line of each log is read here, so a folder of replays without one costs nothing each time. A battle
-    // from before `unread_before` with seats was recorded here: it is learned again after a new build of the win module
+    // from before `unread_before` with seats was recorded here: it is learned again after a change of forecast version
     let before = store::unread_before(data);
     let mut waiting = 0;
     let files: Vec<(String, PathBuf, PlanView)> = files
@@ -441,6 +442,8 @@ mod tests {
     const KNOWN: &str = r#"{"players":[{"ally":true,"name":"Player_01","is_self":true,"status":0}],"session":[]}"#;
     const UNKNOWN: &str = r#"{"players":[{"ally":true,"name":"Player_01","is_self":true,"status":4},{"ally":true,"name":"Player_02","status":0}],"session":[]}"#;
 
+    
+
     #[test]
     fn a_battle_teaches_only_from_what_its_log_says_the_models_were_given() {
         if radar_model_sys::is_stub() { return; }
@@ -468,7 +471,7 @@ mod tests {
         learn(&game, &data, &models, &mut looked).unwrap();
         assert!(looked.contains("20261215_000001"));
         assert!(personal::read(&file, Mode::NoApi.hyper()).unwrap().pre.seen.iter().any(|s| s == "20261215_000001"));
-        // an import's bound later than it: a battle of ours is still learned again (a new build of the win module)
+        // an import's bound later than it: a battle of ours is still learned again after a reset
         radar_core::recent::store::move_unread_earlier(&data, "20261216_000000").unwrap();
         std::fs::remove_file(&file).unwrap();
         learn(&game, &data, &models, &mut HashSet::new()).unwrap();

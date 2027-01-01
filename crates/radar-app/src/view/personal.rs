@@ -1,10 +1,15 @@
-//! A local, per-account panel above the regular seven-day table.
+//! A local, per-account panel above the selected period's table.
 use super::{parts::*, *};
 use crate::recent::{
     Answer,
     goals::{Goals, Metric},
 };
 use radar_core::recent::profile::Record;
+
+fn mid_ell(pen: &mut Pen, text: &str, x: f32, c: f32, room: f32, ink: Ink) {
+    let lh = ink.0 * 1.5;
+    pen.ell(text, x, c - lh / 2.0 + base(lh, ink.0), room, Align::Left, ink);
+}
 
 fn button(pen: &mut Pen, v: &View, rect: Rect, hit: Hit, label: &str) {
     pen.fill(
@@ -299,7 +304,7 @@ fn chart(pen: &mut Pen, p: &recent::goals::Personal, goals: &Goals, summary: &re
             let rooms = period
                 .and_then(|key| summary.periods.get(key)?.as_ref()?.lean)
                 .or_else(|| room_stats(&p.profile.pace(count)));
-            return super::stats::win_plot(pen, &active, rooms, false, v, start - 8., Some(goals));
+            return super::stats::win_plot(pen, &active, rooms, v, start - 8., goals);
         }
     }
     let height = 158.;

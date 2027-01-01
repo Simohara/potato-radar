@@ -649,3 +649,195 @@ fn inspect_fast_and_extract_modes() {
     let full = extract_mode(&packed, ExtractMode::Full).unwrap();
     assert_eq!(full, unpack(&packed).unwrap());
 }
+
+/// What a frame's digest costs, part by part: RADAR_LINE_DUMP is a log of frames (one JSON line each).
+#[test]
+#[ignore = "RADAR_LINE_DUMP: times canonical_reread and the digest on real frames"]
+fn canonical_speed() {
+    use sha2::{Digest, Sha256};
+    let text = std::fs::read_to_string(std::env::var_os("RADAR_LINE_DUMP").unwrap()).unwrap();
+    let lines: Vec<Value> = text.lines().skip(1).filter_map(|l| serde_json::from_str(l).ok()).collect();
+    fn count(v: &Value, n: &mut [usize; 4]) {
+        match v {
+            Value::Number(x) => n[usize::from(x.is_f64())] += 1,
+            Value::Array(a) => a.iter().for_each(|x| count(x, n)),
+            Value::Object(m) => m.values().for_each(|x| {
+                n[2] += 1;
+                count(x, n)
+            }),
+            _ => n[3] += 1,
+        }
+    }
+    let mut n = [0; 4];
+    lines.iter().for_each(|l| count(l, &mut n));
+    let (mut out, mut bytes) = (Vec::new(), 0);
+    let time = |f: &mut dyn FnMut()| {
+        let t = std::time::Instant::now();
+        (0..20).for_each(|_| f());
+        t.elapsed().as_secs_f64() * 1e6 / 20.0 / lines.len() as f64
+    };
+    let reread_us = time(&mut || {
+        for l in &lines {
+            out.clear();
+            canonical_reread(l, &mut out).unwrap();
+            bytes += out.len();
+        }
+    });
+    let plain_us = time(&mut || {
+        for l in &lines {
+            out.clear();
+            canonical(l, &mut out);
+        }
+    });
+    let sha_us = time(&mut || {
+        for _ in &lines {
+            std::hint::black_box(Sha256::digest(&out));
+        }
+    });
+    let unsteady = lines.iter().map(|l| {
+        fn walk(v: &Value, n: &mut usize) {
+            match v {
+                Value::Number(x) if x.is_f64() => *n += usize::from(!steady(x.as_f64().unwrap(), 0)),
+                Value::Array(a) => a.iter().for_each(|x| walk(x, n)),
+                Value::Object(m) => m.values().for_each(|x| walk(x, n)),
+                _ => {}
+            }
+        }
+        let mut n = 0;
+        walk(l, &mut n);
+        n
+    }).sum::<usize>();
+    let per = |x: usize| x as f64 / lines.len() as f64;
+    println!(
+        "{} frames; per frame: {:.0} ints {:.0} floats {:.0} keys {:.0} others; {:.0} canonical bytes; reread {reread_us:.1} us, plain {plain_us:.1} us, sha256 {sha_us:.1} us; floats not steady without a scale {:.1}",
+        lines.len(), per(n[0]), per(n[1]), per(n[2]), per(n[3]), bytes as f64 / 20.0 / lines.len() as f64, per(unsteady)
+    );
+}
+
+/// `canonical` as it was before it went by states: the rule a string of the keys so far, looked up for every number.
+/// The stakes of every log written so far were made of these bytes.
+fn canonical_by_rule(v: &Value, rule: &mut String, out: &mut Vec<u8>) {
+    let bytes = |tag: u8, b: &[u8], out: &mut Vec<u8>| {
+        out.push(tag);
+        out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        out.extend_from_slice(b);
+    };
+    match v {
+        Value::Null => out.push(0),
+        Value::Bool(b) => out.push(1 + *b as u8),
+        Value::Number(n) => {
+            let scale = scale(rule);
+            let stepped = match n.as_f64() {
+                Some(f) if n.is_f64() => steps(f, scale),
+                _ => n.as_i64().filter(|_| scale < 0).and_then(|i| steps(i as f64, scale)),
+            };
+            let whole = n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9e15).map(|f| f as i64));
+            match (stepped, whole, n.as_u64()) {
+                (Some(k), _, _) => bytes(3, &k.to_le_bytes(), out),
+                (None, Some(i), _) => bytes(4, &i.to_le_bytes(), out),
+                (None, None, Some(u)) => bytes(5, &u.to_le_bytes(), out),
+                _ => bytes(6, &(n.as_f64().unwrap_or_default() as f32).to_bits().to_le_bytes(), out),
+            }
+        }
+        Value::String(s) => bytes(7, s.as_bytes(), out),
+        Value::Array(list) => {
+            bytes(8, &(list.len() as u64).to_le_bytes(), out);
+            list.iter().for_each(|x| canonical_by_rule(x, rule, out));
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().filter(|k| !(rule.is_empty() && *k == "stake" || rule == SHIP && *k == "per_bar")).collect();
+            keys.sort();
+            bytes(9, &(keys.len() as u64).to_le_bytes(), out);
+            for key in keys {
+                bytes(7, key.as_bytes(), out);
+                let len = rule.len();
+                if len > 0 {
+                    rule.push('.');
+                }
+                rule.push_str(key);
+                canonical_by_rule(&map[key], rule, out);
+                rule.truncate(len);
+            }
+        }
+    }
+}
+
+fn by_rule(v: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    canonical_by_rule(v, &mut String::new(), &mut out);
+    out
+}
+
+/// A frame with `x` under every rule, beside every rule, and under keys that only look like one: a rule is the keys
+/// joined by dots, so a key with a dot in it or an empty key makes one too.
+fn frame_of(x: &Value) -> Value {
+    let leaf = json!([x, [x], { "inner": x }]);
+    let mut frame = json!({
+        "stake": "ab", "zz": x, "live.p": x, "rest.p": leaf, "live.ship_weights": {"hp": x, "per_bar": x}, "": {"stake": x, "clock": x, "": {"live.p": x}},
+        "live": {"": x, "own.with": x, "ship_weights.hp": x, "stake": x, "per_bar": x, "p.q": x, "unknown": {"deep": leaf}, "ship_weights": [{"z": x, "per_bar": leaf, "hp": leaf, "dp": x, "a": {"hp": x}}, {"per_bar": x}]},
+        "rest": {"q": x, "": {"p": x}},
+    });
+    for (rule, _) in SCALES.iter().filter(|(rule, _)| !rule.starts_with(SHIP)) {
+        let mut at = &mut frame;
+        for key in rule.split('.') {
+            at = &mut at[key];
+        }
+        *at = leaf.clone();
+    }
+    frame
+}
+
+/// Numbers that reach every way `canonical` writes one, and a few thousand more.
+fn numbers() -> Vec<Value> {
+    let mut all = vec![json!(null), json!(true), json!("s"), json!(0), json!(-1), json!(7), json!(i64::MIN), json!(i64::MAX), json!(u64::MAX), json!(9_000_000_000_000_000_i64)];
+    let floats = [0.0, -0.0, 0.5, 2.5, -2.5, 1e-7, 0.1 + 0.2, 123_456.789, 5.405180931091309, 1e15, 8.99e14, 9e14, 9e15, 1e16, 2f64.powi(53), 1e300, f64::MAX, f64::MIN_POSITIVE, 5e-324, 3.5e-46, 1.0000000000000002];
+    all.extend(floats.iter().flat_map(|f| [json!(f), json!(-f)]));
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for n in 0..3000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        match n % 3 {
+            0 => all.extend(Some(f64::from_bits(x)).filter(|f| f.is_finite()).map(|f| json!(f))),
+            1 => all.push(json!((x >> 11) as f64 / (1u64 << 53) as f64 * 3000.0)),
+            _ => all.push(json!(x as i64 >> (x % 60))),
+        }
+    }
+    all
+}
+
+#[test]
+fn canonical_by_states_writes_the_bytes_it_wrote_by_rule() {
+    for x in numbers() {
+        let frame = frame_of(&x);
+        let mut got = Vec::new();
+        canonical(&frame, &mut got);
+        assert!(got == by_rule(&frame), "{x}");
+    }
+    // every rule is a state with its scale, and the ship's is the one that leaves per_bar out
+    let rules = rules();
+    for (rule, scale) in SCALES {
+        let state = rule.split('.').fold(0, |state, key| rules.next(state, key));
+        assert_eq!(rules.scale(state), *scale, "{rule}");
+    }
+    assert_eq!(rules.next(rules.next(0, "live"), "ship_weights"), rules.ship);
+}
+
+#[test]
+fn canonical_reread_is_canonical_of_the_text_read_back() {
+    for x in numbers() {
+        let frame = frame_of(&x);
+        let back = serde_json::from_slice::<Value>(&serde_json::to_vec(&frame).unwrap()).ok().map(|v| by_rule(&v));
+        let mut got = Vec::new();
+        assert!(canonical_reread(&frame, &mut got).map(|()| got) == back, "{x}");
+    }
+    // serde_json reads back no text nested deeper than 127, wherever the nesting is: neither does this
+    let nested = |depth: usize, inner: Value| (0..depth).fold(inner, |v, n| if n % 2 == 0 { json!([v]) } else { json!({ "live": v }) });
+    for (depth, inner) in [(126, json!(1.5)), (127, json!(1.5)), (128, json!(1.5)), (126, json!({"per_bar": [1.5]})), (126, json!({"per_bar": [[1.5]]}))] {
+        for top in [nested(depth, inner.clone()), json!({ "stake": nested(depth - 1, inner.clone()) }), json!({"live": {"ship_weights": {"per_bar": nested(depth - 2, inner.clone())}}})] {
+            let back = serde_json::from_slice::<Value>(&serde_json::to_vec(&top).unwrap()).ok().map(|v| by_rule(&v));
+            let mut got = Vec::new();
+            assert!(canonical_reread(&top, &mut got).map(|()| got) == back, "depth {depth}");
+        }
+    }
+    assert!(serde_json::from_slice::<Value>(&serde_json::to_vec(&nested(127, json!(1))).unwrap()).is_ok());
+    assert!(serde_json::from_slice::<Value>(&serde_json::to_vec(&nested(128, json!(1))).unwrap()).is_err());
+}

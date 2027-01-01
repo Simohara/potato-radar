@@ -129,6 +129,11 @@ pub async fn ship_modes_with(http: &Http, region: crate::game::Region, id: &str,
     requests::ship_modes(http, region, id, ship_id).await
 }
 
+/// The same from Yuyuko, which does not follow every account.
+pub async fn yuyuko_ship_modes(http: &Http, region: crate::game::Region, id: &str, ship_id: &str) -> Result<ShipModes> {
+    requests::yuyuko_ship_modes(http, region, id, ship_id).await
+}
+
 /// On-demand per-ship division modes using a fresh Vortex HTTP client.
 pub async fn ship_modes(region: crate::game::Region, id: &str, ship_id: &str) -> Result<ShipModes> {
     requests::ship_modes(&Http::new(ApiConfig::vortex())?, region, id, ship_id).await

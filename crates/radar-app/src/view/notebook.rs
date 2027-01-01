@@ -4,16 +4,16 @@ use radar_core::notes::{Line, Notes, QUICK};
 
 /// 小本本's colour: its chips ticked, and the sticker.
 pub(super) const NOTE: Color = Color::hex(0x0e7c86, 1.0);
-const CHIP_INK: (f32, u16) = (13.0, 600);
+const CHIP_INK: (f32, u16) = (grid::NOTE, 600);
+/// From one row of chips to the next.
+const CHIP_STEP: f32 = LH + S2;
 /// The ＋记一条 box, and a line.
-const BOX: f32 = 28.0;
-const LINE_H: f32 = 26.0;
+const LINE_H: f32 = LH + S1;
 /// Lines shown before 展开全部.
 const SHOWN: usize = 5;
-/// A row of the page's list, a section header, and how many appear under 最近.
-const ROW: f32 = 56.0;
-const ROW_SHORT: f32 = 36.0;
-const HEADER: f32 = 44.0;
+/// A person of the page's list, with his newest line and without one, and how many appear under 最近.
+const PERSON: f32 = S2 + LH + LH_NOTE + S2;
+const PERSON_SHORT: f32 = 36.0;
 pub(crate) const RECENT: usize = 10;
 
 /// A tag as drawn: the quick ones are the program's words and go into the window's language, the user's stay his.
@@ -33,14 +33,14 @@ pub(super) fn meta(pen: &Pen, l: &Line) -> String {
 fn chips(pen: &Pen, choices: &[&str], width: f32) -> (Vec<Rect>, f32) {
     let (mut x, mut y, mut at) = (0.0, 0.0, Vec::new());
     for text in choices.iter().map(|t| tag_text(t)).chain([crate::lang::t("＋自定义").into_owned()]) {
-        let w = pen.wide(&text, (CHIP_INK.0, CHIP_INK.1, INK)) + 16.0;
+        let w = pen.wide(&text, (CHIP_INK.0, CHIP_INK.1, INK)) + 2.0 * S2;
         if x > 0.0 && x + w > width {
-            (x, y) = (0.0, y + 30.0);
+            (x, y) = (0.0, y + CHIP_STEP);
         }
-        at.push(Rect::new(x, y, w, 24.0));
-        x += w + 6.0;
+        at.push(Rect::new(x, y, w, LH));
+        x += w + S2;
     }
-    (at, y + 24.0)
+    (at, y + LH)
 }
 
 /// How many of his lines are on show, and whether there are more than `SHOWN`.
@@ -54,11 +54,12 @@ pub(super) fn panel_height(pen: &Pen, notes: &Notes, account: &str, width: f32, 
     let (_, high) = chips(pen, &notes.choices(account), width);
     let (lines, more) = shown(notes, account, all);
     let drop = usize::from(notes.get(account).is_some());
-    high + 6.0 + BOX + 4.0 + (lines + usize::from(more) + drop) as f32 * LINE_H
+    high + S2 + LINE_H + S1 + (lines + usize::from(more) + drop) as f32 * LINE_H
 }
 
 /// His tags to tick, ＋记一条, then his lines newest first: grey date · map · ship, what was written (a click opens the
-/// system's box on it, app/input.rs; blank takes it away), ✕; past five, 展开全部(n). Returns its bottom.
+/// system's box on it, app/input.rs; blank takes it away), ✕; past five, 展开全部(n). All its texts stand on `x` and
+/// `x + width`, the boxes under a line of text reach `S2` past them. Returns its bottom.
 pub(super) fn panel(pen: &mut Pen, v: &View, notes: &Notes, account: &str, x: f32, y: f32, width: f32) -> f32 {
     let note = notes.get(account);
     let choices = notes.choices(account);
@@ -77,47 +78,48 @@ pub(super) fn panel(pen: &mut Pen, v: &View, notes: &Notes, account: &str, x: f3
             _ => (Color { a: if hover { 0.18 } else { 0.08 }, ..NOTE }, NOTE),
         };
         pen.fill(r.x, r.y, r.w, r.h, 4.0, ground);
-        pen.put(&text, r.x + r.w / 2.0, r.y + base(24.0, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, ink));
+        pen.put(&text, r.x + r.w / 2.0, r.y + base(LH, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, ink));
         pen.hit(r, hit);
     }
-    let add = Rect::new(x, y + high + 6.0, width, BOX - 2.0);
+    let add = Rect::new(x - S2, y + high + S2, width + 2.0 * S2, LINE_H);
     pen.fill(add.x, add.y, add.w, add.h, 4.0, if v.hover == Some(Hit::NoteAdd) { WHITE } else { Color { a: 0.7, ..WHITE } });
-    pen.ell("＋记一条：回车保存，Esc 取消", add.x + 8.0, add.y + base(add.h, 14.0), add.w - 16.0, Align::Left, (14.0, 400, MUTE));
+    pen.ell("＋记一条", x, add.y + base(add.h, TEXT), width, Align::Left, (TEXT, 400, MUTE));
     pen.hit(add, Hit::NoteAdd);
-    let mut y = add.y + BOX + 4.0;
+    let mut y = add.bottom() + S1;
     let (count, more) = shown(notes, account, v.note_all);
+    let grey = (grid::NOTE, 400, MUTE);
+    // what was written starts on one edge too, clear of the widest date
+    let most = (width * 0.44).min(240.0);
+    let from = x + S3 + note.into_iter().flat_map(|n| &n.lines).take(count).map(|l| pen.wide(&meta(pen, l), grey)).fold(0.0, f32::max).min(most);
     for (i, l) in note.into_iter().flat_map(|n| &n.lines).take(count).enumerate() {
-        let row = Rect::new(x, y, width, LINE_H);
         let (edit, del) = (Hit::NoteEdit(i), Hit::NoteDel(i));
+        let row = Rect::new(x - S2, y, width + S2 - S6, LINE_H);
         if v.hover == Some(edit) {
-            pen.fill(row.x, row.y + 1.0, row.w - 24.0, row.h - 2.0, 4.0, Color { a: 0.7, ..WHITE });
+            pen.fill(row.x, row.y, row.w, row.h, 4.0, Color { a: 0.7, ..WHITE });
         }
-        let baseline = row.y + base(LINE_H, 14.0);
+        let baseline = y + base(LINE_H, TEXT);
         let said = meta(pen, l);
-        let grey = (12.0, 400, MUTE);
-        let w = pen.cut(&said, row.x + 8.0, baseline, (row.w * 0.4).min(220.0), Align::Left, grey);
-        let from = row.x + 8.0 + w + 10.0;
-        pen.cut(&l.text, from, baseline, row.right() - 28.0 - from, Align::Left, (14.0, 400, INK));
-        pen.hit(Rect::new(row.x, row.y, row.w - 24.0, row.h), edit);
-        let cross = Rect::new(row.right() - 22.0, row.y + 3.0, 20.0, 20.0);
-        pen.put("✕", cross.x + 10.0, cross.y + base(20.0, 12.0), Align::Center, (12.0, 600, if v.hover == Some(del) { THEM } else { MUTE }));
-        pen.hit(cross, del);
+        pen.cut(&said, x, baseline, most, Align::Left, grey);
+        pen.cut(&l.text, from, baseline, row.right() - S1 - from, Align::Left, (TEXT, 400, INK));
+        pen.hit(row, edit);
+        pen.put("✕", x + width, baseline, Align::Right, (grid::NOTE, 400, if v.hover == Some(del) { THEM } else { MUTE }));
+        pen.hit(Rect::new(x + width - LH_NOTE, y + S1, S6, LH_NOTE), del);
         y += LINE_H;
     }
     if more {
         let n = note.map_or(0, |n| n.lines.len());
         let text = if v.note_all { crate::lang::t("收起").into_owned() } else { format!("{}({n})", crate::lang::t("展开全部")) };
-        let ink = (13.0, 500, if v.hover == Some(Hit::NoteAll) { INK } else { LINK });
+        let ink = (grid::NOTE, 400, if v.hover == Some(Hit::NoteAll) { INK } else { LINK });
         let w = pen.wide(&text, ink);
-        pen.put(&text, x + 8.0, y + base(LINE_H, 13.0), Align::Left, ink);
-        pen.hit(Rect::new(x + 4.0, y, w + 8.0, LINE_H), Hit::NoteAll);
+        pen.put(&text, x, y + base(LINE_H, ink.0), Align::Left, ink);
+        pen.hit(Rect::new(x - S1, y, w + S2, LINE_H), Hit::NoteAll);
         y += LINE_H;
     }
     if note.is_some() {
-        let ink = (13.0, 500, if v.hover == Some(Hit::BookDropPerson) { THEM } else { MUTE });
+        let ink = (grid::NOTE, 400, if v.hover == Some(Hit::BookDropPerson) { THEM } else { MUTE });
         let w = pen.width("从小本本删除", ink);
-        pen.text("从小本本删除", x + 8.0, y + base(LINE_H, 13.0), Align::Left, ink);
-        pen.hit(Rect::new(x + 4.0, y, w + 8.0, LINE_H), Hit::BookDropPerson);
+        pen.text("从小本本删除", x, y + base(LINE_H, ink.0), Align::Left, ink);
+        pen.hit(Rect::new(x - S1, y, w + S2, LINE_H), Hit::BookDropPerson);
         y += LINE_H;
     }
     y
@@ -140,6 +142,18 @@ pub(crate) fn target_choices<'a>(notes: &'a Notes, orig: &'a str, current: &'a s
     all
 }
 
+/// 导入选中的, its right edge at `right`.
+fn take(pen: &mut Pen, v: &View, right: f32, top: f32) {
+    let ink = (TEXT, 600, WHITE);
+    let w = pen.width("导入选中的", ink) + 2.0 * S4;
+    let r = Rect::new(right - w, top, w, TAKE_H);
+    let ground = if v.pick == 0 { Color { a: 0.3, ..INK } } else if v.hover == Some(Hit::Take) { EVEN } else { NOTE };
+    pen.fill(r.x, r.y, r.w, r.h, 6.0, ground);
+    pen.text("导入选中的", r.x + r.w / 2.0, r.y + base(TAKE_H, ink.0), Align::Center, ink);
+    pen.hit(r, Hit::Take);
+}
+const TAKE_H: f32 = 32.0;
+
 /// The groups read from the game (or ApeRadar WatchList), each with how many are in it, to tick; then 导入选中的.
 /// When `d.found_targets` is populated (WatchList import), each category row also lets the user pick which tag to
 /// import it as (including existing `QUICK` / custom tags or a new custom tag). Returns its bottom.
@@ -147,91 +161,84 @@ fn picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32, y: f32, 
     if !d.found_targets.is_empty() {
         return watchlist_picker(pen, d, v, notes, left, y, width);
     }
-    let (x0, room) = (left + 16.0, width - 32.0);
+    let (x0, room) = (left + INSET, width - 2.0 * INSET);
     let ink = (CHIP_INK.0, CHIP_INK.1, INK);
     let labels: Vec<String> = d.found.iter().take(32).map(|g| format!("{} {}", g.tag, g.people.len())).collect();
     let (mut rects, mut x, mut row) = (Vec::new(), 0.0, 0.0);
     for l in &labels {
-        let w = pen.wide(l, ink) + 16.0;
+        let w = pen.wide(l, ink) + 2.0 * S2;
         if x > 0.0 && x + w > room {
-            (x, row) = (0.0, row + 30.0);
+            (x, row) = (0.0, row + CHIP_STEP);
         }
-        rects.push(Rect::new(x0 + x, row, w, 24.0));
-        x += w + 6.0;
+        rects.push(Rect::new(x0 + x, row, w, LH));
+        x += w + S2;
     }
-    let chips_at = y + 12.0 + 20.0 + 8.0;
-    let button = chips_at + row + 24.0 + 12.0;
-    let high = button + 32.0 + 12.0 - y;
-    pen.fill(left, y, width, high, 8.0, WHITE);
-    pen.text("选要导入的分组，再点「导入选中的」", x0, y + 12.0 + base(20.0, 14.0), Align::Left, (14.0, 400, MUTE));
+    let button = y + S3 + row + LH + S3;
+    let high = button + TAKE_H + S3 - y;
+    pen.fill(left, y, width, high, RADIUS, WHITE);
     for (i, (r, l)) in rects.iter().zip(&labels).enumerate() {
-        let r = Rect::new(r.x, chips_at + r.y, r.w, r.h);
+        let r = Rect::new(r.x, y + S3 + r.y, r.w, r.h);
         let (hit, ticked) = (Hit::Group(i), v.pick & (1 << i) != 0);
         let a = if v.hover == Some(hit) { 0.18 } else { 0.08 };
         let (ground, color) = if ticked { (NOTE, WHITE) } else { (Color { a, ..NOTE }, NOTE) };
         pen.fill(r.x, r.y, r.w, r.h, 4.0, ground);
-        pen.put(l, r.x + r.w / 2.0, r.y + base(24.0, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, color));
+        pen.put(l, r.x + r.w / 2.0, r.y + base(LH, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, color));
         pen.hit(r, hit);
     }
-    let text = (14.0, 600, WHITE);
-    let tw = pen.width("导入选中的", text) + 32.0;
-    let r = Rect::new(left + width - 16.0 - tw, button, tw, 32.0);
-    let ground = if v.pick == 0 { Color { a: 0.3, ..INK } } else if v.hover == Some(Hit::Take) { EVEN } else { NOTE };
-    pen.fill(r.x, r.y, r.w, r.h, 6.0, ground);
-    pen.text("导入选中的", r.x + r.w / 2.0, r.y + base(32.0, 14.0), Align::Center, text);
-    pen.hit(r, Hit::Take);
+    take(pen, v, x0 + room, button);
     y + high
 }
 
 /// WatchList group picker: one row per category with toggle chip on the left and clickable target-tag selector on the right.
 fn watchlist_picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32, y: f32, width: f32) -> f32 {
-    let (x0, room) = (left + 16.0, width - 32.0);
+    let (x0, room) = (left + INSET, width - 2.0 * INSET);
+    // the chips of an open drawer, `S2` inside it
+    let drawer = (room - 2.0 * S2).max(80.0);
     let count = d.found.len().min(32);
     // Measure total height first so we can draw the white card background before its contents.
     let mut row_drawer_h = Vec::with_capacity(count);
-    let mut content_h = 12.0 + 20.0 + 10.0;
+    let mut content_h = S3;
     for i in 0..count {
-        content_h += 30.0;
+        content_h += CHIP_STEP;
         let dh = if v.map_open == Some(i) {
             let cur = d.found_targets.get(i).map(String::as_str).unwrap_or(d.found[i].tag.as_str());
             let list = target_choices(notes, &d.found[i].tag, cur);
-            let (_, ch) = chips(pen, &list, (room - 24.0).max(80.0));
-            ch + 18.0
+            let (_, ch) = chips(pen, &list, drawer);
+            ch + 3.0 * S2
         } else {
             0.0
         };
         row_drawer_h.push(dh);
         content_h += dh;
     }
-    let button = y + content_h + 6.0;
-    let high = button + 32.0 + 12.0 - y;
-    pen.fill(left, y, width, high, 8.0, WHITE);
-    pen.text("选要导入的分组，点右侧标签可改导入后的标签", x0, y + 12.0 + base(20.0, 14.0), Align::Left, (14.0, 400, MUTE));
+    let button = y + content_h + S1;
+    let high = button + TAKE_H + S3 - y;
+    pen.fill(left, y, width, high, RADIUS, WHITE);
 
-    let mut cur_y = y + 12.0 + 20.0 + 10.0;
+    let mut cur_y = y + S3;
     let chip_ink = (CHIP_INK.0, CHIP_INK.1, INK);
-    let arrow_w = pen.wide("→", (13.0, 400, MUTE));
+    let arrow_w = pen.wide("→", (grid::NOTE, 400, MUTE));
     for (i, g) in d.found.iter().take(count).enumerate() {
         let label = format!("{} {}", g.tag, g.people.len());
-        let lw = pen.wide(&label, chip_ink) + 16.0;
-        let gr = Rect::new(x0, cur_y, lw, 24.0);
+        let lw = pen.wide(&label, chip_ink) + 2.0 * S2;
+        let gr = Rect::new(x0, cur_y, lw, LH);
         let (ghit, ticked) = (Hit::Group(i), v.pick & (1 << i) != 0);
         let ga = if v.hover == Some(ghit) { 0.18 } else { 0.08 };
         let (gground, gcolor) = if ticked { (NOTE, WHITE) } else { (Color { a: ga, ..NOTE }, NOTE) };
         pen.fill(gr.x, gr.y, gr.w, gr.h, 4.0, gground);
-        pen.put(&label, gr.x + gr.w / 2.0, gr.y + base(24.0, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, gcolor));
+        pen.put(&label, gr.x + gr.w / 2.0, gr.y + base(LH, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, gcolor));
         pen.hit(gr, ghit);
 
-        let arrow_x = gr.right() + 10.0;
-        pen.put("→", arrow_x, cur_y + base(24.0, 13.0), Align::Left, (13.0, 400, MUTE));
+        let arrow_x = gr.right() + S2;
+        pen.put("→", arrow_x, cur_y + base(LH, grid::NOTE), Align::Left, (grid::NOTE, 400, MUTE));
 
         let target = d.found_targets.get(i).map(String::as_str).unwrap_or(g.tag.as_str());
         let open = v.map_open == Some(i);
         let remapped = target != g.tag;
         let tlabel = format!("{} {}", tag_text(target), if open { "▴" } else { "▾" });
-        let tw = pen.wide(&tlabel, chip_ink) + 16.0;
-        let tx = arrow_x + arrow_w + 10.0;
-        let tr = Rect::new(tx, cur_y, tw.min((left + width - 16.0 - tx).max(40.0)), 24.0);
+        let tw = pen.wide(&tlabel, chip_ink) + 2.0 * S2;
+        let tx = arrow_x + arrow_w + S2;
+        let tr = Rect::new(tx, cur_y, tw.min((x0 + room - tx).max(40.0)), LH);
         let mhit = Hit::MapTag(i);
         let mhover = v.hover == Some(mhit);
         let (tground, tcolor) = if open || remapped {
@@ -240,19 +247,17 @@ fn watchlist_picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32
             (Color { a: if mhover { 0.12 } else { 0.06 }, ..INK }, INK)
         };
         pen.fill(tr.x, tr.y, tr.w, tr.h, 4.0, tground);
-        pen.put(&tlabel, tr.x + tr.w / 2.0, tr.y + base(24.0, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, tcolor));
+        pen.put(&tlabel, tr.x + tr.w / 2.0, tr.y + base(LH, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, tcolor));
         pen.hit(tr, mhit);
 
-        cur_y += 30.0;
+        cur_y += CHIP_STEP;
         if open {
             let dh = row_drawer_h[i];
-            let box_x = x0 + 8.0;
-            let box_w = (room - 8.0).max(96.0);
-            pen.fill(box_x, cur_y, box_w, dh - 6.0, 6.0, HOVER);
+            pen.fill(x0, cur_y, drawer + 2.0 * S2, dh - S2, 6.0, HOVER);
             let list = target_choices(notes, &g.tag, target);
-            let (at, _) = chips(pen, &list, (room - 24.0).max(80.0));
+            let (at, _) = chips(pen, &list, drawer);
             for (j, r) in at.iter().enumerate() {
-                let r = Rect::new(box_x + 8.0 + r.x, cur_y + 6.0 + r.y, r.w, r.h);
+                let r = Rect::new(x0 + S2 + r.x, cur_y + S2 + r.y, r.w, r.h);
                 let (hit, text, selected) = match list.get(j) {
                     Some(t) => (Hit::PickTarget(i, j), tag_text(t), *t == target),
                     None => (Hit::PickTargetCustom(i), crate::lang::t("＋自定义").into_owned(), false),
@@ -264,20 +269,14 @@ fn watchlist_picker(pen: &mut Pen, d: &Lists, v: &View, notes: &Notes, left: f32
                     _ => (Color { a: if hover { 0.18 } else { 0.08 }, ..NOTE }, NOTE),
                 };
                 pen.fill(r.x, r.y, r.w, r.h, 4.0, ground);
-                pen.put(&text, r.x + r.w / 2.0, r.y + base(24.0, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, ink));
+                pen.put(&text, r.x + r.w / 2.0, r.y + base(LH, CHIP_INK.0), Align::Center, (CHIP_INK.0, CHIP_INK.1, ink));
                 pen.hit(r, hit);
             }
             cur_y += dh;
         }
     }
 
-    let text = (14.0, 600, WHITE);
-    let tw = pen.width("导入选中的", text) + 32.0;
-    let r = Rect::new(left + width - 16.0 - tw, button, tw, 32.0);
-    let ground = if v.pick == 0 { Color { a: 0.3, ..INK } } else if v.hover == Some(Hit::Take) { EVEN } else { NOTE };
-    pen.fill(r.x, r.y, r.w, r.h, 6.0, ground);
-    pen.text("导入选中的", r.x + r.w / 2.0, r.y + base(32.0, 14.0), Align::Center, text);
-    pen.hit(r, Hit::Take);
+    take(pen, v, x0 + room, button);
     y + high
 }
 
@@ -408,45 +407,45 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
     pen.fill(0.0, 0.0, w, h, 0.0, Color { a: 0.45 * bg_a, ..INK });
     // wider in a wider window: fewer lines
     let wide = (w - 48.0).clamp(520.0, 680.0);
-    const PAD: f32 = 24.0;
-    let room = wide - 2.0 * PAD;
-    let say = (15.0, 400, INK);
-    let warn = (15.0, 600, THEM);
+    const BUTTON: f32 = 36.0;
+    let room = wide - 2.0 * S6;
+    let say = (TEXT, 400, INK);
+    let warn = (TEXT, 400, THEM);
     let first: Vec<Vec<String>> = says.iter().map(|s| wrap(s, room, &|t| pen.wide(t, say))).collect();
     let warns: Vec<Vec<String>> = warns.iter().map(|s| wrap(s, room, &|t| pen.wide(t, warn))).collect();
     let lines = first.iter().chain(&warns).map(Vec::len).sum::<usize>();
-    let path_h = if show_path { 22.0 } else { 0.0 };
-    let height = PAD + 30.0 + 12.0 + 22.0 * lines as f32 + 8.0 * (first.len() + warns.len()) as f32 + path_h + 20.0 + 36.0 + PAD;
+    let path_h = if show_path { LH_NOTE } else { 0.0 };
+    let height = S6 + LH + S3 + LH * lines as f32 + S2 * (first.len() + warns.len()) as f32 + path_h + S4 + BUTTON + S6;
     // no taller than the window: in a low one the text is cut above the answers, which stay in sight
     let height = height.min(h - 16.0);
     let (left, top) = ((w - wide) / 2.0, ((h - height) / 2.0).max(8.0));
-    let (x, right) = (left + PAD, left + wide - PAD);
-    let buttons = top + height - PAD - 36.0;
+    let (x, right) = (left + S6, left + wide - S6);
+    let buttons = top + height - S6 - BUTTON;
     pen.with_group(0.0, 10.0 * (1.0 - card_s), 0.96 + 0.04 * card_s, (left + wide / 2.0, top + height / 2.0), card_a, |pen| {
         pen.fill(left, top, wide, height, 12.0, WHITE);
         let whole = pen.clip;
-        let text = Rect::new(left, top, wide, (buttons - 20.0 - top).max(0.0));
+        let text = Rect::new(left, top, wide, (buttons - S4 - top).max(0.0));
         pen.item(Kind::PushClip { rect: text, radius: 0.0 });
         pen.clip = super::parts::within(text, whole);
-        pen.cut(&title, x, top + PAD + base(30.0, 20.0), room, Align::Left, (20.0, 600, INK));
-        let mut at = top + PAD + 30.0 + 12.0;
+        pen.cut(&title, x, top + S6 + base(LH, TITLE), room, Align::Left, (TITLE, 600, INK));
+        let mut at = top + S6 + LH + S3;
         for (lines, ink) in first.iter().map(|l| (l, say)).chain(warns.iter().map(|l| (l, warn))) {
             for line in lines {
-                pen.put(line, x, at + base(22.0, 15.0), Align::Left, ink);
-                at += 22.0;
+                pen.put(line, x, at + base(LH, ink.0), Align::Left, ink);
+                at += LH;
             }
-            at += 8.0;
+            at += S2;
         }
         if show_path {
-            pen.ell(d.mod_at, x, at + base(22.0, 13.0), room, Align::Left, (13.0, 400, MUTE));
+            pen.ell(d.mod_at, x, at + base(LH_NOTE, grid::NOTE), room, Align::Left, (grid::NOTE, 400, MUTE));
         }
         pen.item(Kind::PopClip);
         pen.clip = whole;
         let (at, mut end) = (buttons, right);
         for (hit, label, main) in [(Hit::ModYes, yes, true), (Hit::ModNo, no, false)].into_iter().filter(|b| !b.1.is_empty()) {
-            let ink = (15.0, 600, if main { WHITE } else { INK });
-            let wide = pen.width(label, ink) + 48.0;
-            let r = Rect::new(end - wide, at, wide, 36.0);
+            let ink = (TEXT, 600, if main { WHITE } else { INK });
+            let wide = pen.width(label, ink) + 2.0 * S6;
+            let r = Rect::new(end - wide, at, wide, BUTTON);
             let hover = v.hover == Some(hit);
             let ground = match (main, hover) {
                 (true, false) => INK,
@@ -455,9 +454,9 @@ pub(super) fn ask_mod(pen: &mut Pen, d: &Lists, v: &View) {
                 (false, true) => Color { a: 0.12, ..INK },
             };
             pen.fill(r.x, r.y, r.w, r.h, 6.0, ground);
-            pen.text(label, r.x + wide / 2.0, r.y + 7.0 + base(22.0, 15.0), Align::Center, ink);
+            pen.text(label, r.x + wide / 2.0, r.y + base(BUTTON, ink.0), Align::Center, ink);
             pen.hit(r, hit);
-            end -= wide + 10.0;
+            end -= wide + S2;
         }
     });
 }
@@ -506,7 +505,7 @@ fn section_keys_from(notes: &Notes, people: &[(&str, &radar_core::notes::Note)])
 /// A row of the list: one line for someone with no lines written (a whole imported group of them stays short; user,
 /// 2026-12-18), two with his newest line under the name.
 fn row_h(n: &radar_core::notes::Note) -> f32 {
-    if n.lines.is_empty() { ROW_SHORT } else { ROW }
+    if n.lines.is_empty() { PERSON_SHORT } else { PERSON }
 }
 
 /// Precomputed row entry in a 小本本 section so frame rendering does zero sorting, filtering or `u64` parsing.
@@ -599,10 +598,15 @@ impl BookIndex {
     }
 }
 
+/// How much an opened person takes under his row: the panel, `S2` over and under it.
+fn opened_h(pen: &Pen, notes: &Notes, note_all: bool, account: &str, width: f32) -> f32 {
+    S2 + panel_height(pen, notes, account, width - 2.0 * INSET, note_all) + S2
+}
+
 fn rows_height_sec(pen: &Pen, notes: &Notes, note_all: bool, open_id: Option<u64>, sec: &BookSection, width: f32, open_t: f32) -> f32 {
     let extra = open_id
         .and_then(|id| sec.by_id.get(&id).copied())
-        .map_or(0.0, |idx| (panel_height(pen, notes, &sec.rows[idx].account, width - 32.0, note_all) + 12.0) * open_t);
+        .map_or(0.0, |idx| opened_h(pen, notes, note_all, &sec.rows[idx].account, width) * open_t);
     sec.base_height() + extra
 }
 
@@ -611,7 +615,7 @@ fn draw_rows_sec(pen: &mut Pen, v: &View, notes: &Notes, sec_idx: usize, open_id
     let open_t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.book_open, anim::DRAWER_OPEN_D);
     let open_a = anim::ease_at(&anim::PAGE_FADE, v.fx.book_open, anim::PAGE_FADE_D);
     let open_pos = open_id.and_then(|id| sec.by_id.get(&id).copied());
-    let open_extra = open_pos.map_or(0.0, |idx| (panel_height(pen, notes, &sec.rows[idx].account, right - left - 32.0, v.note_all) + 12.0) * open_t);
+    let open_extra = open_pos.map_or(0.0, |idx| opened_h(pen, notes, v.note_all, &sec.rows[idx].account, right - left) * open_t);
     let end_all = start_y + sec.base_height() + open_extra;
     let vis_top = pen.clip.y;
     let vis_bot = pen.clip.bottom() + 0.5;
@@ -645,44 +649,44 @@ fn draw_rows_sec(pen: &mut Pen, v: &View, notes: &Notes, sec_idx: usize, open_id
         let rh = row.h;
         let hit = Hit::Book(sec_idx, row.id);
         if first_hairline || idx > 0 {
-            pen.hairline(left + 16.0, y, right - left - 32.0);
+            pen.hairline(left, y, right - left);
         }
         let r = Rect::new(left, y, right - left, rh);
         if v.hover == Some(hit) || is_open {
             pen.fill(r.x, r.y, r.w, r.h, 8.0, HOVER);
         }
         pen.hit(r, hit);
-        let (x, first) = (left + 16.0, y + 6.0 + base(22.0, 16.0));
+        let (x, end) = (left + INSET, right - INSET);
+        let first = y + if n.lines.is_empty() { (rh - LH) / 2.0 } else { S2 } + base(LH, BODY);
         let count = format!("{} 条", n.lines.len());
-        let cw = pen.width(&count, (14.0, 400, MUTE));
-        pen.text(&count, right - 16.0, first, Align::Right, (14.0, 400, MUTE));
+        let cw = pen.width(&count, (TEXT, 400, MUTE));
+        pen.text(&count, end, first, Align::Right, (TEXT, 400, MUTE));
         let name = if n.name.is_empty() { row.account.as_str() } else { n.name.as_str() };
-        let mut at = x + pen.cut(name, x, first, (right - x - 16.0 - cw) * 0.5, Align::Left, (16.0, 600, INK)) + 10.0;
+        let mut at = x + pen.cut(name, x, first, (end - x - cw) * 0.5, Align::Left, (BODY, 600, INK)) + S2;
         for tag in &n.tags {
             let text = tag_text(tag);
-            let ink = (12.0, 600, WHITE);
-            let w = pen.wide(&text, ink) + 10.0;
-            if at + w > right - 24.0 - cw {
+            let ink = (grid::NOTE, 600, WHITE);
+            let w = pen.wide(&text, ink) + S3;
+            if at + w > end - S2 - cw {
                 break;
             }
-            pen.fill(at, y + 8.0, w, 18.0, 3.0, NOTE);
-            pen.put(&text, at + w / 2.0, y + 8.0 + base(18.0, 12.0), Align::Center, ink);
-            at += w + 4.0;
+            pen.fill(at, first - base(LH_NOTE, ink.0), w, LH_NOTE, 3.0, NOTE);
+            pen.put(&text, at + w / 2.0, first, Align::Center, ink);
+            at += w + S1;
         }
         if let Some(l) = n.lines.first() {
             let said = format!("{}  {}", meta(pen, l), l.text);
-            pen.cut(&said, x, y + 30.0 + base(22.0, 14.0), right - x - 16.0, Align::Left, (14.0, 400, MUTE));
+            pen.cut(&said, x, y + S2 + LH + base(LH_NOTE, grid::NOTE), end - x, Align::Left, (grid::NOTE, 400, MUTE));
         }
         y += rh;
         if is_open {
-            let x = left + 16.0;
-            let start = y + 4.0;
+            let start = y + S2;
             if open_t >= 0.999 && open_a >= 0.999 {
-                let _ = panel(pen, v, notes, &row.account, x, start, right - left - 32.0);
+                let _ = panel(pen, v, notes, &row.account, x, start, end - x);
             } else {
                 let first_item = pen.items.len();
                 let first_hit = pen.hits.len();
-                let full_bottom = panel(pen, v, notes, &row.account, x, start, right - left - 32.0) + 8.0;
+                let full_bottom = panel(pen, v, notes, &row.account, x, start, end - x) + S2;
                 let clip_h = ((full_bottom - y) * open_t).max(0.0);
                 let area = Rect::new(left, y, right - left, clip_h);
                 for h in &mut pen.hits[first_hit..] {
@@ -714,50 +718,50 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             &owned_index
         }
     };
-    let (left, right) = (pen.pane.0, pen.pane.1);
+    let ((left, right), (x, end)) = (pen.pane, pen.edges());
     let pages = [(Hit::BookTags(false), "名单"), (Hit::BookTags(true), "标签")];
-    help::switch(pen, v, left, y + 10.0, pages, usize::from(v.book_tags), f32::INFINITY);
-    let top = y + 10.0 + 32.0 + 12.0;
+    help::switch(pen, v, left, y + S3, pages, usize::from(v.book_tags));
+    let top = y + S3 + 32.0 + S3;
     if v.book_tags {
         return tags::page(pen, v, notes, index, top);
     }
-    pen.text(&format!("{} 人", index.total), right - 16.0, y + 10.0 + base(32.0, 15.0), Align::Right, (15.0, 400, MUTE));
+    pen.text(&format!("{} 人", index.total), end, y + S3 + base(32.0, TEXT), Align::Right, (TEXT, 400, MUTE));
     // 导入好友分组 + 导入 ApeRadar 名单: one two-row card, both feeding into the group picker below.
-    let pitch = 48.0 + pen.hair;
-    pen.fill(left, top, right - left, 48.0 + pitch, 8.0, WHITE);
-    let r = Rect::new(left, top, right - left, 48.0);
+    let (pitch, name) = (ROW + pen.hair, (BODY, 400, INK));
+    pen.fill(left, top, right - left, ROW + pitch, RADIUS, WHITE);
+    let r = Rect::new(left, top, right - left, ROW);
     pen.hit(r, Hit::Contacts);
     pen.tip(r, if v.store { "book_import_store" } else { "book_import" });
-    pen.text("导入好友分组", left + 16.0, top + 12.0 + base(24.0, 16.0), Align::Left, (16.0, 500, INK));
-    let said = if d.contacts.is_empty() { "从游戏里读好友、分组和黑名单 ›" } else { d.contacts };
-    let label = pen.width("导入好友分组", (16.0, 500, INK));
-    pen.ell(said, right - 16.0, top + 12.0 + base(24.0, 16.0), right - left - 64.0 - label, Align::Right, choice(16.0, false, v.hover == Some(Hit::Contacts)));
+    pen.text("导入好友分组", x, top + base(ROW, BODY), Align::Left, name);
+    let said = if d.contacts.is_empty() { "›" } else { d.contacts };
+    let label = pen.width("导入好友分组", name);
+    pen.ell(said, end, top + base(ROW, BODY), end - x - S6 - label, Align::Right, choice(TEXT, false, v.hover == Some(Hit::Contacts)));
     let wl_top = top + pitch;
     pen.hairline(left, wl_top - pen.hair, right - left);
-    let wr = Rect::new(left, wl_top, right - left, 48.0);
+    let wr = Rect::new(left, wl_top, right - left, ROW);
     pen.hit(wr, Hit::WatchList);
     pen.tip(wr, "book_watchlist");
-    pen.text("导入 ApeRadar 名单", left + 16.0, wl_top + 12.0 + base(24.0, 16.0), Align::Left, (16.0, 500, INK));
-    let wl_said = if d.watchlist.is_empty() { "选 WatchList.json 导入 ›" } else { d.watchlist };
-    let wl_label = pen.width("导入 ApeRadar 名单", (16.0, 500, INK));
-    pen.ell(wl_said, right - 16.0, wl_top + 12.0 + base(24.0, 16.0), right - left - 64.0 - wl_label, Align::Right, choice(16.0, false, v.hover == Some(Hit::WatchList)));
-    let mut y = wl_top + 48.0 + 14.0;
+    pen.text("导入 ApeRadar 名单", x, wl_top + base(ROW, BODY), Align::Left, name);
+    let wl_said = if d.watchlist.is_empty() { "›" } else { d.watchlist };
+    let wl_label = pen.width("导入 ApeRadar 名单", name);
+    pen.ell(wl_said, end, wl_top + base(ROW, BODY), end - x - S6 - wl_label, Align::Right, choice(TEXT, false, v.hover == Some(Hit::WatchList)));
+    let mut y = wl_top + ROW;
     if !d.found.is_empty() {
-        y = picker(pen, d, v, notes, left, y, right - left) + 14.0;
+        y = picker(pen, d, v, notes, left, y + S4, right - left);
     }
     if index.total == 0 {
-        pen.text("还没记过人：在阵容里点开某人，就能贴标签、记一条", left + 2.0, y + 12.0 + base(24.0, 15.0), Align::Left, (15.0, 400, MUTE));
-        return y + 48.0;
+        pen.text("还没记过人：在阵容里点开某人，就能贴标签、记一条", x, y + S4 + base(LH, TEXT), Align::Left, (TEXT, 400, MUTE));
+        return y + S4 + LH;
     }
     // 最近: the 10 most recently changed people, always open
-    let top = pen.heading(y - 14.0, "最近", "");
+    let top = pen.heading(y, "最近", "");
     let open_recent = d.book.and_then(|(s, id)| (*s == BookSec::Recent).then_some(*id));
     let open_t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.book_open, anim::DRAWER_OPEN_D);
     let height = rows_height_sec(pen, notes, v.note_all, open_recent, &index.recent, right - left, open_t);
-    pen.fill(left, top, right - left, height, 8.0, WHITE);
-    let mut y = draw_rows_sec(pen, v, notes, 0, open_recent, &index.recent, left, right, top, false) + 12.0;
+    pen.fill(left, top, right - left, height, RADIUS, WHITE);
+    let mut y = draw_rows_sec(pen, v, notes, 0, open_recent, &index.recent, left, right, top, false) + S4;
 
-    // One foldable section per tag in offered() order, then 未贴标签
+    // One foldable section per tag in offered() order, then 未贴标签: one stack, closer together than to 最近
     for (i, sec) in index.sections.iter().enumerate() {
         let key = &sec.key;
         let open = d.book_open.contains(key);
@@ -772,30 +776,32 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         };
         let full_body_h = if open { rows_height_sec(pen, notes, v.note_all, open_id, sec, right - left, open_t) } else { 0.0 };
         let body_h = full_body_h * fold_t;
-        pen.fill(left, y, right - left, HEADER + body_h, 8.0, WHITE);
-        let hr = Rect::new(left, y, right - left, HEADER);
+        pen.fill(left, y, right - left, ROW + body_h, RADIUS, WHITE);
+        let hr = Rect::new(left, y, right - left, ROW);
         let hovered = v.hover == Some(Hit::BookFold(i)) || (key.is_some() && v.hover == Some(Hit::BookDropTag(i)));
         if hovered {
-            pen.fill(hr.x, hr.y, hr.w, hr.h, 8.0, HOVER);
+            pen.fill(hr.x, hr.y, hr.w, hr.h, RADIUS, HOVER);
         }
-        pen.put(if open { "▾" } else { "▸" }, left + 16.0, y + base(HEADER, 14.0), Align::Left, (14.0, 600, MUTE));
+        // the caret hangs in the inset: the tag stands on the edge of the names under it
+        let line = y + base(ROW, BODY);
+        pen.put(if open { "▾" } else { "▸" }, left + INSET / 2.0, line, Align::Center, (grid::NOTE, 400, MUTE));
         let title = match key {
             Some(tag) => tag_text(tag),
             None => crate::lang::t("未贴标签").into_owned(),
         };
-        let tw = pen.wide(&title, (16.0, 600, INK));
-        pen.put(&title, left + 34.0, y + base(HEADER, 16.0), Align::Left, (16.0, 600, INK));
         let count = format!("· {}", crate::lang::t(&format!("{} 人", sec.count)));
-        pen.put(&count, left + 34.0 + tw + 8.0, y + base(HEADER, 14.0), Align::Left, (14.0, 400, MUTE));
+        let drop = (grid::NOTE, 400, if v.hover == Some(Hit::BookDropTag(i)) { THEM } else { MUTE });
+        let dw = pen.width("删掉这组", drop);
+        let room = end - x - dw - S4 - S2 - pen.wide(&count, (TEXT, 400, MUTE));
+        let tw = pen.cut(&title, x, line, room, Align::Left, (BODY, 600, INK));
+        pen.put(&count, x + tw + S2, line, Align::Left, (TEXT, 400, MUTE));
         if key.is_some() && (open || hovered) {
-            let ink = (13.0, 500, if v.hover == Some(Hit::BookDropTag(i)) { THEM } else { MUTE });
-            let dw = pen.width("删掉这组", ink);
             // Registered before BookFold so clicking 删掉这组 wins over toggling the header.
-            pen.hit(Rect::new(right - 16.0 - dw - 8.0, y, dw + 16.0, HEADER), Hit::BookDropTag(i));
-            pen.text("删掉这组", right - 16.0, y + base(HEADER, 13.0), Align::Right, ink);
+            pen.hit(Rect::new(end - dw - S2, y, dw + 2.0 * S2, ROW), Hit::BookDropTag(i));
+            pen.text("删掉这组", end, line, Align::Right, drop);
         }
         pen.hit(hr, Hit::BookFold(i));
-        y += HEADER;
+        y += ROW;
         if open {
             if fold_t >= 0.999 && fold_a >= 0.999 {
                 y = draw_rows_sec(pen, v, notes, i + 1, open_id, sec, left, right, y, true);
@@ -812,7 +818,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
                 y += body_h;
             }
         }
-        y += 8.0;
+        y += S2;
     }
     y
 }

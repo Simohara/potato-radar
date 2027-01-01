@@ -1,4 +1,5 @@
 //! Drives the joint library through a battle: win chance, damage, sinking warning, and their telemetry.
+mod engagement;
 use crate::capture::Capture;
 use crate::damage::live::{Answer, Candidates, Row, D19};
 use crate::sink::{Sink, SinkRow};
@@ -47,11 +48,15 @@ pub struct JointDisplay {
     /// The battle second of the numbers in `sink_rows`.
     pub sink_sec: u32,
     pub sink_rows: Vec<SinkRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sink_dual: Option<crate::sink::dual::Projection>,
     /// The battle and the account whose view it is all of: the window drops a snapshot of another.
     pub battle: Option<String>,
     pub viewer: Option<i64>,
     /// How likely the win chance is to move much within a minute: the last one said.
     pub volatility: Option<Volatile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub important: Option<crate::important::Important>,
     /// The win chance by what is known during the countdown.
     pub preview: Option<f64>,
     /// What everybody but the user has dealt so far (`damage::live`). It does not hang on `active` or `d19_stop`.
@@ -63,6 +68,9 @@ pub struct JointDisplay {
     #[serde(serialize_with = "within")]
     pub story: Option<Arc<Story>>,
     pub seats: Vec<i64>,
+    /// Decoder order bound at receipt of the asynchronous explanation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub story_seats: Option<Vec<i64>>,
     /// Per-seat observations, with the battle and viewer above. No dependence on story preferences.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "within")]
     pub combat: Option<Arc<radar_joint::combat::Snapshot>>,
@@ -454,7 +462,19 @@ impl JointConfig {
     }
 }
 
+/// Which of its two a runner drives. A replay gives each a runner and a thread of its own (replay_joint.rs).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Lanes {
+    #[default]
+    Both,
+    /// The win forecast, the damage estimate and 胜率解读: no sinking warning.
+    Forecast,
+    /// The sinking warning alone.
+    Sinking,
+}
+
 pub struct JointRunner {
+    engagement: engagement::Tracker,
     cfg: JointConfig,
     state: State,
     frame_idx: usize,
@@ -467,11 +487,13 @@ pub struct JointRunner {
     /// The live model's last numbers, zeros too, while it runs.
     d19: Option<D19>,
     display: JointDisplay,
+    important: crate::important::Observer,
     /// When the last packet came, and the last sinking numbers.
     last_packet: Instant,
     last_issue: Instant,
     /// Monotonic high-water `battle_sec` observed by `note_away`.
     away_sec: i64,
+    pub lanes: Lanes,
 }
 
 /// The numbers come every five battle seconds: closer together than this, an old battle is being read again.
@@ -510,6 +532,7 @@ impl JointRunner {
         Self {
             cfg,
             state,
+            engagement: Default::default(),
             frame_idx: 0,
             lineup_pending: false,
             obs_cursor: JointCursor::default(),
@@ -518,9 +541,48 @@ impl JointRunner {
             damage_cache: BTreeMap::new(),
             d19: None,
             display,
+            important: crate::important::Observer::negotiated(),
             last_packet: Instant::now(),
             last_issue: Instant::now(),
             away_sec: -1,
+            lanes: Lanes::Both,
+        }
+    }
+
+    /// The battle has ended, as the forecast was told.
+    pub fn over(&self) -> bool {
+        matches!(self.state, State::Active { ended: true, .. })
+    }
+
+    /// 胜率解读 for a replay, without its details, said before each frame is given: on, and every answer is kept until
+    /// `explain_taken` reads it, however far the frames run ahead. `more` = the frame after this is of the same second,
+    /// which is then the one explained.
+    pub fn explain_replay(&mut self, more: bool) {
+        if let State::Active { session: Some(session), ended: false, .. } = &mut self.state {
+            session.explain_replay(more);
+        }
+    }
+
+    /// What 胜率解读 has come to since the last call, in order (a replay's are kept until read); whether more is to come.
+    pub fn explain_taken(&mut self, into: &mut Vec<Arc<Story>>) -> bool {
+        let State::Active { session: Some(session), .. } = &mut self.state else { return false };
+        loop {
+            let (story, busy) = session.told();
+            match story.filter(|s| into.last().is_none_or(|l| !Arc::ptr_eq(l, s))) {
+                Some(new) => into.push(new),
+                None => return busy,
+            }
+        }
+    }
+
+    /// 胜率解读 says something of the battle as it is now.
+    pub fn explains(&self) -> bool {
+        matches!(self.state, State::Active { session: Some(_), ended: false, .. })
+    }
+
+    pub(super) fn save_engagement(&self, logs: &std::path::Path) {
+        if let Some(id) = self.display.battle.as_deref().filter(|_| self.display.active) {
+            self.engagement.save(logs, id);
         }
     }
 
@@ -554,28 +616,10 @@ impl JointRunner {
         if self.display.story == story {
             return false;
         }
+        self.display.story_seats = story.as_ref().map(|_| self.display.seats.clone());
         self.display.story = story;
         self.bump_rev();
         self.display.beside += 1;
-        true
-    }
-
-    /// 胜率解读 for a replay, without its details: waited for, so that every frame has its own. False = no answer in 10 s,
-    /// it is off then: a replay opens without it rather than not at all.
-    pub fn explain_wait(&mut self) -> bool {
-        self.explain(1);
-        let from = Instant::now();
-        while let State::Active { session: Some(session), ended: false, .. } = &mut self.state {
-            if !session.told().1 {
-                break;
-            }
-            if from.elapsed() > Duration::from_secs(10) {
-                self.explain(0);
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        self.explained();
         true
     }
 
@@ -636,6 +680,7 @@ impl JointRunner {
             sink_status: self.display.sink_status,
             sink_sec: self.display.sink_sec,
             sink_rows: std::mem::take(&mut self.display.sink_rows),
+            sink_dual: self.display.sink_dual.take(),
             battle: self.display.battle.take(),
             viewer: self.display.viewer,
             damage_live: std::mem::take(&mut self.display.damage_live),
@@ -663,6 +708,8 @@ impl JointRunner {
 
     /// The newest live estimates, or with `over` those of the whole battle.
     pub fn show_damage(&mut self, answer: Answer, over: bool) -> bool {
+        #[cfg(test)]
+        perf_tap::record_damage_answer(over, &answer);
         if let Ok(mut g) = global_telemetry().lock() {
             g.damage_answers += 1;
             g.damage_passed_over += answer.passed_over;
@@ -692,6 +739,7 @@ impl JointRunner {
         if let State::Active { sink, .. } = &mut self.state {
             *sink = None;
         }
+        self.display.sink_dual = None;
         self.display.sink_rows.clear();
         if !matches!(self.display.sink_status, "" | "stopped") {
             self.display.sink_status = "stopped";
@@ -728,12 +776,15 @@ impl JointRunner {
         if !matches!(self.state, State::Active { ended: false, .. }) {
             return false;
         }
-        let stale = quiet > Duration::from_secs(5) && self.close_engagements(radar_joint::combat::State::Gap);
+        if quiet > Duration::from_secs(5) { self.engagement.gap(); }
+        let mut stale = quiet > Duration::from_secs(5) && self.close_engagements(radar_joint::combat::State::Gap);
+        stale |= self.important.idle(&mut self.display, quiet);
         let cleared = quiet >= SILENT
             && match &mut self.state {
                 State::Active { sink: Some(sink), .. } => sink.clear(),
                 _ => false,
             };
+        let cleared = (quiet >= SILENT && self.display.sink_dual.take().is_some()) || cleared;
         if cleared {
             self.display.sink_rows.clear();
         }
@@ -746,11 +797,14 @@ impl JointRunner {
 
     /// Before a frame of a recording: it is read faster than it was played, and none of it is late.
     pub fn on_time(&mut self) {
+        // of_log recreates a live header. A seek must not recreate a live alert.
+        self.important.stop(&mut self.display);
         self.last_issue = Instant::now().checked_sub(CATCHING_UP).unwrap_or(self.last_issue);
     }
 
     /// The packet's part of the sinking warning. Its callbacks are the ones the win chance gets: drained once for both.
-    fn advance_sink(&mut self, clock: f64, live: &Value, callbacks: &[Value], inputs: &[Value]) -> bool {
+    fn advance_sink(&mut self, clock: f64, live: &Value, callbacks: &[Value], inputs: &[Value], decoder: &Decoder, wm: Option<&JointWatermark>, maxima: &[Value]) -> bool {
+        use crate::sink::dual::{Projection, Update as Lists};
         let State::Active { sink: Some(sink), .. } = &mut self.state else { return false };
         let fresh = self.last_issue.elapsed() >= CATCHING_UP;
         let issued = sink.issued;
@@ -758,7 +812,7 @@ impl JointRunner {
         sink.stats(inputs);
         let out = sink.step(clock, live, callbacks, fresh);
         let took = t0.elapsed().as_micros() as u64;
-        let (issued, rows) = (sink.issued != issued, sink.rows());
+        let (issued, mut rows) = (sink.issued != issued, sink.rows());
         if let Ok(mut g) = global_telemetry().lock() {
             g.sink_packets += 1;
             g.sink_issues += u64::from(issued);
@@ -780,8 +834,24 @@ impl JointRunner {
         if first {
             self.display.sink_status = "on";
         }
+        let mut updated = false;
+        if let Some(runtime) = &mut sink.dual {
+            let next = runtime.take(decoder, wm, clock, live, callbacks, inputs, maxima, fresh, issued, &rows);
+            let dual = match next {
+                Some(Lists::Replace { version, rows, mini, .. }) => Some(Projection { version, sec: self.display.sink_sec, rows, mini }),
+                Some(Lists::Clear) => Some(Projection { version: 2, sec: self.display.sink_sec, rows: vec![], mini: None }),
+                Some(Lists::Unchanged) => self.display.sink_dual.clone(),
+                _ => {
+                    sink.dual = None;
+                    None
+                }
+            };
+            updated = dual != self.display.sink_dual;
+            self.display.sink_dual = dual;
+        }
+        sink.first_reports(self.display.sink_dual.as_ref(), &mut rows, fresh && issued);
         self.display.sink_rows = rows;
-        changed || first
+        changed || first || updated
     }
 
     fn live_subset(raw_live: &Value) -> Value {
@@ -1032,15 +1102,17 @@ impl JointRunner {
                     modern: true,
                     header,
                 };
+                #[cfg(test)]
+                perf_tap::record_open(&start, region_upper(self.cfg.region), &sent["research"]);
                 let t0 = Instant::now();
-                let session = Session::open(&start);
+                let session = if self.lanes == Lanes::Sinking { None } else { Session::open(&start) };
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 if let Ok(mut g) = global_telemetry().lock() {
                     g.open_attempts += 1;
                     inc(&mut g.open_rules, &limits);
                     g.lat_open.record(elapsed_us);
                 }
-                let sink = Sink::new(region_upper(self.cfg.region), &sent["research"]).map_err(|why| eprintln!("这局没有沉没预警: {why}")).ok();
+                let sink = if self.lanes == Lanes::Forecast { None } else { Sink::new(region_upper(self.cfg.region), &sent["research"]).map_err(|why| eprintln!("这局没有沉没预警: {why}")).ok() };
                 self.display.sink_status = if sink.is_some() { "wait" } else { "" };
                 if session.is_none() {
                     if let Ok(mut g) = global_telemetry().lock() {
@@ -1277,7 +1349,7 @@ impl JointRunner {
             battle_sec,
             item.watermark.as_ref(),
         );
-        let sink_changed = self.advance_sink(item.clock, &item.live_subset, &callbacks, &inputs);
+        let sink_changed = self.advance_sink(item.clock, &item.live_subset, &callbacks, &inputs, decoder, item.watermark.as_ref(), &maxima);
         if sink_changed {
             self.bump_rev();
         }
@@ -1286,6 +1358,10 @@ impl JointRunner {
         }
         // a battle played to its last second: the model refuses 20:00 itself, and its last number stands
         if battle_sec.is_some_and(|sec| sec >= LAST_SEC) {
+            if self.important.stop(&mut self.display) {
+                self.bump_rev();
+                return true;
+            }
             return sink_changed;
         }
 
@@ -1358,6 +1434,8 @@ impl JointRunner {
                 }
                 let s = *seq;
                 *seq += 1;
+                #[cfg(test)]
+                perf_tap::record_push(s, &pkt_str, item.lineup.as_deref());
                 let t0 = Instant::now();
                 let out = session.push(s, pkt_str);
                 let combat = out.as_ref().and_then(|(u, _)| {
@@ -1393,7 +1471,7 @@ impl JointRunner {
             }
             _ => return sink_changed,
         };
-        let _ = (seq_used, saw_297_300_flag);
+        let _ = saw_297_300_flag;
 
         let Some((update, maybe_dmg)) = res else {
             return self.drop_win("push_rejected");
@@ -1405,6 +1483,8 @@ impl JointRunner {
         }
         let ended = update.ended;
         let predicted = !update.predictions.is_empty();
+        let bound = strict_identity && !ended && update.sequence == seq_used;
+        let receipt = update.predictions.last().map(|p| (p.second, p.arrival_ms));
         changed |= self.apply_update(update);
         let mut observation_changed = false;
         if let Some(value) = lineup {
@@ -1423,6 +1503,11 @@ impl JointRunner {
         if predicted && self.display.active {
             let combat = combat.filter(|snap| self.is_random()
                 && snap.players.iter().map(|p| p.account as i64).eq(self.display.seats.iter().copied()));
+            if let Some(snap) = &combat {
+                self.engagement.observe(self.display.viewer, snap);
+            } else if stage == Some(0) && !ended && battle_sec.is_some() {
+                self.engagement.gap();
+            }
             if combat.as_ref() != self.display.combat.as_deref() {
                 self.display.combat = combat.map(Arc::new);
                 observation_changed = true;
@@ -1434,6 +1519,15 @@ impl JointRunner {
         if volatility.is_some() && volatility != self.display.volatility {
             self.display.volatility = volatility;
             changed = true;
+        }
+        if let State::Active { session: Some(session), .. } = &self.state {
+            if bound && receipt.is_some() && receipt == self.display.curve.last().map(|r| (r.0, r.1)) {
+                observation_changed |= self.important.observe(&mut self.display, session, &self.cfg.battle_meta_base, &item.live_subset, seq_used, item.clock);
+            } else if bound && stage == Some(0) {
+                observation_changed |= self.important.missing(&mut self.display, battle_sec);
+            } else if ended || (strict_identity && !bound) {
+                observation_changed |= self.important.stop(&mut self.display);
+            }
         }
         if preview != self.display.preview {
             self.display.preview = preview;
@@ -1677,7 +1771,8 @@ impl JointRunner {
             self.display.lineup = None;
         }
         let had_combat = self.close_engagements(radar_joint::combat::State::Ended) || provisional;
-        let had_strip = self.display.story.take().is_some() || had_combat || matches!(self.display.sink_status, "wait" | "on");
+        let had_notice = self.important.stop(&mut self.display);
+        let had_strip = self.display.story.take().is_some() || had_notice || had_combat || matches!(self.display.sink_status, "wait" | "on");
         self.stop_sink("finished");
         if had_strip {
             self.bump_rev();
@@ -1845,12 +1940,12 @@ mod tests {
     }
 
     #[test]
-    fn personal_cache_version_tracks_joint_lib_id() {
+    fn personal_cache_and_openings_share_the_forecast_version() {
         assert!(!radar_joint::LIB_ID.is_empty());
-        assert!(radar_core::plan_a::personal::stamp().ends_with(&format!("/{}", radar_model_sys::stamp_lib_id())));
-        if !radar_model_sys::is_stub() && radar_joint::LIB_ID == radar_joint::PORTABLE_LIB_ID {
-            assert_eq!(radar_model_sys::stamp_lib_id(), radar_joint::LIB_ID);
-        }
+        assert_eq!(radar_joint::LIB_ID, radar_joint::PORTABLE_LIB_ID);
+        let version = radar_model_sys::stamp_lib_id();
+        assert!(radar_core::plan_a::personal::stamp().ends_with(&format!("/{version}")));
+        assert_eq!(radar_core::recorder::Opening::new("20261228_010203", 0.5).model, version);
     }
 
     #[test]
@@ -2185,6 +2280,8 @@ mod tests {
         };
         let init_id = (Some(10), vec![(1000, 100, 0, true)]);
         let mut runner = JointRunner {
+            lanes: Lanes::Both,
+            engagement: Default::default(),
             cfg: JointConfig {
                 region: Region::Asia,
                 start_utc: Some(1_798_000_000),
@@ -2213,6 +2310,7 @@ mod tests {
             curve_map: BTreeMap::from([(5, (0, 0.6, 0.58))]),
             damage_cache: BTreeMap::new(),
             d19: None,
+            important: crate::important::Observer::negotiated(),
             last_packet: Instant::now(),
             last_issue: Instant::now(),
             away_sec: -1,
@@ -2303,6 +2401,133 @@ mod tests {
         // as if the numbers before came five seconds ago
         runner.last_issue = Instant::now() - CATCHING_UP;
         Some(runner)
+    }
+
+    fn alert_runner() -> JointRunner {
+        let mut r = both_lanes(0).unwrap();
+        r.cfg.battle_meta_base = json!({"match_group":"pvp","source_kind":"live","service":"wg","game_version_xml":"15, 11, 0, 13699633"});
+        r.display.viewer = Some(r.display.seats[0]);
+        r.display.battle = Some("fixture".into());
+        r
+    }
+
+    #[test]
+    fn important_native_heavy_from_live_history() {
+        if !radar_joint::HEAVY_V1 { return; }
+        let low: Vec<i64> = (100..124).collect();
+        for risky in [true, false] {
+            let mut r = alert_runner();
+            r.display.viewer = Some(123);
+            for sec in 210..=300 {
+                let injured = if risky && sec >= 299 { &low[..] } else { &[] };
+                feed(&mut r, crate::sink::tests::live(0, sec, injured));
+            }
+            let State::Active { session: Some(s), .. } = &r.state else { panic!("session"); };
+            let (sec, ms, ..) = *r.display.curve.last().unwrap();
+            assert_eq!(sec, 300);
+            let seats = &r.display.seats;
+            let seq = 91;
+            let flag = s.heavy(seq, ms, 123, seats);
+            assert_eq!(flag, Some(risky), "seq {seq}, ms {ms}");
+            assert_eq!(s.heavy(seq-1, ms, 123, seats), None);
+            assert_eq!(s.heavy(seq, ms-1, 123, seats), None);
+            assert_eq!(s.heavy(seq, ms, 112, seats), None);
+            let mut reordered = seats.clone();
+            reordered.swap(0,1);
+            assert_eq!(s.heavy(seq, ms, 123, &reordered), None);
+            assert!(r.display.important.is_none_or(|f| f.heavy.is_none()));
+            feed(&mut r, crate::sink::tests::live(0, 301, &[]));
+            assert_eq!(r.display.important.is_some_and(|f| f.urgent && f.heavy == Some(301)), risky);
+            let State::Active { session: Some(s), .. } = &r.state else { panic!() };
+            assert_eq!(s.heavy(seq, ms, 123, &r.display.seats), None);
+        }
+    }
+
+    #[test]
+    fn important_native_revision_wins_and_missing_input_withdraws() {
+        if !radar_joint::HEAVY_V1 { return; }
+        let low: Vec<i64> = (100..124).collect();
+        for missing in [true, false] {
+            let mut r = alert_runner();
+            r.display.viewer = Some(123);
+            for sec in 210..=299 {
+                feed(&mut r, crate::sink::tests::live(0, sec, &[]));
+            }
+            feed(&mut r, crate::sink::tests::live(0, 300, &[]));
+            let mut revised = crate::sink::tests::live(0, 300, &low);
+            feed(&mut r, revised.clone());
+            if missing {
+                revised["ship_weights"].as_array_mut().unwrap().pop();
+                feed(&mut r, revised);
+            }
+            feed(&mut r, crate::sink::tests::live(0, 302, &[]));
+            assert_eq!(r.display.important.and_then(|f| f.heavy), (!missing).then_some(302));
+        }
+    }
+
+    #[test]
+    fn important_receipts_through_joint_do_not_change_predictions_or_sink() {
+        if !radar_joint::warm_up() { return; }
+        for provider in 0..3 {
+            let mut r = alert_runner();
+            let mut control = alert_runner();
+            if provider > 0 { r.important.fixture(provider == 2); }
+            for sec in 295..=307 {
+                let live = crate::sink::tests::live(0, sec, &[]);
+                feed(&mut r, live.clone());
+                feed(&mut control, live);
+                assert_eq!(r.display.curve, control.display.curve);
+                assert_eq!(r.display.sink_rows, control.display.sink_rows);
+                assert_eq!(r.display.important.is_some_and(|f|f.urgent), provider == 1 && (301..306).contains(&sec), "{provider}/{sec} {:?}",r.display.curve.last());
+            }
+            r.finish();
+            assert!(r.display.important.is_none());
+        }
+    }
+
+    #[test]
+    fn important_stall_replay_or_version_mismatch_cannot_report() {
+        if !radar_joint::warm_up() { return; }
+        for fault in 0..11 {
+            let mut r = alert_runner();
+            r.important.fixture(false);
+            if fault == 1 { r.cfg.battle_meta_base["game_version_xml"] = json!("old"); }
+            if fault == 2 { r.cfg.battle_meta_base["source_kind"] = json!("replay"); }
+            feed(&mut r, crate::sink::tests::live(0, 300, &[]));
+            match fault {
+                0 => { r.idle_for(Duration::from_millis(2001)); }
+                3 => { feed(&mut r, crate::sink::tests::live(0, 299, &[])); }
+                4 => { r.abort("viewpoint_changed"); }
+                5 => r.on_time(),
+                7 => r.display.viewer = Some(r.display.seats[1]),
+                8 => r.display.battle = Some("another".into()),
+                9 => r.display.seats.swap(1, 2),
+                10 => r.cfg.battle_meta_base["game_version_xml"] = json!("15, 11, 0, 13699747"),
+                6 => {
+                    let mut live = crate::sink::tests::live(0, 300, &[]);
+                    live["players"][0].as_object_mut().unwrap().remove("sunk");
+                    feed(&mut r, live);
+                }
+                _ => {}
+            }
+            feed(&mut r, crate::sink::tests::live(0,301,&[]));
+            assert!(r.display.important.is_none(), "{fault}");
+        }
+    }
+
+    #[test]
+    fn important_race_real_push_and_idle() {
+        if !radar_joint::warm_up() { return; }
+        let mut r = alert_runner();
+        for sec in 600..604 {
+            let mut live = crate::sink::tests::live(0, sec, &[]);
+            let d = (sec - 600) as f64 / 100.;
+            live["zones"] = json!([[0,1,0.84+d],[1,0,0.90+d]]);
+            feed(&mut r, live);
+        }
+        assert_eq!(r.display.important.and_then(|x| x.home), Some([7, 13]), "{:?}", r.display.curve);
+        assert!(r.idle_for(Duration::from_millis(2001)));
+        assert!(r.display.important.is_none());
     }
 
     fn feed(runner: &mut JointRunner, live: Value) -> bool {
@@ -2420,6 +2645,92 @@ mod tests {
         Some(runner)
     }
 
+
+    #[test]
+    fn feedback_postmatch_model_to_history_and_recompute() {
+        if radar_model_sys::is_stub() { return; }
+        use std::fmt::Write;
+        let mut runner = both_lanes(0).unwrap();
+        let id = "20261227_110000";
+        runner.display.battle = Some(id.into());
+        runner.display.viewer = Some(123);
+        let team = |start: u64| (start..start+12).rev().map(|i| json!({
+            "account_id": (100+i).to_string(), "ship": {"id": (9000+i).to_string()}, "is_self": i == 23
+        })).collect::<Vec<_>>();
+        let battle = json!({"date_time":"27.12.2026 11:00:00","mode":"pvp",
+            "allies":{"players":team(12)},"enemies":{"players":team(0)}});
+        let mut log = format!("{}\n",json!({"battle":battle}));
+        for sec in 0..=65 {
+            let mut live = crate::sink::tests::live(0, sec, &[]);
+            if sec >= 8 { live["ship_weights"][23]["hp"] = json!(0.72); }
+            if sec >= 58 { live["ship_weights"][23]["hp"] = json!(0.48); }
+            writeln!(log,"{}",json!({"live":live})).unwrap();
+            feed(&mut runner,live);
+        }
+        let snap = runner.display.combat.clone().unwrap();
+        let me = snap.players.iter().find(|p|p.account == 123).unwrap();
+        assert!(me.cumulative.score.is_some() && me.engagement.round_id == Some(2));
+        runner.finish();
+        let dir = std::env::temp_dir().join(format!("radar-bridge-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        runner.save_engagement(&dir);
+        writeln!(log,"{}",json!({"live":{"settled":true}})).unwrap();
+        std::fs::write(dir.join(format!("{id}.jsonl")),log).unwrap();
+        let read = || radar_core::history::review(&dir,id,&[],&dir.join("no-results"),&[],None).unwrap().engagement.unwrap();
+        let s = read();
+        assert_eq!(s,read());
+        assert_eq!(s.observed,2);
+        assert_eq!(s.cumulative.unwrap().score,me.cumulative.score.unwrap());
+        assert_eq!(s.spans.len(),2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn feedback_dual_real_provider_tracks_both_windows_and_retires_on_stall() {
+        if radar_model_sys::is_stub() { return; }
+        let Some(mut runner) = both_lanes(0) else {panic!("missing base library")};
+        let mut header = crate::sink::tests::research(0);
+        for p in header["roster"].as_array_mut().unwrap() {
+            p["ship_id"] = json!(3246831056u64);
+            p["kind"] = json!("Destroyer");
+        }
+        let mut d = bare_decoder();
+        d.synthetic_sink_view();
+        let mut sink = Sink::new("ASIA",&header).unwrap();
+        assert!(sink.dual.is_some(), "standard private library must support both windows");
+        let mut wrong = header.clone();
+        wrong["battle_meta"]["game_version_xml"]=json!("15,11,0,1");
+        assert!(Sink::new("ASIA",&wrong).unwrap().dual.is_none());
+        let State::Active {sink: current,..}=&mut runner.state else{panic!()};
+        std::mem::swap(current.as_mut().unwrap(), &mut sink);
+        // The stage can flip one packet before the timer appears.
+        let wait = json!({"stage":0, "sec":null, "my_team":0});
+        runner.advance_sink(39.,&wait,&[],&[],&d,None,&[]);
+        assert!(matches!(&runner.state,State::Active{sink:Some(s),..} if s.dual.is_some()));
+        let maxima: Vec<_>=(1000..1024).map(|v|json!([v,20000,1,0])).collect();
+        for sec in 0..=95 {
+            let live=crate::sink::tests::live(0,sec,&[123,114,102]);
+            let wm=d.joint_watermark();
+            runner.on_time();
+            runner.advance_sink(40.+sec as f64,&live,&[],&[],&d,wm.as_ref(),if sec==0 {&maxima} else {&[]});
+            assert!(matches!(&runner.state,State::Active{sink:Some(s),..} if s.dual.is_some()),"disabled at {sec}");
+            if sec>=90 {
+                let rows=runner.display.sink_dual.as_ref().expect("new engine returned a grid");
+                assert_eq!(rows.sec,if sec<95 {90}else{95});
+                assert!(!rows.rows.is_empty());
+                assert!(rows.rows.iter().all(|p|p.sec==rows.sec && p.alert==1));
+                assert!(rows.mini.as_ref().is_none_or(|p|p.probability>=0.65 && p.alert==0));
+            }
+        }
+        assert!(runner.idle_for(SILENT));
+        assert!(runner.display.sink_dual.is_none() && runner.display.sink_rows.is_empty());
+        let live=crate::sink::tests::live(0,100,&[123,114,102]);
+        runner.advance_sink(140.,&live,&[],&[],&d,d.joint_watermark().as_ref(),&[]);
+        assert!(runner.display.sink_dual.is_none());
+        assert!(!runner.display.sink_rows.is_empty());
+    }
+
     #[test]
     fn audit_j1222_2_both_lanes_read_one_battle_whatever_the_viewers_raw_team() {
         for home in [0, 1] {
@@ -2493,19 +2804,31 @@ mod tests {
         assert!(runner.display.sink_rows.is_empty() && !runner.display.on_show());
     }
 
-    /// A replay has the story of each frame at once, and moves no number for it.
+    /// A replay has the story of every second, in order, however far its frames run ahead of the explaining, and no
+    /// number moves for it.
     #[test]
-    fn a_replay_waits_for_the_story_of_every_frame() {
+    fn a_replay_has_the_story_of_every_second() {
         let (Some(mut off), Some(mut on)) = (both_lanes(0), both_lanes(0)) else { return };
+        let mut stories = Vec::new();
         for sec in 0..=90 {
-            let line = crate::sink::tests::live(0, sec, &[123, 114, 102]);
-            feed(&mut off, line.clone());
-            feed(&mut on, line);
-            assert!(on.explain_wait());
-            // turned on after the first frame, which opens the session: told from the next second on
-            assert_eq!(on.display.story.as_ref().map(|s| s.t), (sec > 0).then_some(sec as i32));
+            // two frames a second: the first is left out for the second
+            for more in [true, false] {
+                let line = crate::sink::tests::live(0, sec, &[123, 114, 102]);
+                feed(&mut off, line.clone());
+                on.explain_replay(more);
+                feed(&mut on, line);
+                on.explain_taken(&mut stories);
+                assert!(on.display.story.is_none(), "read by the replay, not shown by the runner");
+            }
             assert_eq!((on.display.p, on.display.display_p), (off.display.p, off.display.display_p), "second {sec}");
         }
+        let from = Instant::now();
+        while on.explain_taken(&mut stories) {
+            assert!(from.elapsed() < Duration::from_secs(10), "{} stories", stories.len());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // the first frame opens the session, the second of second 0 is the first one explained
+        assert_eq!(stories.iter().map(|s| s.t).collect::<Vec<_>>(), (0..=90).collect::<Vec<_>>());
     }
 
     /// 胜率解读 on, off or turned in the middle: every number is the same, and what it says goes with its switch and with
@@ -2574,6 +2897,8 @@ mod tests {
     #[test]
     fn display_p_follows_returned_order_and_keeps_raw_p_apart() {
         let mut runner = JointRunner {
+            lanes: Lanes::Both,
+            engagement: Default::default(),
             cfg: JointConfig { region: Region::Asia, start_utc: None, battle_meta_base: Value::Null, arena_vehicles: vec![] },
             state: State::Disabled { _reason: "test" },
             frame_idx: 0,
@@ -2583,6 +2908,7 @@ mod tests {
             curve_map: BTreeMap::new(),
             damage_cache: BTreeMap::new(),
             d19: None,
+            important: crate::important::Observer::negotiated(),
             last_packet: Instant::now(),
             last_issue: Instant::now(),
             away_sec: -1,
@@ -3213,6 +3539,8 @@ mod tests {
         let session = Session::open(&start).unwrap();
         assert_eq!(session.reason(), Some("ineligible"));
         let mut runner = JointRunner {
+            lanes: Lanes::Both,
+            engagement: Default::default(),
             cfg: JointConfig {
                 region: Region::Asia,
                 start_utc: Some(1_798_000_000),
@@ -3241,6 +3569,7 @@ mod tests {
             curve_map: BTreeMap::new(),
             damage_cache: BTreeMap::new(),
             d19: None,
+            important: crate::important::Observer::negotiated(),
             last_packet: Instant::now(),
             last_issue: Instant::now(),
             away_sec: -1,
@@ -3354,6 +3683,8 @@ mod tests {
         };
         let mut direct = Session::open(&start).unwrap();
         let mut runner = JointRunner {
+            lanes: Lanes::Both,
+            engagement: Default::default(),
             cfg: JointConfig {
                 region: Region::Asia,
                 start_utc: Some(1_798_000_000),
@@ -3382,6 +3713,7 @@ mod tests {
             curve_map: BTreeMap::new(),
             damage_cache: BTreeMap::new(),
             d19: None,
+            important: crate::important::Observer::negotiated(),
             last_packet: Instant::now(),
             last_issue: Instant::now(),
             away_sec: -1,
@@ -3519,7 +3851,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "runs real replays from the game's folder"]
+    #[ignore = "runs real replays from the game folder and replays/"]
     fn replay_acceptance_20261220() {
         use radar_core::{arena, battle, expected, fetch, live};
         use std::path::{Path, PathBuf};
@@ -4137,5 +4469,179 @@ mod tests {
         let base_out = run_joint(&view_p20);
         assert_eq!(run_joint(&view_none), base_out);
         assert_eq!(run_joint(&view_flipped), base_out);
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
+pub(crate) mod perf_tap {
+    use crate::damage::live::Answer as DamageAnswer;
+    use radar_joint::live_damage::{Ask, Entry};
+    use radar_joint::Start;
+    use radar_model_sys::{from_bytes, to_bytes};
+    use serde::{Deserialize, Serialize};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    static RECORDING: AtomicBool = AtomicBool::new(false);
+    static RECORD_DAMAGE: AtomicBool = AtomicBool::new(false);
+    static DATA: OnceLock<Mutex<Vec<BattleTap>>> = OnceLock::new();
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct DamageRowTap {
+        pub(crate) account: i64,
+        pub(crate) value_bits: Option<u64>,
+        pub(crate) source: u8,
+        pub(crate) second: i32,
+        pub(crate) reason: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct DamageCandTap {
+        pub(crate) account: i64,
+        pub(crate) final3_bits: Option<u64>,
+        pub(crate) decided_guarded_bits: Option<u64>,
+        pub(crate) pvp_final_bits: Option<u64>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct DamageAnswerTap {
+        pub(crate) over: bool,
+        pub(crate) second: i32,
+        pub(crate) last: bool,
+        pub(crate) failed: Option<String>,
+        pub(crate) rows: Vec<DamageRowTap>,
+        pub(crate) candidates: Vec<DamageCandTap>,
+    }
+
+    #[derive(Clone, Default, Serialize, Deserialize)]
+    pub(crate) struct BattleTap {
+        pub(crate) start_utc: u64,
+        pub(crate) region: String,
+        pub(crate) modern: bool,
+        pub(crate) header: String,
+        pub(crate) sink_region: String,
+        pub(crate) sink_research: String,
+        pub(crate) pushes: Vec<(u64, String, Option<Vec<u8>>)>,
+        pub(crate) sink_steps: Vec<Vec<u8>>,
+        pub(crate) damage_batches: Vec<(Vec<u8>, Option<(i64, u64)>, Option<Vec<u8>>)>,
+        pub(crate) damage_answers: Vec<DamageAnswerTap>,
+    }
+
+    pub(crate) fn source_code(s: radar_joint::live_damage::Source) -> u8 {
+        match s {
+            radar_joint::live_damage::Source::DecidedGuarded => 1,
+            radar_joint::live_damage::Source::PvpFinal => 2,
+            radar_joint::live_damage::Source::Final3 => 3,
+            radar_joint::live_damage::Source::Split => 4,
+            radar_joint::live_damage::Source::D19 => 5,
+            radar_joint::live_damage::Source::Records => 6,
+        }
+    }
+
+    pub(crate) fn row_tap(r: &radar_joint::live_damage::Row) -> DamageRowTap {
+        DamageRowTap {
+            account: r.account,
+            value_bits: r.value.map(f64::to_bits),
+            source: source_code(r.source),
+            second: r.second,
+            reason: r.reason.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn cand_tap(c: &radar_joint::live_damage::Candidates) -> DamageCandTap {
+        DamageCandTap {
+            account: c.account,
+            final3_bits: c.final3.map(f64::to_bits),
+            decided_guarded_bits: c.decided_guarded.map(f64::to_bits),
+            pvp_final_bits: c.pvp_final.map(f64::to_bits),
+        }
+    }
+
+    fn store() -> &'static Mutex<Vec<BattleTap>> {
+        DATA.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub(crate) fn start_battle(record_damage: bool) {
+        store().lock().unwrap().push(BattleTap::default());
+        RECORD_DAMAGE.store(record_damage, Ordering::Release);
+        RECORDING.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stop_battle() -> Option<BattleTap> {
+        RECORDING.store(false, Ordering::Release);
+        RECORD_DAMAGE.store(false, Ordering::Release);
+        store().lock().unwrap().pop()
+    }
+
+    pub(crate) fn record_open(start: &Start, sink_region: &str, research: &serde_json::Value) {
+        if !RECORDING.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(b) = store().lock().unwrap().last_mut() {
+            b.start_utc = start.start_utc;
+            b.region = start.region.clone();
+            b.modern = start.modern;
+            b.header = start.header.clone();
+            b.sink_region = sink_region.to_owned();
+            b.sink_research = research.to_string();
+        }
+    }
+
+    pub(crate) fn record_push(seq: u64, pkt: &str, lineup: Option<&[u8]>) {
+        if !RECORDING.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(b) = store().lock().unwrap().last_mut() {
+            b.pushes.push((seq, pkt.to_owned(), lineup.map(|v| v.to_vec())));
+        }
+    }
+
+    pub(crate) fn record_sink(bytes: &[u8]) {
+        if !RECORDING.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(b) = store().lock().unwrap().last_mut() {
+            b.sink_steps.push(bytes.to_vec());
+        }
+    }
+
+    pub(crate) fn record_damage_batch(events: &[Entry], from: Option<(i64, f64)>, ask: &Option<Ask>) {
+        if !RECORDING.load(Ordering::Acquire) || !RECORD_DAMAGE.load(Ordering::Acquire) {
+            return;
+        }
+        let ev_bytes = to_bytes(&events.to_vec());
+        let from_bits = from.map(|(id, st)| (id, st.to_bits()));
+        let ask_bytes = ask.as_ref().map(to_bytes);
+        if let Some(b) = store().lock().unwrap().last_mut() {
+            b.damage_batches.push((ev_bytes, from_bits, ask_bytes));
+        }
+    }
+
+    pub(crate) fn decode_damage_batch(
+        ev_bytes: &[u8],
+        from_bits: Option<(i64, u64)>,
+        ask_bytes: Option<&[u8]>,
+    ) -> (Vec<Entry>, Option<(i64, f64)>, Option<Ask>) {
+        let events: Vec<Entry> = from_bytes(ev_bytes).unwrap();
+        let from = from_bits.map(|(id, st)| (id, f64::from_bits(st)));
+        let ask: Option<Ask> = ask_bytes.map(|b| from_bytes(b).unwrap());
+        (events, from, ask)
+    }
+
+    pub(crate) fn record_damage_answer(over: bool, answer: &DamageAnswer) {
+        if !RECORDING.load(Ordering::Acquire) || !RECORD_DAMAGE.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(b) = store().lock().unwrap().last_mut() {
+            b.damage_answers.push(DamageAnswerTap {
+                over,
+                second: answer.second,
+                last: answer.last,
+                failed: answer.failed.map(str::to_owned),
+                rows: answer.rows.iter().map(row_tap).collect(),
+                candidates: answer.candidates.iter().map(cand_tap).collect(),
+            });
+        }
     }
 }

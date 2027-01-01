@@ -149,6 +149,11 @@ pub struct Overall {
     #[serde(default)]
     pub solo_battles: f64,
     pub solo_win_rate: Option<f64>,
+    #[serde(default)]
+    pub avg_damage: Option<f64>,
+    /// In percent, as the win rates.
+    #[serde(default)]
+    pub survival: Option<f64>,
     /// Base experience a battle; None from the public API and in battles logged before 2026-12-16.
     #[serde(default)]
     pub avg_xp: Option<f64>,
@@ -167,6 +172,10 @@ pub struct ShipStats {
     pub battles: f64,
     pub win_rate: Option<f64>,
     pub avg_damage: Option<f64>,
+    #[serde(default)]
+    pub avg_frags: Option<f64>,
+    #[serde(default)]
+    pub survival: Option<f64>,
     /// `avg_damage` over the ship's expected damage, raw (missing in logs before 2026-12-18).
     #[serde(default)]
     pub damage_ratio: Option<f64>,
@@ -213,6 +222,9 @@ pub struct Player {
     /// A hidden profile this computer has something on.
     #[serde(default)]
     pub estimate: Option<Guess>,
+    /// Signed log-odds adjustment, present only on the current UI snapshot.
+    #[serde(default)]
+    pub level_bias: Option<f64>,
     /// 个人实力, random battles only; none in a log from before it (never made up from `score`).
     #[serde(default, deserialize_with = "strength_card")]
     pub p13: Option<radar_core::p13::Card>,
@@ -401,6 +413,9 @@ pub struct Win {
 pub struct Battle {
     pub map: String,
     pub date_time: String,
+    /// `game::Region` as the server writes it, handed back with POST /recent7: a battle of the past may be another server's.
+    #[serde(default)]
+    pub region: Option<String>,
     pub allies: Team,
     pub enemies: Team,
     pub win: Win,
@@ -649,6 +664,9 @@ impl Live {
 
 #[derive(Deserialize, Clone, Default)]
 pub struct Live {
+    /// Probability paired with the unmodified ship weights from this exact frame.
+    #[serde(default)]
+    pub level_base: Option<f64>,
     /// The game can switch to running before the first battle second is available.
     pub stage: Option<i64>,
     pub sec: Option<f64>,
@@ -753,6 +771,23 @@ impl Past {
 }
 
 impl Player {
+    pub(crate) fn level_shift(&self) -> Option<f64> {
+        self.level_bias.filter(|d| !self.is_self && d.is_finite() && *d != 0.)
+    }
+
+    /// Points for this player's own side, at even odds. Hidden profiles have
+    /// no public baseline. Never treat a missing-profile placeholder as skill.
+    pub(crate) fn support(&self, points: Option<f64>, enemy: bool) -> Option<f64> {
+        let base = match self.status.as_str() {
+            "hidden" if self.level_shift().is_some() => 0.,
+            "ready" if self.overall.is_some() => points.filter(|x| x.is_finite())?,
+            _ => return None,
+        };
+        let Some(d) = self.level_shift() else { return Some(base) };
+        let shifted = radar_core::live::away::moved(0.5 + base / 100., if enemy { -d } else { d });
+        Some((shifted - 0.5) * 100.)
+    }
+
     pub fn waits(&self, what: &str) -> bool {
         self.pending.iter().any(|p| p == what)
     }
@@ -1085,8 +1120,12 @@ pub struct JointDisplay {
     /// 沉没风险: "" = this battle has none, "wait" = watching, "on" = numbers come, "stopped".
     pub sink_status: String,
     pub sink_rows: Vec<SinkRow>,
+    #[serde(deserialize_with = "or_none")]
+    pub sink_dual: Option<SinkLists>,
     /// None = nothing new since the last snapshot.
     pub volatility: Option<Volatility>,
+    #[serde(default, deserialize_with = "or_none")]
+    pub important: Option<radar_cli::important::Important>,
     /// The chance before the battle starts, as it stands so far.
     pub preview: Option<f64>,
     /// Which battle (`Battle::id`) and whose view it is of.
@@ -1105,6 +1144,7 @@ pub struct JointDisplay {
     #[serde(default, deserialize_with = "or_none")]
     pub lineup: Option<radar_cli::lineup::Lineup>,
     pub seats: Vec<i64>,
+    pub story_seats: Option<Vec<i64>>,
 }
 
 fn or_none<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
@@ -1128,6 +1168,16 @@ pub struct OpeningParts {
     /// What 个人修正 adds; with it too they add up.
     #[serde(default)]
     pub personal: f64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct SinkLists {
+    pub version: u8,
+    pub sec: u32,
+    pub rows: Vec<SinkRow>,
+    // A missing field is malformed, while explicit null means no small-window target.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    pub mini: Option<SinkRow>,
 }
 
 /// A ship 沉没风险 names: ours first (two at most), then theirs (one), as the server picked and ordered them.
@@ -1252,6 +1302,38 @@ impl Model {
         self.frame.as_ref().filter(|f| !self.ended && f.sec.unwrap_or(0.0) >= 120.0)
     }
 
+    /// Keep every other seat fixed. Apply the original ship's odds ratio to the
+    /// displayed chance, then remove only this player's adjustment.
+    pub(crate) fn sinking_change(&self, f: &Live, w: &ShipWeight) -> f64 {
+        let Some(b) = self.battle.as_ref().filter(|b| b.mode == "pvp" && !b.imported && self.past.is_none()) else { return w.dp };
+        let Some(base) = f.level_base.filter(|p| *p > 0. && *p < 1.) else { return w.dp };
+        let Some(now) = self.joint_p().or(f.p).filter(|p| *p > 0. && *p < 1.) else { return w.dp };
+        let team = if w.ally { &b.allies } else { &b.enemies };
+        let Some(player) = team.players.iter().find(|p| p.account_id.as_deref().and_then(|s| s.parse::<i64>().ok()) == Some(w.account)) else { return w.dp };
+        let delta = player.level_shift().unwrap_or(0.);
+        let lost = (base + w.dp).clamp(0., 1.);
+        if lost == 0. || lost == 1. { return lost - now; }
+        let odds = (lost * (1. - base)) / (base * (1. - lost));
+        if !odds.is_finite() || odds <= 0. { return w.dp; }
+        radar_core::live::away::moved(now, odds.ln() - delta) - now
+    }
+
+    pub(crate) fn priority(&self, f: &Live, ally: bool) -> Vec<ShipWeight> {
+        if f.level_base.is_none() || !self.random() || self.past.is_some() {
+            return top2(&f.ship_weights, ally).into_iter().cloned().collect();
+        }
+        let mut ships: Vec<_> = f.ship_weights.iter().filter(|w| w.ally == ally)
+            .filter(|w| !f.players.iter().chain(&self.did).any(|p| p.account == w.account && p.sunk.is_some()))
+            .filter_map(|w| {
+                let dp = self.sinking_change(f, w);
+                // Don't recommend a ship with a large effect in the wrong direction.
+                (if ally { dp < 0. } else { dp > 0. }).then(|| ShipWeight { dp, ..w.clone() })
+            }).collect();
+        ships.sort_by(|a,b| b.dp.abs().total_cmp(&a.dp.abs()));
+        ships.truncate(2);
+        ships
+    }
+
     /// The joint session behind the number on screen: running and with a first live prediction. All of the headline, its
     pub(crate) fn shown_joint(&self) -> Option<&JointDisplay> {
         self.joint.as_ref().filter(|j| self.past.is_none() && j.active && j.display_p.is_some() && !j.curve.is_empty())
@@ -1273,11 +1355,41 @@ impl Model {
         self.shown_joint().map_or_else(|| self.curve.clone(), JointDisplay::points)
     }
 
+    /// Validate the entire replacement. An explicit empty mini is authoritative.
+    pub(crate) fn dual_sink(&self) -> Option<&SinkLists> {
+        let b = self.battle.as_ref()?;
+        let j = self.joint.as_ref()?;
+        let d = j.sink_dual.as_ref()?;
+        if self.stalled || self.ended || self.past.is_some() || !self.random() || j.sink_status != "on"
+            || j.battle.as_ref()? != &b.id()? || j.viewer? != b.viewer()?.parse::<i64>().ok()?
+            || j.lib_id != radar_cli::LIVE_LIBRARY || d.version != 2 || d.rows.len() > 3
+            || !(90..=1080).contains(&d.sec) || !d.sec.is_multiple_of(5)
+            || !(0.0..=5.0).contains(&(self.frame.as_ref()?.sec?.floor() - f64::from(d.sec))) {
+            return None;
+        }
+        let valid = |r: &SinkRow| {
+            let team = if r.side == 0 { &b.allies } else { &b.enemies };
+            r.side <= 1 && r.account > 0 && r.probability > 0.5 && r.probability <= 1.
+                && team.players.iter().any(|p| p.account_id.as_deref().and_then(|a| a.parse().ok()) == Some(r.account))
+        };
+        let mut count = [0; 2];
+        for (i, r) in d.rows.iter().enumerate() {
+            if !valid(r) || d.rows[..i].iter().any(|v| v.account == r.account) { return None; }
+            count[r.side as usize] += 1;
+        }
+        (count[0] <= 2 && count[1] <= 1 && d.mini.as_ref().is_none_or(|r| valid(r) && r.probability >= 0.65)).then_some(d)
+    }
+
     /// 沉没风险's list, empty while it names nobody or the stream stands still; None = this battle has no such warning
     /// (any more). It feeds nothing else.
     pub fn sinking(&self) -> Option<&[SinkRow]> {
         let j = self.joint.as_ref().filter(|_| !self.ended && self.past.is_none() && self.random())?;
-        matches!(j.sink_status.as_str(), "wait" | "on").then_some(if self.stalled { &[] } else { &j.sink_rows[..] })
+        if !matches!(j.sink_status.as_str(), "wait" | "on") { return None; }
+        if self.stalled { return Some(&[]); }
+        match &j.sink_dual {
+            Some(d) if d.version == 2 => Some(self.dual_sink().map_or(&[], |d| d.rows.as_slice())),
+            _ => Some(&j.sink_rows),
+        }
     }
 }
 
@@ -1290,6 +1402,8 @@ pub struct Playback {
     pub curve: Vec<(f64, f64)>,
     pub end: f64,
     pub at: f64,
+    /// The upcoming turn selected on the post-battle page, until the first manual seek.
+    pub preview_turn: Option<u32>,
     /// The replay is missing or unreadable: this is only the saved live-log.
     pub no_replay: bool,
     /// What the joint models said along the way; None = a battle they do not read, all of it is the original model's.
@@ -1317,7 +1431,7 @@ impl Playback {
         let frames: Vec<Frame> = lines.filter_map(|l| serde_json::from_slice(l).ok()).collect();
         let curve: Vec<(f64, f64)> = frames.iter().filter_map(|f| Some((f.live.sec?, f.live.p?))).collect();
         let end = frames.iter().filter_map(|f| f.live.sec).fold(0.0, f64::max);
-        Some(Playback { battle, frames, swings, curve, end, at: 0.0, no_replay: false, joint: None })
+        Some(Playback { battle, frames, swings, curve, end, at: 0.0, preview_turn: None, no_replay: false, joint: None })
     }
 
     /// With the joint models' numbers as the backend handed them over: the strip then has their curve and swings.
@@ -1358,7 +1472,8 @@ impl Playback {
             .take_while(|f| f.live.sec.is_none_or(|s| s <= self.at) && (!f.live.settled || self.at >= self.end))
             .for_each(|f| m.add(f.clone()));
         m.swings = self.swings.iter().filter(|s| s.to <= self.at).cloned().collect();
-        if let Some(j) = self.joint_at(m.clock, m.ended) {
+        if let Some(mut j) = self.joint_at(m.clock, m.ended) {
+            j.important = None;
             m.take_joint(j);
         }
         m

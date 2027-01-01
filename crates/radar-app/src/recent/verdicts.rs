@@ -101,8 +101,8 @@ pub fn day_tip(key: &str) -> String {
 fn room_context(room: Option<TierRoom>) -> Option<String> {
     let r = room?;
     match r.role() {
+        TierRole::Pulled | TierRole::BigBottom | TierRole::SmallBottom if r.is_supership_room() => Some(format!("{} 级进超战房", tier(r.my))),
         TierRole::Pulled | TierRole::BigBottom => Some(format!("{} 级进 {} 级房", tier(r.my), tier(r.top))),
-        TierRole::SmallBottom if r.is_supership_room() => Some(format!("{} 级进 ★ 房", tier(r.my))),
         TierRole::BigTop => Some("大班长局".into()),
         _ => None,
     }
@@ -225,7 +225,8 @@ pub fn reason(b: &Brief) -> String {
     if !matches!(b.v.as_str(), "underdog_carry" | "underdog_feast" | "top_bully" | "underdog_tried" | "top_fail" | "underdog_jail" | "support" | "draw" | "")
         && let Some(prefix) = ctx
     {
-        text = format!("{prefix}，{text}");
+        // a sentence of its own: the table has `text` whole
+        text = format!("{prefix}。{text}");
     }
     if b.room.is_some_and(|r| r.is_big_top()) && b.dr.is_some_and(|d| d >= 1.3) && b.rank > 2 && b.v != "top_fail" {
         text.push_str("（班长打低级船吃经验惩罚，裸经验会偏低）");
@@ -236,50 +237,60 @@ pub fn reason(b: &Brief) -> String {
 /// Text with some of it bold: (text, bold).
 pub type Runs = Vec<(String, bool)>;
 
-/// The sentences under a day's chart: the rooms counted, the grid cell's line, then the wins the rooms gave against
-pub fn say(c: &Card) -> Runs {
-    let k: Vec<&Brief> = c.rows.iter().filter(|r| r.wo.is_some() && !r.is_draw()).collect();
-    let bad: Vec<&&Brief> = k.iter().filter(|r| r.wo.is_some_and(|w| w < 0.45)).collect();
-    let good: Vec<&&Brief> = k.iter().filter(|r| r.wo.is_some_and(|w| w > 0.55)).collect();
-    let bw = bad.iter().filter(|r| r.win == 1).count();
-    let gl = good.iter().filter(|r| r.win == 0).count();
-    let (t, b) = (|s: &str| (s.to_string(), false), |n: usize| (n.to_string(), true));
-    let mut r = vec![b(bad.len()), t(" 局逆风，拿下 "), b(bw), t(" 局；")];
-    r.extend([b(good.len()), t(" 局顺风，")]);
-    if gl > 0 {
-        r.extend([t("输掉 "), b(gl), t(" 局。")]);
+/// The sentences under a day's chart: how the rooms that leaned went, the grid cell's line, then the rooms two tiers
+/// Two lines, the tiers on the second (as the user drew it). Only for a day with WG偏心率 (`wo_n > 0`); empty when none of it applies.
+pub fn say(c: &Card) -> Vec<Runs> {
+    let went = |name: &str, leaned: fn(f64) -> bool| -> Runs {
+        let rooms: Vec<&Brief> = c.rows.iter().filter(|r| !r.is_draw() && r.wo.is_some_and(leaned)).collect();
+        let (n, won) = (rooms.len(), rooms.iter().filter(|r| r.win == 1).count());
+        let how = match (n, won) {
+            (0, _) => return Runs::new(),
+            (1, 0) => " 局输了",
+            (1, _) => " 局赢了",
+            (_, 0) => " 局全输",
+            _ if won == n => " 局全赢",
+            _ => return vec![(format!("{name} "), false), bold(n), (" 局赢 ".into(), false), bold(won), (" 局".into(), false)],
+        };
+        vec![(format!("{name} "), false), bold(n), (how.into(), false)]
+    };
+    let rooms: Vec<Runs> = [went("顺风", |w| w > 0.55), went("逆风", |w| w < 0.45)].into_iter().filter(|r| !r.is_empty()).collect();
+    let mut first = rooms.join(&("，".to_string(), false));
+    if !first.is_empty() {
+        first.push(("。".into(), false));
+    }
+    first.extend(c.lean.and_then(|l| cell_line(&l, lost_more(c))).map(|line| (format!("{line}。"), false)));
+    [first, tier_line(c)].into_iter().filter(|l| !l.is_empty()).collect()
+}
+fn bold(n: usize) -> (String, bool) {
+    (n.to_string(), true)
+}
+/// `12 局里 5 局被抓去高级房当壮丁，全场就我坐小孩那桌。`: the joke goes by the date, the same all day.
+fn tier_line(c: &Card) -> Runs {
+    let rooms: Vec<TierRoom> = c.rows.iter().filter(|r| !r.is_draw()).filter_map(|r| r.room).collect();
+    let (n, up, top) = (rooms.len(), rooms.iter().filter(|r| r.is_underdog()).count(), rooms.iter().filter(|r| r.is_big_top()).count());
+    let t = |s: &str| (s.to_string(), false);
+    let (many_up, many_top) = (n >= 3 && up * 2 >= n, n >= 3 && top * 5 >= n * 2);
+    let (mut r, jokes) = match (up, top) {
+        (0, 0) => return Runs::new(),
+        (_, 0) => (vec![bold(n), t(" 局里 "), bold(up), t(" 局被抓去高级房当壮丁")], TIER_COPY[usize::from(many_up)]),
+        (0, _) => (vec![bold(n), t(" 局里 "), bold(top), t(" 局当班长")], TIER_COPY[2]),
+        _ => (vec![bold(n), t(" 局里 "), bold(up), t(" 局当壮丁、"), bold(top), t(" 局当班长")], TIER_COPY[3]),
+    };
+    // what the day's wins make of it takes its turn with the others
+    let against = c.lean.and_then(|l| l.cell).is_some_and(|cell| cell[0] >= 2 && cell[1] <= 2);
+    let roast = if many_up && against {
+        Some("又被抓壮丁又分菜队友，今天双重坐牢")
+    } else if many_up && !lost_more(c) {
+        Some("天天进壮丁房还能正胜率，硬骨头")
+    } else if many_top && c.total.win < 45.0 {
+        Some("把把当班长都能输，今天真怪不了 WG 了")
+    } else if many_top && c.total.win >= 65.0 {
+        Some("班长位拿到手软，今天纯属降维打击")
     } else {
-        r.push(t("输掉 0 局。"));
-    }
-    if let Some(l) = &c.lean {
-        if let Some(line) = cell_line(l, lost_more(c)) {
-            r.push(t(&format!("{line}。")));
-        }
-        r.extend(due_line(l));
-    }
-    let with_room: Vec<&Brief> = c.rows.iter().filter(|row| !row.is_draw() && row.room.is_some()).collect();
-    let n = with_room.len();
-    let big_bottom = with_room.iter().filter(|row| row.room.is_some_and(|rm| rm.is_underdog())).count();
-    let big_top = with_room.iter().filter(|row| row.room.is_some_and(|rm| rm.is_big_top())).count();
-    if big_bottom > 0 && big_top > 0 {
-        r.extend([t("跨级分房：大壮丁 "), b(big_bottom), t("/"), b(n), t(" 局、大班长 "), b(big_top), t(" 局。")]);
-    } else if big_bottom > 0 {
-        r.extend([t("跨级分房：大壮丁 "), b(big_bottom), t("/"), b(n), t(" 局。")]);
-    } else if big_top > 0 {
-        r.extend([t("跨级分房：大班长 "), b(big_top), t("/"), b(n), t(" 局。")]);
-    }
-    if n >= 3 && (big_bottom > 0 || big_top > 0) {
-        let against = c.lean.and_then(|l| l.cell).is_some_and(|cell| cell[0] >= 2 && cell[1] <= 2);
-        if big_bottom * 2 >= n && against {
-            r.push(t("又被抓壮丁又分菜队友，今天双重坐牢。"));
-        } else if big_bottom * 2 >= n && !lost_more(c) {
-            r.push(t("天天进壮丁房还能正胜率，硬骨头。"));
-        } else if big_top * 5 >= n * 2 && c.total.win < 45.0 {
-            r.push(t("把把当班长都能输，今天真怪不了 WG 了。"));
-        } else if big_top * 5 >= n * 2 && c.total.win >= 65.0 {
-            r.push(t("班长位拿到手软，今天纯属降维打击。"));
-        }
-    }
+        None
+    };
+    let turn = day_number(&c.from).rem_euclid(jokes.len() as i64 + i64::from(roast.is_some())) as usize;
+    r.push((jokes.get(turn).map_or_else(|| format!("。{}。", roast.unwrap_or_default()), |joke| format!("，{joke}。")), false));
     r
 }
 
@@ -289,8 +300,10 @@ pub fn lean_line(place: &str, lean: Option<&Lean>) -> Runs {
     vec![(format!("{place} · 分房波动 "), false), (spread_text(l), true), (" · 整体优劣 ".into(), false), (net_text(l), true)]
 }
 /// The subtitles' "where": the period or the day.
-pub fn place(day: Option<&str>) -> String {
-    day.map_or("近 7 天".into(), |d| d.get(5..).unwrap_or(d).to_string())
+pub fn place(day: Option<&str>, days: u16) -> String {
+    if let Some(d) = day { return d.get(5..).unwrap_or(d).to_string(); }
+    if days == 1 { return crate::lang::t("今天").trim().to_owned(); }
+    crate::lang::fmt("近 {} 天", &[&days.to_string()])
 }
 /// The day chart's title.
 pub fn hand_title(today: bool) -> &'static str {
@@ -304,7 +317,7 @@ pub fn no_wo_days(days: &[&str]) -> Option<String> {
 }
 /// The 7-day chart: the win-rate line, the spread's dashed line, and the two parts stacked under it.
 pub const DAILY_LEGEND: [&str; 4] = ["实际胜率", "分房波动", "制裁", "躺赢"];
-/// The two hues of the 分房 row, how to read them, and the tile of a battle without the number (only when some are).
-pub const HAND_LEGEND: [&str; 4] = ["顺风", "逆风", "越深越狠", "– 无记录"];
+/// The two hues of the 分房 row, and the tile of a battle without the number (only when some are).
+pub const HAND_LEGEND: [&str; 3] = ["顺风", "逆风", "– 无记录"];
 /// The day chart's two rows, top to bottom.
 pub const HAND_ROWS: [&str; 2] = ["分房", "结果"];

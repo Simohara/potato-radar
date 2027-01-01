@@ -54,6 +54,8 @@ pub struct Kind {
 struct Flags {
     awards: HashMap<String, Kind>,
     moods: HashMap<String, Vec<String>>,
+    /// By the key of the user's own verdict (radar-core's `recent::verdict::battle`); the user's pick, 2026-12-31.
+    verdicts: HashMap<String, Vec<String>>,
     blame: Vec<String>,
     #[serde(default)]
     blame_top: Vec<String>,
@@ -125,6 +127,12 @@ pub fn remark(r: &Review, a: &Awards, battle: &str) -> Option<&'static str> {
     };
     let all: Vec<_> = FLAGS.moods.get(mood)?.iter().enumerate().filter(|(i, _)| holds(*i)).map(|(_, l)| l).collect();
     pick(&all, battle, mood).map(|s| say(s))
+}
+
+/// The line beside the user's own verdict `key`, in Simplified: unlike the pennants every interface has it, so its other
+/// languages are in lang.json (user, 2026-12-31: "英文日文也该").
+pub fn verdict(key: &str, battle: &str) -> Option<&'static str> {
+    pick(&FLAGS.verdicts.get(key)?.iter().collect::<Vec<_>>(), battle, key).map(String::as_str)
 }
 
 /// The line beside 战犯; `ally`: is one of ours among them? Prefers `blame_top` when a big top-tier ship (`has_top`) is on
@@ -265,6 +273,21 @@ mod tests {
                 assert!(FLAGS.tw.contains_key(w) || w == "以下克上" || !w.chars().any(|c| changed.contains(&c)), "{w}");
             }
         }
+    }
+
+    #[test]
+    fn every_line_beside_a_verdict_gets_its_turn_and_is_in_all_four_languages() {
+        for (k, lines) in &FLAGS.verdicts {
+            let seen: std::collections::BTreeSet<_> = (0..200).filter_map(|i| verdict(k, &format!("2026{i}"))).collect();
+            assert_eq!(seen.len(), lines.len(), "{k}");
+            for l in lines {
+                // a row of lang.json has the three other languages or none
+                lang::set(Lang::En);
+                assert!(lang::t(l).is_ascii(), "{l}");
+                lang::set(Lang::Zh);
+            }
+        }
+        assert_eq!(verdict("a key of a later build", "a"), None);
     }
 
     #[test]

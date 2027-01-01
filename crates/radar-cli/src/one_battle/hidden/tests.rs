@@ -450,6 +450,25 @@ fn hidden_estimates_move_every_joint_reading_and_plan_as_correction_does_not() {
     assert_eq!(o.joint(late).display_p, Some(0.5));
 }
 
+#[test]
+fn level_display_preserves_separate_seats_when_their_sum_cancels() {
+    if radar_model_sys::is_stub() { return; }
+    let (c, expected, view, o) = all_hidden();
+    o.server.set(vec![(900000002, 0.12), (900000101, -0.12)]).unwrap();
+    let raw = serde_json::to_string(&view).unwrap();
+    let ui: Value = serde_json::from_str(&o.local(&view, &raw, &c, &expected).unwrap()).unwrap();
+    let find = |side: &str, id: &str| ui[side]["players"].as_array().unwrap().iter()
+        .find(|p| p["account_id"] == id).unwrap()["level_bias"].as_f64();
+    assert_eq!(find("allies", "900000002"), Some(0.12));
+    assert_eq!(find("enemies", "900000101"), Some(-0.12));
+    assert!(!raw.contains("level_bias"));
+    let raw = json!({"live":{"sec":200.0,"p":0.5,"players":[],"ship_weights":[{"account":900000101,"dp":0.05}]}});
+    let shown: Value = serde_json::from_str(&o.live(raw.clone(),raw.to_string()).0).unwrap();
+    assert_eq!(shown["live"]["level_base"],0.5);
+    assert_eq!(shown["live"]["ship_weights"],raw["live"]["ship_weights"]);
+    assert!(raw["live"]["level_base"].is_null());
+}
+
 /// kept; and only while he is afloat.
 #[test]
 fn what_the_server_says_of_each_moves_every_number_shown_until_he_sinks() {

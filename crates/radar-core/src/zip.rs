@@ -135,6 +135,16 @@ struct Entry {
     local_offset: u32,
 }
 
+/// `comp` inflated, if that is no more than `limit` bytes: one more is all that is read of a hostile one.
+pub fn inflate(comp: &[u8], limit: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    DeflateDecoder::new(comp).take(limit + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > limit {
+        bail!("inflates past declared size");
+    }
+    Ok(out)
+}
+
 /// Reads a zip archive through its central directory.
 pub struct Archive<R: Read + Seek> {
     file: R,
@@ -262,13 +272,7 @@ impl<R: Read + Seek> Archive<R> {
             METHOD_STORE => comp,
             METHOD_DEFLATE => {
                 let limit = u64::from(e.uncomp_size);
-                // Cap inflated bytes at declared + 1 so hostile zips cannot trigger unbounded allocation.
-                let mut out = Vec::new();
-                DeflateDecoder::new(&comp[..]).take(limit + 1).read_to_end(&mut out)?;
-                if out.len() as u64 > limit {
-                    bail!("zip entry inflates past declared size: {name}");
-                }
-                out
+                inflate(&comp, limit).map_err(|e| anyhow!("zip entry {e}: {name}"))?
             }
             other => bail!("unsupported zip compression method {other}"),
         };

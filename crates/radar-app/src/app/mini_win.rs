@@ -43,7 +43,7 @@ pub(super) enum MiniEvent {
     Sizing { width: f32, scale: f32 },
     /// Let go after a drag, with its top left corner here.
     Settled((i32, i32)),
-    /// The next picture of the alert's flash or of the blinking 局势易变.
+    /// The next picture of the alert's flash, of the blinking 局势易变 or of the hopping padlock.
     Tick,
     /// Once a second.
     Poll,
@@ -378,7 +378,7 @@ impl MiniWin {
             prev
         };
         if every != prev {
-            // SAFETY: starts/stops our window's own timer: 60 fps while the alert pulses, a few ticks a second for a blink.
+            // SAFETY: starts/stops our window's own timer: 60 fps while the alert pulses or the padlock hops, a few ticks a second for a blink.
             unsafe {
                 if every > 0 {
                     let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, every, None);
@@ -1033,6 +1033,27 @@ mod tests {
             assert_eq!(ex & BASE_EX, BASE_EX);
             assert_eq!(mini_wndproc(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0, MA_NOACTIVATE as isize);
             DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn hardware_switch_repaints_the_same_locked_mini_scene() {
+        let (post, _news) = std::sync::mpsc::channel();
+        // SAFETY: the null waker has no window to wake; this test only draws.
+        let waker = unsafe { std::mem::transmute::<isize, Waker>(0) };
+        let win = MiniWin::open(Some((40, 40)), MINI, 1.0, 1.0, post, waker).unwrap();
+        win.set_locked(true);
+        let scene = Scene { height: MINI.1, items: Vec::new() };
+        win.update(scene.clone(), vec![], 0);
+        let available = win.state.borrow().renderer.is_hardware_accelerated();
+        for enabled in [false, true] {
+            kit::renderer::set_hardware_acceleration(enabled);
+            win.update(scene.clone(), vec![], 0);
+            assert!(win.state.borrow().shown.is_none());
+            mini_wndproc(win.hwnd, WM_TIMER, WPARAM(TIMER_RETRY), LPARAM(0));
+            let state = win.state.borrow();
+            assert!(state.locked && state.shown.as_ref() == Some(&scene));
+            assert_eq!(state.renderer.is_hardware_accelerated(), enabled && available);
         }
     }
 

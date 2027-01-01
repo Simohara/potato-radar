@@ -6,7 +6,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The body of a 200 answer; None for anything else, or when the server is not there.
@@ -455,11 +455,12 @@ pub(super) fn replay(port: u16, replay: &str) -> News {
 }
 
 /// 近7天 and on-demand per-ship division modes of one account, asked for when his row is opened (POST /recent7).
-pub(super) fn seven(port: u16, generation: u64, id: String, ship_id: Option<String>, yuyuko: bool) -> News {
+pub(super) fn seven(port: u16, generation: u64, id: String, ship_id: Option<String>, region: Option<String>, yuyuko: bool) -> News {
     // Yuyuko takes up to a minute at times, and the server tries again after a failure
     let payload = serde_json::json!({
         "id": id,
         "ship_id": ship_id,
+        "region": region,
         "yuyuko": yuyuko,
     })
     .to_string();
@@ -604,16 +605,55 @@ pub(super) fn get<T: DeserializeOwned>(port: u16, path: &str) -> Option<T> {
 /// 全部账号, where 战绩 and 历史 say whose battles they show; no account has this id.
 pub(super) const ALL: i64 = -1;
 /// /recent of one account, of `ALL`, or (None) of the one last played.
-fn recent_path(account: Option<i64>) -> String {
-    match account {
+fn recent_path(account: Option<i64>, days: u16) -> String {
+    let mut path = match account {
         Some(ALL) => "/recent?account=all".into(),
         Some(id) => format!("/recent?account={id}"),
         None => "/recent".into(),
+    };
+    if days != recent::DEFAULT_DAYS {
+        path.push(if account.is_some() { '&' } else { '?' });
+        path.push_str(&format!("days={days}"));
+    }
+    path
+}
+/// One snapshot for both the background poller and explicit refreshes. The revision
+/// also distinguishes a slow reply for A after the user switched A → B → A.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RecentQuery {
+    pub account: Option<i64>,
+    pub days: u16,
+    revision: u64,
+}
+
+impl Default for RecentQuery {
+    fn default() -> Self {
+        Self { account: None, days: recent::DEFAULT_DAYS, revision: 0 }
     }
 }
-/// None when the service did not answer or answered nonsense.
-pub(super) fn get_recent(port: u16, account: Option<i64>) -> News {
-    News::Recent(ask(port, &format!("GET {}", recent_path(account))).and_then(|t| recent::parse(&t).ok()))
+
+#[derive(Default)]
+pub(super) struct RecentSelection(Mutex<RecentQuery>);
+
+impl RecentSelection {
+    pub fn get(&self) -> RecentQuery {
+        *self.0.lock().unwrap()
+    }
+
+    pub fn choose(&self, account: Option<i64>, days: u16) {
+        let mut q = self.0.lock().unwrap();
+        if (q.account, q.days) != (account, days) {
+            *q = RecentQuery { account, days, revision: q.revision.wrapping_add(1) };
+        }
+    }
+}
+
+/// An older server may ignore days. Never label its default week as the requested period.
+pub(super) fn get_recent(port: u16, query: RecentQuery) -> News {
+    let answer = ask(port, &format!("GET {}", recent_path(query.account, query.days)))
+        .and_then(|t| recent::parse(&t).ok())
+        .filter(|a| a.window_days() == query.days);
+    News::Recent(query, answer)
 }
 
 /// What the threads that talk to the server bring back.
@@ -626,7 +666,8 @@ pub(super) enum News {
     Joint(u64, JointDisplay),
     Frame(u64, Frame),
     History(u64, Option<Vec<Past>>),
-    Recent(Option<Answer>),
+    Recent(RecentQuery, Option<Answer>),
+    PeriodText(u64, String),
     Curve(String, Vec<(f64, f64)>),
     Pulls(String, Vec<radar_core::live::divisions::PlayerPull>),
     Did(String, Vec<PlayerNow>),
@@ -647,8 +688,11 @@ pub(super) enum News {
     Hint(String),
     /// The pictures of the window after the update are in (`news::fetch`): drawn again with them.
     Pictures,
+    /// This MiSans is in the data folder (`misans::Font::fetch`): drawn with from now on.
+    Font(&'static crate::misans::Font),
     /// Of the battle with this id, the live one once it is over or a past one.
     Review(String, crate::review::Review),
+    Contribution(u64, Option<radar_core::research::contribution::local::Estimate>),
     /// 录像回放: the battle to step through, or why it could not be opened.
     /// The replay with what the 设置 row says of it then.
     Replay(Result<(Playback, String), String>),
@@ -911,7 +955,7 @@ impl PollState {
     }
 }
 
-type RecentJob = std::thread::JoinHandle<(u64, Option<i64>, News)>;
+type RecentJob = std::thread::JoinHandle<(u64, RecentQuery, News)>;
 
 struct Follower {
     poll: PollState,
@@ -927,16 +971,15 @@ impl Follower {
         &mut self,
         port: u16,
         recent: &AtomicBool,
-        account: &AtomicI64,
+        selection: &RecentSelection,
         starts_now: &impl Fn() -> u64,
         post: &impl Fn(News) -> bool,
     ) -> bool {
-        let cur_account = || Some(account.load(Ordering::Relaxed)).filter(|id| *id != 0);
         if self.recent_job.as_ref().is_some_and(|h| h.is_finished()) {
             let job = self.recent_job.take().unwrap();
-            if let Ok((job_starts, job_acc, news)) = job.join()
+            if let Ok((job_starts, query, news)) = job.join()
                 && job_starts == starts_now()
-                && job_acc == cur_account()
+                && query == selection.get()
                 && !post(news)
             {
                 return false;
@@ -947,8 +990,8 @@ impl Follower {
         }
         if self.poll.n.is_multiple_of(RECENT_EVERY) && recent.load(Ordering::Relaxed) && self.recent_job.is_none() {
             let req_starts = starts_now();
-            let req_acc = cur_account();
-            self.recent_job = Some(std::thread::spawn(move || (req_starts, req_acc, get_recent(port, req_acc))));
+            let query = selection.get();
+            self.recent_job = Some(std::thread::spawn(move || (req_starts, query, get_recent(port, query))));
         }
         if self.poll.replies_due || self.poll.n.is_multiple_of(REPLIES_EVERY) {
             let before = starts_now();
@@ -976,10 +1019,10 @@ impl Follower {
 
 /// Follows the server for as long as the window is there, one look a second; /recent runs asynchronously every few
 /// looks while `recent` says a page shows it.
-pub(super) fn follow(port: u16, recent: &AtomicBool, account: &AtomicI64, post: impl Fn(News) -> bool) {
+pub(super) fn follow(port: u16, recent: &AtomicBool, selection: &RecentSelection, post: impl Fn(News) -> bool) {
     let starts_now = || crate::STARTS.load(Ordering::Acquire);
     let mut follower = Follower::new(starts_now());
-    while follower.step(port, recent, account, &starts_now, &post) {
+    while follower.step(port, recent, selection, &starts_now, &post) {
         std::thread::sleep(Duration::from_secs(1));
     }
 }
@@ -1310,15 +1353,16 @@ mod tests {
         });
 
         let recent_on = AtomicBool::new(true);
-        let account = AtomicI64::new(1001);
+        let selection = RecentSelection::default();
+        selection.choose(Some(1001), 7);
         let starts = || 1u64;
         let mut follower = Follower::new(1);
         let recent_posts = Mutex::new(0usize);
 
         // Run 5 ticks: tick 5 spawns async /recent for account 1001.
         for _ in 0..RECENT_EVERY {
-            assert!(follower.step(port, &recent_on, &account, &starts, &|n| {
-                if matches!(n, News::Recent(_)) {
+            assert!(follower.step(port, &recent_on, &selection, &starts, &|n| {
+                if matches!(n, News::Recent(..)) {
                     *recent_posts.lock().unwrap() += 1;
                 }
                 true
@@ -1328,19 +1372,19 @@ mod tests {
 
         // While /recent is blocked, live /poll continues unhindered.
         for _ in 0..3 {
-            assert!(follower.step(port, &recent_on, &account, &starts, &|_| true));
+            assert!(follower.step(port, &recent_on, &selection, &starts, &|_| true));
         }
         assert_eq!(poll_count.load(Ordering::SeqCst), u64::from(RECENT_EVERY) + 3);
 
         // Switch account before /recent finishes: stale result for 1001 must be dropped.
-        account.store(2002, Ordering::SeqCst);
+        selection.choose(Some(2002), 7);
         block_tx.send(()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while follower.recent_job.as_ref().is_some_and(|h| !h.is_finished()) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(follower.step(port, &recent_on, &account, &starts, &|n| {
-            if matches!(n, News::Recent(_)) {
+        assert!(follower.step(port, &recent_on, &selection, &starts, &|n| {
+            if matches!(n, News::Recent(..)) {
                 *recent_posts.lock().unwrap() += 1;
             }
             true
@@ -1350,7 +1394,66 @@ mod tests {
 
     #[test]
     fn recent_is_asked_for_the_account_last_played_one_picked_or_all() {
-        assert_eq!([None, Some(2002), Some(ALL)].map(recent_path), ["/recent", "/recent?account=2002", "/recent?account=all"]);
+        let paths = |days| [None, Some(2002), Some(ALL)].map(|a| recent_path(a, days));
+        assert_eq!(paths(7), ["/recent", "/recent?account=2002", "/recent?account=all"]);
+        assert_eq!(paths(23), ["/recent?days=23", "/recent?account=2002&days=23", "/recent?account=all&days=23"]);
+        assert_eq!(recent_path(None, 1), "/recent?days=1");
+        assert_eq!(recent_path(None, 365), "/recent?days=365");
+    }
+
+    #[test]
+    fn recent_rejects_an_unexpected_window_including_an_older_servers_week() {
+        let port = spawn_mock(|line, _, mut conn| {
+            let body = if line.contains("account=all") { r#"{"stats_days":14}"# } else { "{}" };
+            write_http(&mut conn, "200 OK", body);
+        });
+        let ask = |account, days| get_recent(port, RecentQuery { account, days, revision: 0 });
+        assert!(matches!(ask(None, 7), News::Recent(_, Some(_))));
+        assert!(matches!(ask(None, 14), News::Recent(_, None)));
+        assert!(matches!(ask(Some(ALL), 14), News::Recent(_, Some(_))));
+        assert!(matches!(ask(Some(ALL), 30), News::Recent(_, None)));
+        assert!(matches!(ask(Some(ALL), 7), News::Recent(_, None)));
+    }
+
+    #[test]
+    fn recent_poll_discards_a_previous_period_and_loads_the_new_one() {
+        let port = spawn_mock(|line, _, mut conn| {
+            let body = match line.split_whitespace().nth(1) {
+                Some("/poll") => r#"{"cursor":"1","reset":false,"battle":null,"frames":null,"live":null,"swings":null,"latest":null}"#,
+                Some("/recent?account=all&days=14") => r#"{"stats_days":14}"#,
+                Some("/recent?account=all&days=23") => r#"{"stats_days":23}"#,
+                _ => "{}",
+            };
+            write_http(&mut conn, "200 OK", body);
+        });
+        let recent_on = AtomicBool::new(true);
+        let selection = RecentSelection::default();
+        selection.choose(Some(ALL), 14);
+        let delivered = Mutex::new(Vec::new());
+        let post = |n| {
+            match n {
+                News::Recent(requested, Some(answer)) => delivered.lock().unwrap().push((requested.days, answer.window_days())),
+                News::Recent(_, None) => panic!("unexpected /recent reply"),
+                _ => {}
+            }
+            true
+        };
+        let mut follower = Follower::new(1);
+        for pass in 0..2 {
+            follower.poll.n = RECENT_EVERY - 1;
+            assert!(follower.step(port, &recent_on, &selection, &|| 1, &post));
+            let job = follower.recent_job.as_ref().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !job.is_finished() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Change the window before the follower picks up the finished 14-day request.
+            selection.choose(Some(ALL), 23);
+            assert!(follower.step(port, &recent_on, &selection, &|| 1, &post));
+            assert_eq!(delivered.lock().unwrap().len(), pass);
+        }
+        assert_eq!(*delivered.lock().unwrap(), [(23, 23)]);
     }
 
     #[test]
@@ -1825,13 +1928,13 @@ mod tests {
         });
 
         let recent_on = AtomicBool::new(false);
-        let account = AtomicI64::new(0);
+        let selection = RecentSelection::default();
         let starts = || 1u64;
         let mut follower = Follower::new(1);
         let got_replies = AtomicBool::new(false);
 
         let t0 = std::time::Instant::now();
-        assert!(follower.step(port, &recent_on, &account, &starts, &|n| {
+        assert!(follower.step(port, &recent_on, &selection, &starts, &|n| {
             if matches!(n, News::FeedbackReplies { .. }) {
                 got_replies.store(true, Ordering::SeqCst);
             }
@@ -1881,13 +1984,13 @@ mod tests {
         });
 
         let recent_on = AtomicBool::new(false);
-        let account = AtomicI64::new(0);
+        let selection = RecentSelection::default();
         let starts_now = || starts_val.load(Ordering::SeqCst);
 
         // 1. Same generation: replies are delivered normally with matching starts tag.
         let mut same_gen = Follower::new(1);
         let delivered = Mutex::new(Vec::<(u64, String, bool)>::new());
-        assert!(same_gen.step(port, &recent_on, &account, &starts_now, &|n| {
+        assert!(same_gen.step(port, &recent_on, &selection, &starts_now, &|n| {
             if let News::FeedbackReplies { starts, items, from_mark_read } = n {
                 delivered.lock().unwrap().extend(items.into_iter().map(|r| (starts, r.id, from_mark_read)));
             }
@@ -1900,7 +2003,7 @@ mod tests {
         bump_on_replies.store(true, Ordering::SeqCst);
         let mut mid_flight = Follower::new(1);
         let posted_stale = AtomicBool::new(false);
-        assert!(mid_flight.step(port, &recent_on, &account, &starts_now, &|n| {
+        assert!(mid_flight.step(port, &recent_on, &selection, &starts_now, &|n| {
             if matches!(n, News::FeedbackReplies { .. }) {
                 posted_stale.store(true, Ordering::SeqCst);
             }
@@ -1915,7 +2018,7 @@ mod tests {
         send_swings.store(true, Ordering::SeqCst);
         let mut pre_check = Follower::new(2);
         let posted_pre = AtomicBool::new(false);
-        assert!(pre_check.step(port, &recent_on, &account, &starts_now, &|n| {
+        assert!(pre_check.step(port, &recent_on, &selection, &starts_now, &|n| {
             match n {
                 News::Swings(..) => starts_val.store(3, Ordering::SeqCst),
                 News::FeedbackReplies { .. } => posted_pre.store(true, Ordering::SeqCst),
@@ -2140,13 +2243,13 @@ mod tests {
         });
 
         let recent_on = AtomicBool::new(false);
-        let account = AtomicI64::new(0);
+        let selection = RecentSelection::default();
         let starts_now = || starts_val.load(Ordering::SeqCst);
         let mut follower = Follower::new(2);
 
         // Tick 1: starts changes to 3 right after /poll finishes -> /feedback/replies is skipped and reset runs.
         let delivered = Mutex::new(Vec::<(u64, String)>::new());
-        assert!(follower.step(port, &recent_on, &account, &starts_now, &|n| {
+        assert!(follower.step(port, &recent_on, &selection, &starts_now, &|n| {
             match n {
                 News::Swings(..) => starts_val.store(3, Ordering::SeqCst),
                 News::FeedbackReplies { starts, items, .. } => {
@@ -2161,7 +2264,7 @@ mod tests {
         assert!(follower.poll.replies_due);
 
         // Tick 2 (n == 2, well before REPLIES_EVERY == 15): immediately fetches replies for generation 3.
-        assert!(follower.step(port, &recent_on, &account, &starts_now, &|n| {
+        assert!(follower.step(port, &recent_on, &selection, &starts_now, &|n| {
             if let News::FeedbackReplies { starts, items, from_mark_read } = n {
                 assert!(!from_mark_read);
                 delivered.lock().unwrap().extend(items.into_iter().map(|r| (starts, r.id)));
@@ -2173,7 +2276,7 @@ mod tests {
         assert_eq!(delivered.lock().unwrap().as_slice(), [(3, "F20261226-feedbeef".into())]);
 
         // Tick 3 (n == 3): replies_due is now cleared, so normal cadence resumes without fetching every tick.
-        assert!(follower.step(port, &recent_on, &account, &starts_now, &|_| true));
+        assert!(follower.step(port, &recent_on, &selection, &starts_now, &|_| true));
         assert_eq!(replies_hits.load(Ordering::SeqCst), 1);
     }
 }

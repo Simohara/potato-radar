@@ -6,6 +6,7 @@ use super::*;
 use crate::flags;
 use crate::recent::{Brief, Tip};
 use crate::review::{Award, Awards, Mvp, Review};
+use radar_core::awards::Fact;
 
 /// The dark ground of the MVPs, and what is written on it.
 const STAGE: Color = Color::hex(0x14171b, 1.0);
@@ -42,9 +43,8 @@ pub(super) fn after(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, y
     // the black band clear of the line under the tab; a narrow window has the coloured strip between them
     let top = if pen.pane.0 < SIDE { y } else { y + 8.0 };
     if let Some(a) = awards {
-        let remark = a.summary.as_ref().map(headline);
-        let line = remark.as_deref().or_else(|| flags::remark(r, a, &id).filter(|_| flags::shown()));
-        y = stage(pen, a, line, b, top);
+        // the jokes, not a sum of his figures: those are on his own card (user, 2026-12-30: "侦查改这里，判词还是原来的效果")
+        y = stage(pen, m, a, flags::remark(r, a, &id).filter(|_| flags::shown()), b, top);
     } else if m.past.is_none() && !r.settled && d.playback.is_none() {
         y = waiting(pen, m, b, top).unwrap_or(y);
     }
@@ -52,7 +52,15 @@ pub(super) fn after(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, y
     if let Some(a) = awarded {
         y = podium(pen, &a.given, b, &id, v, y);
     }
-    y = mine(pen, m, r, d, y);
+    y = mine(pen, m, r, d, &id, y);
+    if r.settled && (m.ended || m.past.is_some()) && d.playback.is_none()
+        && let Some(summary) = &r.engagement
+        && let Some(me) = b.player(summary.account)
+        && me.is_self && b.mode == "pvp" && b.date_time == summary.date
+        && me.ship.id.parse::<u64>().ok() == Some(summary.ship)
+    {
+        y = engagement(pen, summary, me, y);
+    }
     if awarded.is_some() {
         y = blamed(pen, r, b, &id, y);
     } else {
@@ -62,7 +70,66 @@ pub(super) fn after(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, y
         y = review::moments(pen, r, b, y);
     }
     y = review::analysis(pen, r, b, y);
-    turns(pen, m, b, y)
+    turns(pen, m, b, d, v, y)
+}
+
+fn engagement(pen: &mut Pen, s: &radar_core::history::fire::Summary, me: &Player, y: f32) -> f32 {
+    use crate::lang::{fmt, t};
+    use radar_core::history::fire::{Mark, Peak};
+    let (left, right) = pen.edges();
+    let (title, mut y) = (Rect::new(left, y + S4, right - left, LH), pen.heading(y, "本场交火", ""));
+    pen.say(title, "contribution", Words::Text("50 分表示交换相当".into()), false, 0.0);
+    let clock = |t: i32| mmss(t.into());
+    let score = |m: Mark| {
+        let n = format!("{:.1}", m.score);
+        if m.checked { n } else { fmt("{}（未核对）", &[&n]) }
+    };
+    let mut line = |label: String, details: Vec<String>| {
+        let runs = [(label + "  ", true), (details.join("  ·  "), false)];
+        let n = lay(pen, &runs, left, y + base(LH, TEXT), right - left, LH, (TEXT, 400, SAY), (TEXT, 600, INK));
+        y += n as f32 * LH + S1;
+    };
+    let mut details = vec![];
+    let title = if let Some(m) = s.cumulative {
+        details.push(fmt("截至 {} 累计 {} / 100", &[&clock(m.at), &score(m)]));
+        match (m.score*10.).round() as i32 {
+            501.. => "累计交换占优",
+            500 => "累计交换相当",
+            _ => "累计交换吃亏",
+        }
+    } else if s.observed>0 { "仅有分段记录" } else { "仅有实况记录" };
+    if s.observed>0 {
+        details.push(fmt("记录 {} 段，{} 段有评分", &[&s.observed.to_string(), &s.rated.to_string()]));
+    }
+    if s.interrupted { details.push(t("记录有中断").into_owned()); }
+    if let Some(card) = me.p13.filter(|_|s.cumulative.is_some()) {
+        details.push(fmt("平时实力 {}（独立评分）", &[&int(Some(card.on_pr()))]));
+    }
+    line(t(title).into_owned(), details);
+    for span in &s.spans {
+        let mut evidence = vec![];
+        if let Some(peak) = span.peak {
+            evidence.push(t(match peak {
+                Peak::Damage => "记录中输出最多",
+                Peak::Loss => "记录中血量净降最多",
+                Peak::High => "分段评分最高",
+                Peak::Low => "分段评分最低",
+            }).into_owned());
+        }
+        if let Some(d) = span.damage { evidence.push(fmt("造成 {} 伤害", &[&int(Some(d.into()))])); }
+        if let Some(h) = span.hp { evidence.push(fmt("血量净变化 {} 个百分点", &[&format!("{h:+}")])); }
+        if let Some(m) = span.mark {
+            let label = match (m.score*10.).round() as i32 {
+                501.. => "本段占优，{} 时 {} 分",
+                500 => "本段相当，{} 时 {} 分",
+                _ => "本段吃亏，{} 时 {} 分",
+            };
+            evidence.push(fmt(label, &[&clock(m.at), &score(m)]));
+        }
+        let time = if span.from == span.to { clock(span.from) } else { format!("{}–{}", clock(span.from), clock(span.to)) };
+        line(time, evidence);
+    }
+    y
 }
 
 fn who(p: &Player) -> String {
@@ -77,65 +144,42 @@ fn band(pen: &mut Pen, top: f32, h: f32, color: Color) {
 
 /// Where the two on the stage stand, of no height yet.
 fn halves(pen: &Pen, top: f32) -> [Rect; 2] {
-    let w = (pen.pane.1 - pen.pane.0 - 26.0) / 2.0;
-    [Rect::new(pen.pane.0, top, w, 0.0), Rect::new(pen.pane.0 + w + 52.0, top, w - 26.0, 0.0)]
+    let ((left, right), middle) = (pen.edges(), (pen.pane.0 + pen.pane.1) / 2.0);
+    [Rect::new(left, top, middle - INSET - left, 0.0), Rect::new(middle + INSET, top, right - middle - INSET, 0.0)]
 }
 
 /// The line between them, `h` long.
 fn split(pen: &mut Pen, [_, right]: &[Rect; 2], h: f32) {
-    pen.fill(right.x - 26.0, right.y, 1.0, h, 0.0, EDGE);
+    pen.fill(right.x - INSET, right.y, 1.0, h, 0.0, EDGE);
 }
+
+/// On the stage, from its top: the ship under the label, who, the big figure in a taller line, the lines under it.
+const SHIP_AT: f32 = LH + S1;
+const WHO_AT: f32 = SHIP_AT + LH;
+const FIGURE_AT: f32 = WHO_AT + LH + S2;
+const SMALL_AT: f32 = FIGURE_AT + LH + S2 + S1;
 
 /// One on the stage: the label, the ship, who, the big figure and what it is, the lines under it.
 fn star(pen: &mut Pen, at: Rect, (label, color): (&str, Color), p: Option<&Player>, name: String, (figure, of): (&str, &str), small: &[String]) {
-    let (ship, big) = if at.w >= 200.0 { (30.0, 44.0) } else { (22.0, 34.0) };
-    pen.ell(label, at.x, at.y + base(22.5, 15.0), at.w, Align::Left, (15.0, 600, color));
+    pen.ell(label, at.x, at.y + base(LH, TEXT), at.w, Align::Left, (TEXT, 400, color));
     let name_of = p.map_or("?", |p| p.ship_name(pen.zh));
     // a long name gets smaller before it is cut
-    let ship = (ship * at.w / pen.width(name_of, (ship, 700, WHITE))).clamp(18.0, ship);
-    pen.ell(name_of, at.x, at.y + 22.5 + base(40.0, ship), at.w, Align::Left, (ship, 700, WHITE));
-    pen.cut(&name, at.x, at.y + 62.5 + base(22.5, 15.0), at.w, Align::Left, (15.0, 400, NAME));
-    let line = at.y + 91.0 + base(48.0, big);
-    let ink = (big, 600, WHITE);
+    let ship = if pen.width(name_of, (TITLE, 600, WHITE)) <= at.w { TITLE } else { HEAD };
+    pen.ell(name_of, at.x, at.y + SHIP_AT + base(LH, TITLE), at.w, Align::Left, (ship, 600, WHITE));
+    pen.cut(&name, at.x, at.y + WHO_AT + base(LH, TEXT), at.w, Align::Left, (TEXT, 400, NAME));
+    let line = at.y + FIGURE_AT + base(LH + S2, FIGURE);
+    let ink = (FIGURE, 600, WHITE);
     pen.text(figure, at.x, line, Align::Left, ink);
-    let after = pen.width(figure, ink) + 8.0;
-    pen.ell(of, at.x + after, line, at.w - after, Align::Left, (15.0, 400, NAME));
+    let after = pen.width(figure, ink) + S2;
+    pen.ell(of, at.x + after, line, at.w - after, Align::Left, (TEXT, 400, NAME));
     for (i, s) in small.iter().enumerate() {
-        pen.cut(s, at.x, at.y + 139.0 + 22.5 * i as f32 + base(22.5, 15.0), at.w, Align::Left, (15.0, 400, PALE));
+        pen.cut(s, at.x, at.y + SMALL_AT + LH * i as f32 + base(LH, TEXT), at.w, Align::Left, (TEXT, 400, PALE));
     }
-}
-
-fn headline(summary: &radar_core::awards::Summary) -> String {
-    use crate::lang::{fmt, t, Lang};
-    use radar_core::awards::Fact;
-    let team = t(match (summary.won, summary.reversal) {
-        (Some(true), 2) => "大逆转获胜",
-        (Some(false), 2) => "大幅领先后落败",
-        (Some(true), 1) => "逆风翻盘获胜",
-        (Some(false), 1) => "领先后落败",
-        (Some(true), _) => "本局获胜",
-        (Some(false), _) => "本局落败",
-        (None, _) => return t("本局平局").into_owned(),
-    });
-    if summary.facts.is_empty() {
-        return team.into_owned();
-    }
-    let facts: Vec<_> = summary.facts.iter().take(3).map(|fact| match *fact {
-        Fact::Sunk(s) => fmt("于 {} 沉没", &[&format!("{:02}:{:02}", s / 60, s % 60)]),
-        Fact::Rank(n) => fmt("裸经验队内第 {}", &[&n.to_string()]),
-        Fact::Spot(v) => fmt("侦察伤害 {}", &[&int(Some(v))]),
-        Fact::Kills(v) => fmt("击沉 {} 艘", &[&int(Some(v))]),
-        Fact::Cap(v) => fmt("占点 {} 分", &[&int(Some(v))]),
-        Fact::Defend(v) => fmt("断占 {} 分", &[&int(Some(v))]),
-        Fact::Damage(v) => fmt("打出 {} 伤害", &[&int(Some(v))]),
-    }).collect();
-    let sep = match crate::lang::now() { Lang::En => ", ", Lang::Ja => "、", _ => "，" };
-    fmt("{}，你{}。", &[&team, &facts.join(sep)])
 }
 
 /// The MVP of each side, and a remark about the battle under them.
-fn stage(pen: &mut Pen, a: &Awards, remark: Option<&str>, b: &Battle, top: f32) -> f32 {
-    let sides = halves(pen, top + 16.0);
+fn stage(pen: &mut Pen, model: &Model, a: &Awards, remark: Option<&str>, b: &Battle, top: f32) -> f32 {
+    let sides = halves(pen, top + S4);
     // a hidden or missing profile has a pull too, that of a stand-in: no rank of his (as `roster::rated_pull`). His due is
     // the ship's average (`due::counted`), and the card says so (user, 2026-12-23: "那就写隐藏，比普通玩家发挥好几倍")
     let paper: Vec<Vec<String>> = a.mvp.iter().map(|m| {
@@ -149,11 +193,12 @@ fn stage(pen: &mut Pen, a: &Awards, remark: Option<&str>, b: &Battle, top: f32) 
         first.into_iter().chain(m.ratio.map(|r| crate::lang::fmt(due, &[&format!("{r:.1}")]))).collect()
     }).collect();
     // side by side where both of them have the room, else under one another
-    let apart = paper.iter().zip(&sides).any(|(p, at)| pen.wide(&p.join(" · "), (15.0, 400, PALE)) > at.w);
-    let tall = if apart { 206.5 } else { 184.0 };
-    let ink = (17.0, 600, WHITE);
-    let lines = remark.map(|s| super::pen::wrap(s, pen.pane.1 - pen.pane.0, &|s| pen.wide(s, ink))).unwrap_or_default();
-    let h = 16.0 + tall + if !lines.is_empty() { 23.0 + 25.5 * lines.len() as f32 } else { 0.0 } + 14.0;
+    let apart = paper.iter().zip(&sides).any(|(p, at)| pen.wide(&p.join(" · "), (TEXT, 400, PALE)) > at.w);
+    let tall = SMALL_AT + LH * if apart { 3.0 } else { 2.0 };
+    let ink = (HEAD, 600, WHITE);
+    let (left, right) = pen.edges();
+    let lines = remark.map(|s| super::pen::wrap(s, right - left, &|s| pen.wide(s, ink))).unwrap_or_default();
+    let h = S4 + tall + if !lines.is_empty() { 2.0 * S3 + LH * lines.len() as f32 } else { 0.0 } + S4;
     band(pen, top, h, STAGE);
     split(pen, &sides, tall);
     for ((m, paper), at) in a.mvp.iter().zip(paper).zip(sides) {
@@ -174,30 +219,22 @@ fn stage(pen: &mut Pen, a: &Awards, remark: Option<&str>, b: &Battle, top: f32) 
         small.extend(if apart { paper } else { vec![paper.join(" · ")] });
         let p = b.player(m.account);
         star(pen, at, (label, color), p, p.map_or(String::new(), who), (&int(Some(m.xp)), "裸经验"), &small);
-        pen.say(at, "mvp", Words::Table(mvp_tip(m, b, pen.zh), false), false, 0.0);
+        if let Some((pick, summary)) = contribution::preview(model, m.account, pen.zh) {
+            pen.hit(at, Hit::Contribution(Some(pick)));
+            let hint = crate::lang::t("点开看明细");
+            pen.say(at, "mvp", Words::Text(format!("{summary}  {hint} ›")), false, 0.0);
+        } else {
+            pen.say(at, "mvp", Words::Table(mvp_tip(m, b, pen.zh), false), false, 0.0);
+        }
     }
     if !lines.is_empty() {
-        let y = top + 16.0 + tall + 12.0;
+        let y = top + S4 + tall + S3;
         pen.fill(pen.pane.0, y, pen.pane.1 - pen.pane.0, 1.0, 0.0, EDGE);
         for (i, line) in lines.iter().enumerate() {
-            pen.put(line, pen.pane.0, y + 11.0 + base(25.5, 17.0) + i as f32 * 25.5, Align::Left, ink);
+            pen.put(line, left, y + S3 + base(LH, HEAD) + i as f32 * LH, Align::Left, ink);
         }
     }
     top + h
-}
-
-#[test]
-fn ab02_headline_keeps_evidence_and_translates_all_four_languages() {
-    use crate::lang::{set, Lang};
-    use radar_core::awards::{Fact, Summary};
-    let s = Summary { won: Some(false), reversal: 2, facts: vec![Fact::Sunk(288), Fact::Rank(3), Fact::Spot(80000.0)] };
-    for (lang, title) in [(Lang::Zh, "大幅领先后落败"), (Lang::Tw, "大幅領先後落敗"), (Lang::Ja, "大差を覆されて敗北"), (Lang::En, "Defeat after a commanding lead")] {
-        set(lang);
-        let line = headline(&s);
-        assert!(line.contains(title) && line.contains("04:48") && line.replace(',', "").contains("80000"), "{line}");
-    }
-    set(Lang::Zh);
-    assert_eq!(headline(&Summary { won: None, ..s }), "本局平局");
 }
 
 fn mvp_tip(m: &Mvp, b: &Battle, zh: bool) -> Tip {
@@ -206,8 +243,8 @@ fn mvp_tip(m: &Mvp, b: &Battle, zh: bool) -> Tip {
     pairs.push(("击杀".into(), format!("{:.0}", m.kills)));
     pairs.extend(m.spotting.map(|s| ("点亮伤害".into(), wan(Some(s)))));
     pairs.extend(next(m.next, b, zh, |xp| int(Some(xp))));
-    let what = if known(b.player(m.account)) { "胜率贡献按赛前战绩算，不看这局表现；发挥是这局伤害和裸经验跟自己平时比。" } else { "看不到战绩，不知道平时打多少，发挥是跟开同一条船的普通玩家比。" };
-    Tip { title: "这一边裸经验最高的人".into(), pairs, note: m.ratio.map(|_| what) }
+    let note = (m.ratio.is_some() && !known(b.player(m.account))).then_some("看不到战绩，不知道平时打多少，发挥是跟开同一条船的普通玩家比。");
+    Tip { title: String::new(), pairs, note }
 }
 
 /// His stats are there to compare him with.
@@ -225,15 +262,16 @@ fn next(n: Option<(i64, f64)>, b: &Battle, zh: bool, say: impl Fn(f64) -> String
 fn waiting(pen: &mut Pen, m: &Model, b: &Battle, top: f32) -> Option<f32> {
     let me = b.allies.players.iter().find(|p| p.is_self);
     let did = me.and_then(|p| p.account_id.as_deref()?.parse().ok()).and_then(|a: i64| m.did.iter().find(|d| d.account == a))?;
-    let h = 16.0 + 161.5 + 14.0;
+    let tall = SMALL_AT + LH;
+    let h = S4 + tall + S4;
     band(pen, top, h, STAGE);
-    let sides = halves(pen, top + 16.0);
-    split(pen, &sides, 161.5);
+    let sides = halves(pen, top + S4);
+    split(pen, &sides, tall);
     let [left, right] = sides;
     let life = did.sunk.map_or(crate::lang::t("存活").into_owned(), |s| format!("{} {}", crate::lang::t("沉没于"), mmss(s)));
     star(pen, left, ("你", GOLD), me, me.map_or(String::new(), Player::short_name), (&wan(Some(did.dealt())), "伤害"), &[life]);
-    pen.text("MVP", right.x, right.y + base(22.5, 15.0), Align::Left, (15.0, 600, SILVER));
-    pen.ell("等结算", right.x, right.y + 22.5 + base(40.0, 20.0), right.w, Align::Left, (20.0, 400, NAME));
+    pen.text("MVP", right.x, right.y + base(LH, TEXT), Align::Left, (TEXT, 400, SILVER));
+    pen.ell("等结算", right.x, right.y + SHIP_AT + base(LH, TITLE), right.w, Align::Left, (TITLE, 400, NAME));
     Some(top + h)
 }
 
@@ -328,7 +366,8 @@ fn podium(pen: &mut Pen, given: &[Award], b: &Battle, battle: &str, v: &View, y:
     }
     let (open, medals) = (v.prefs.podium, v.prefs.medals);
     let (left, right) = pen.pane;
-    let top = y + 14.0;
+    // folded it is a heading like the others
+    let (top, tall) = if open { (y + 14.0, 25.5) } else { (y + S4, LH) };
     let shelf = Shelf::new(all.len(), pen.pane, y, medals);
     // the look it is leaving, on the way to this one
     let t = v.fx.podium;
@@ -360,12 +399,12 @@ fn podium(pen: &mut Pen, given: &[Award], b: &Battle, battle: &str, v: &View, y:
     }
 
     // from the right: the switch, its word, and once open the two looks
-    let line = top + base(25.5, 15.0);
+    let line = if open { top + base(25.5, 15.0) } else { heading_line(y) };
     // how far the colours of the heading have come from those of the other look, and the pill
     let turned = |other: Color, own: Color| blend(other, own, anim::ease_at(&anim::PODIUM_FADE, t, 0.2));
     let pill = anim::ease_at(&anim::PODIUM_WORDS, t, 0.32);
     let (word, ink) = (flags::say("显示"), (15.0, 400, if !open { MUTE } else if medals { turned(ROSE, NAME) } else { turned(NAME, ROSE) }));
-    let tick = Rect::new(right - 36.0, top + 2.75, 20.0, 20.0);
+    let tick = Rect::new(right - INSET - 20.0, top + (tall - 20.0) / 2.0, 20.0, 20.0);
     if open {
         pen.item(Kind::Fill { rect: tick, radius: 2.0, color: GOLD });
         pen.item(Kind::Icon { icon: Icon::Tick, rect: tick, color: CABINET, rotation: 0.0 });
@@ -375,7 +414,7 @@ fn podium(pen: &mut Pen, given: &[Award], b: &Battle, battle: &str, v: &View, y:
     }
     pen.put(word, right - 46.0, line, Align::Right, ink);
     let mut x = right - 46.0 - pen.wide(word, ink);
-    pen.hit(Rect::new(x, top, right - x, 25.5), Hit::Toggle(Toggle::Podium));
+    pen.hit(Rect::new(x, top, right - x, tall), Hit::Toggle(Toggle::Podium));
     if open {
         let half = 46.0;
         x -= 12.0 + 2.0 * half;
@@ -395,14 +434,14 @@ fn podium(pen: &mut Pen, given: &[Award], b: &Battle, battle: &str, v: &View, y:
     let half = pen.wide(title, big) / 2.0;
     let c = (left + right) / 2.0;
     if !open {
-        pen.put(title, left + 2.0, top + base(25.5, 17.0), Align::Left, (17.0, 600, INK));
+        pen.put(title, left + INSET, line, Align::Left, (HEAD, 600, INK));
     } else if c + half + 8.0 <= x {
         pen.put(title, c, top + base(25.5, 22.0), Align::Center, big);
     } else {
         pen.put(title, left + 2.0, top + base(25.5, 22.0), Align::Left, big);
     }
     if !open {
-        return top + 25.5;
+        return top + tall;
     }
 
     if was.is_none() {
@@ -546,64 +585,91 @@ fn medal_words(pen: &mut Pen, prize: &Prize, battle: &str, c: f32, foot: f32, ce
     pen.put(says, c, row(2.0, 15.0), Align::Center, (size, 400, SILVER));
 }
 
-/// How it went for the user: the verdict and why, then his figures against his usual ones in this ship.
-fn mine(pen: &mut Pen, m: &Model, r: &Review, d: &Lists, mut y: f32) -> f32 {
+const SPOTTING: &str = "侦察";
+
+/// How it went for the user: the verdict with its lines, then his figures against his usual ones in this ship.
+fn mine(pen: &mut Pen, m: &Model, r: &Review, d: &Lists, battle: &str, mut y: f32) -> f32 {
     let brief = m.brief.as_ref();
-    let (left, right) = pen.pane;
+    let (left, right) = pen.edges();
     // opened from the history: which battle this is
     if let Some(b) = brief.filter(|_| m.past.is_some()) {
         y = history::title(pen, b, false, d, y);
     }
-    if let Some(b) = brief.filter(|b| !b.v.is_empty()) {
-        y = verdict(pen, b, y + 14.0) + 12.0;
-    } else {
-        y += 14.0;
+    // what goes between that and the next: less once the verdict is said
+    let (mut gap, top) = (S4, y + S4);
+    let said = brief.filter(|b| !b.v.is_empty()).map(|b| verdict(pen, b, r.awards.as_ref().map_or(&[], |a| &a.facts), battle, top));
+    if let Some((end, _)) = said {
+        (y, gap) = (end, S3);
+    }
+    if let Some((pick, summary)) = contribution::current(m).and_then(|(p, _)| contribution::preview(m, p.viewer, pen.zh)) {
+        let ink = (TEXT, 400, SAY);
+        let count = |pen: &Pen, x: f32| wrap(&summary, right - x, &|s| pen.wide(s, ink)).len();
+        // beside the verdict where two lines do, else under it; its bar stands out to the left of the words
+        let beside = said.map(|(_, edge)| edge + S3).filter(|&x| right - x >= 263.0 && count(pen, x) <= 2);
+        let (x, start) = beside.map_or((left, y + gap), |x| (x, top));
+        let lines = count(pen, x) as f32 * LH;
+        let rect = Rect::new(x - S3, start, right - x + S3, lines.max(if beside.is_some() { y - top } else { 0.0 }));
+        pen.fill(rect.x, start + S1, 3.0, rect.h - S2, 1.5, US);
+        contribution::paragraph(pen, &summary, x, start + (rect.h - lines) / 2.0, right - x, ink);
+        pen.hit(rect, Hit::Contribution(Some(pick)));
+        pen.say(rect, "contribution", Words::Text("点开看明细".into()), false, 0.0);
+        (y, gap) = (rect.bottom(), S3);
     }
     if let Some(line) = brief.and_then(recent::support_line) {
         let title = if brief.is_some_and(|b| b.v == "support") { String::new() } else { format!("{}  ", crate::lang::t("战术贡献突出")) };
         let runs = [(title, true), (line, false)];
-        let lines = flow(pen, &runs, left, y + base(22.0, 15.0), right - left, 22.0, (15.0, 400, SAY), (15.0, 700, US));
-        y += lines as f32 * 22.0 + 10.0;
+        let lines = flow(pen, &runs, left, y + gap + base(LH, TEXT), right - left, LH, (TEXT, 400, SAY), (TEXT, 600, US));
+        y += gap + lines as f32 * LH;
+        gap = S3;
     }
-    let bars = bars(brief, r);
+    let mut bars = bars(brief, r);
     if bars.is_empty() {
-        return y - 14.0;
+        return y;
     }
-    let (label, bold, wide) = ((15.0, 400, MUTE), (19.0, 600, INK), right - left - 28.0);
+    y += gap;
+    // no average of it is kept, so it has no bar
+    bars.extend(r.awards.as_ref().filter(|_| r.settled).and_then(|a| a.spotting).map(|v| (SPOTTING, wan(Some(v)), None)));
+    let (label, bold, wide) = ((TEXT, 400, MUTE), (BODY, 600, INK), right - left);
     let widest = |pen: &Pen, ink: Ink, least: f32, of: &dyn Fn(&(&str, String, Option<(String, f32)>)) -> String| bars.iter().map(|b| pen.width(&of(b), ink)).fold(least, f32::max);
     let first = widest(pen, label, 40.0, &|b| b.0.into());
     let second = widest(pen, bold, 62.0, &|b| b.1.clone());
     let last = widest(pen, label, 74.0, &|b| b.2.as_ref().map_or(String::new(), |u| u.0.clone()));
-    let track = (wide - first - second - last - 30.0).max(0.0);
+    let track = (wide - first - second - last - 3.0 * S3).max(0.0);
     let team = brief.and_then(|b| Some((b, b.team_n?)));
-    let h = 18.0 + 32.0 * (bars.len() + usize::from(brief.is_some())) as f32;
-    pen.fill(left, y, right - left, h, 8.0, WHITE);
-    let x = left + 14.0;
+    // a line of text and S1 over and under it, so that S2 more makes S3 at the card's edges
+    let h = 2.0 * S2 + 32.0 * (bars.len() + usize::from(brief.is_some())) as f32;
+    let (card, full) = (pen.pane.0, pen.pane.1 - pen.pane.0);
+    pen.fill(card, y, full, h, RADIUS, WHITE);
+    let (now_x, bar) = (left + first + S3 + second, left + first + second + 2.0 * S3);
+    let row = |i: usize| y + S2 + 32.0 * i as f32 + S1 + base(LH, BODY);
     for (i, (name, now, usual)) in bars.iter().enumerate() {
-        let c = y + 8.0 + 32.0 * i as f32 + 16.0;
-        mid(pen, name, x, c, Align::Left, label);
-        mid(pen, now, x + first + 10.0 + second, c, Align::Right, bold);
+        let (c, line) = (y + S2 + 32.0 * i as f32 + 16.0, row(i));
+        pen.text(name, left, line, Align::Left, label);
+        pen.text(now, now_x, line, Align::Right, bold);
         let Some((usual, share)) = usual else {
-            // too few battles in this ship to say what is usual
-            mid(pen, "平时 –", right - 14.0, c, Align::Right, label);
+            if *name == SPOTTING {
+                continue;
+            }
+            // the damage's usual is the account's own, the others' an average of the battles on this computer
+            let few = *name != "伤害" && r.own.as_ref().is_some_and(|o| o.few);
+            pen.text(if few { "本机不足 3 场" } else { "平时 –" }, right, line, Align::Right, label);
             continue;
         };
-        let bar = x + first + second + 20.0;
         pen.fill(bar, c - 5.0, track, 10.0, 2.0, LINE);
         pen.fill(bar, c - 5.0, track * share, 10.0, 2.0, US);
         pen.fill(bar + track / 2.0 - 1.0, c - 9.0, 2.0, 18.0, 0.0, INK);
-        mid(pen, usual, right - 14.0, c, Align::Right, label);
+        pen.text(usual, right, line, Align::Right, label);
     }
     if let Some(b) = brief {
-        let c = y + 8.0 + 32.0 * bars.len() as f32 + 16.0;
-        mid(pen, "击杀", x, c, Align::Left, label);
-        mid(pen, &b.kills.to_string(), x + first + 10.0 + second, c, Align::Right, bold);
+        let line = row(bars.len());
+        pen.text("击杀", left, line, Align::Left, label);
+        pen.text(&b.kills.to_string(), now_x, line, Align::Right, bold);
         if let Some((b, n)) = team {
             let said = crate::lang::fmt("队内经验第 {} / {}", &[&b.rank.to_string(), &n.to_string()]);
-            pen.cut(&said, x + first + second + 20.0, c - 11.25 + base(22.5, 15.0), wide - first - second - 20.0, Align::Left, label);
+            pen.cut(&said, bar, line, right - bar, Align::Left, label);
         }
     }
-    pen.tip(Rect::new(left, y, right - left, h), "usual");
+    pen.tip(Rect::new(card, y, full, h), "usual");
     y + h
 }
 
@@ -625,21 +691,60 @@ fn bars(b: Option<&Brief>, r: &Review) -> Vec<(&'static str, String, Option<(Str
     .collect()
 }
 
-/// The verdict on the user's battle, large, and why beside it.
-fn verdict(pen: &mut Pen, b: &Brief, top: f32) -> f32 {
-    let (left, right) = pen.pane;
+/// "裸经验队内第 1，击沉 2 艘，打出 319,317 伤害。", in the window's language.
+fn did(facts: &[Fact]) -> String {
+    use crate::lang::{fmt, now, Lang};
+    let said: Vec<_> = facts.iter().map(|f| match *f {
+        Fact::Sunk(s) => fmt("于 {} 沉没", &[&mmss(f64::from(s))]),
+        Fact::Rank(n) => fmt("裸经验队内第 {}", &[&n.to_string()]),
+        Fact::Spot(v) => fmt("侦察伤害 {}", &[&int(Some(v))]),
+        Fact::Kills(v) => fmt("击沉 {} 艘", &[&int(Some(v))]),
+        Fact::Cap(v) => fmt("占点 {} 分", &[&int(Some(v))]),
+        Fact::Defend(v) => fmt("断占 {} 分", &[&int(Some(v))]),
+        Fact::Damage(v) => fmt("打出 {} 伤害", &[&int(Some(v))]),
+    }).collect();
+    let (comma, stop) = match now() { Lang::En => (", ", "."), Lang::Ja => ("、", "。"), _ => ("，", "。") };
+    if said.is_empty() { String::new() } else { said.join(comma) + stop }
+}
+
+#[test]
+fn what_he_did_is_said_in_all_four_languages() {
+    use crate::lang::{set, Lang};
+    let all = [Fact::Sunk(288), Fact::Rank(3), Fact::Spot(80000.0), Fact::Kills(4.0), Fact::Cap(120.0), Fact::Defend(90.0), Fact::Damage(319317.0)];
+    for (lang, end) in [(Lang::En, "319,317 damage dealt."), (Lang::Ja, "与ダメージ 319,317。"), (Lang::Tw, "造成 319,317 傷害。"), (Lang::Zh, "打出 319,317 伤害。")] {
+        set(lang);
+        let line = did(&all);
+        assert!(line.contains("4:48") && line.ends_with(end) && (lang != Lang::En || line.is_ascii()), "{line}");
+    }
+    assert_eq!((did(&[Fact::Rank(1), Fact::Kills(2.0)]), did(&[])), ("裸经验队内第 1，击沉 2 艘。".into(), String::new()));
+}
+
+/// The verdict on the user's battle, large, and beside it a line on it, over what he did.
+fn verdict(pen: &mut Pen, b: &Brief, facts: &[Fact], battle: &str, top: f32) -> (f32, f32) {
+    let (left, right) = pen.edges();
     let (label, reason) = (recent::battle_label(&b.v), recent::reason(b));
     let color = if b.is_draw() { EVEN } else if b.win == 1 || b.v == "support" { US } else { THEM };
     // a longer word ("All Dmg No Win") gets smaller rather than leave the reason no room
-    let size = (38.0 * (right - left) * 0.4 / pen.width(label, (38.0, 700, color))).clamp(20.0, 38.0);
-    let w = pen.width(label, (size, 700, color));
-    let (x, say) = (left + w + 16.0, (15.0, 400, SAY));
-    let lines = wrap(&crate::lang::t(&reason), right - x, &|t| pen.wide(t, say)).len().max(1) as f32;
-    let h = (22.0 * lines).max(46.0);
-    pen.text(label, left, top + (h - 46.0) / 2.0 + base(46.0, size), Align::Left, (size, 700, color));
-    flow(pen, &[(reason.clone(), false)], x, top + (h - 22.0 * lines) / 2.0 + base(22.0, 15.0), right - x, 22.0, say, say);
-    pen.say(Rect::new(left, top, right - left, h), "reason", Words::Text(reason), true, NAV - 17.0);
-    top + h
+    let size = if pen.width(label, (FIGURE, 600, color)) <= (right - left) * 0.4 { FIGURE } else { TITLE };
+    let w = pen.width(label, (size, 600, color));
+    let (x, say) = (left + w + S4, (TEXT, 400, SAY));
+    let count = |pen: &Pen, s: &str| wrap(s, right - x, &|t| pen.wide(t, say)).len() as f32;
+    let did = did(facts);
+    // a joke, the reason in the tip alone (user, 2026-12-31: "也加上判词"); a key this build does not know has only the reason
+    let first = flags::verdict(&b.v, battle).unwrap_or(&reason).to_owned();
+    let above = count(pen, &crate::lang::t(&first)).max(1.0);
+    let lines = above + if did.is_empty() { 0.0 } else { count(pen, &did) };
+    // the first sentence on the word's baseline, the others under it
+    let h = LH + S2 + LH * (lines - 1.0);
+    let line = top + base(LH + S2, FIGURE);
+    pen.text(label, left, line, Align::Left, (size, 600, color));
+    let edge = (x + pen.width(&crate::lang::t(&first), say).max(pen.width(&did, say)) + S6).min(right);
+    flow(pen, &[(first, false)], x, line, right - x, LH, say, say);
+    if !did.is_empty() {
+        flow(pen, &[(did, false)], x, line + LH * above, right - x, LH, say, say);
+    }
+    pen.say(Rect::new(left, top, edge - left, h), "reason", Words::Text(reason), true, NAV - 17.0);
+    (top + h, edge)
 }
 
 /// 战犯: a line each, whoever's side he is on.
@@ -655,56 +760,77 @@ fn blamed(pen: &mut Pen, r: &Review, b: &Battle, battle: &str, y: f32) -> f32 {
     let has_top = all.iter().any(|(_, p)| is_big_top(p));
     let top = pen.heading(y, crate::review::BLAMED, "");
     let remark = flags::blame_for(all.iter().any(|(s, _)| s.ally), has_top, battle);
-    pen.put(remark, pen.pane.1 - 16.0, y + 14.0 + base(25.5, 17.0), Align::Right, (15.0, 400, MUTE));
+    pen.put(remark, pen.edges().1, heading_line(y), Align::Right, SMALL);
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
-    let h = 38.0 * all.len() as f32;
-    pen.fill(left, top, w, h, 8.0, WHITE);
+    let h = 40.0 * all.len() as f32;
+    pen.fill(left, top, w, h, RADIUS, WHITE);
     for (i, (s, p)) in all.into_iter().enumerate() {
-        let row = Row::new(pen, Rect::new(left, top + 38.0 * i as f32, w, 38.0), i > 0);
+        let row = Row::new(pen, Rect::new(left, top + 40.0 * i as f32, w, 40.0), i > 0);
         let times = s.times();
-        let pw = (pen.width(&times, (15.0, 600, WHITE)) + 12.0).max(52.0);
+        let pw = (pen.width(&times, (TEXT, 600, WHITE)) + 12.0).max(52.0);
         let at = Rect::new(row.right - pw, row.c - 11.25, pw, 22.5);
-        roster::pill(pen, &times, s.band, false, at, at.y + base(22.5, 15.0));
+        roster::pill(pen, &times, s.band, false, at, row.line);
         let figures = s.figures();
-        mid(pen, &figures, at.x - 10.0, row.c, Align::Right, SMALL);
-        let end = at.x - 20.0 - pen.width(&figures, SMALL);
-        let mut x = row.x + review::side_tag(pen, if s.ally { "我方" } else { "敌方" }, s.ally, row.x, row.c) + 10.0;
+        pen.text(&figures, at.x - S2, row.line, Align::Right, SMALL);
+        let end = at.x - S2 - pen.width(&figures, SMALL) - S3;
+        let mut x = row.x + review::side_tag(pen, if s.ally { "我方" } else { "敌方" }, s.ally, row.x, row.c) + S2;
         if is_big_top(p) {
-            let ink = (13.0, 600, THEM);
-            let bw = pen.width("班长", ink) + 10.0;
+            let ink = (NOTE, 600, THEM);
+            let bw = pen.width("班长", ink) + 12.0;
             pen.fill(x, row.c - 10.0, bw, 20.0, 4.0, Color::hex(0xf7e6e6, 1.0));
-            mid(pen, "班长", x + bw / 2.0, row.c, Align::Center, ink);
-            x += bw + 8.0;
+            pen.text("班长", x + bw / 2.0, row.c - 10.0 + base(20.0, NOTE), Align::Center, ink);
+            x += bw + S2;
         }
-        let ship = mid_ell(pen, p.ship_name(pen.zh), x, row.c, (end - x).max(0.0), (16.0, 600, INK)) + 10.0;
-        review::fit_ell(pen, &who(p), x + ship, row.c - 11.25 + base(22.5, 15.0), (end - x - ship).max(0.0), SMALL);
+        let ship = pen.ell(p.ship_name(pen.zh), x, row.line, (end - x).max(0.0), Align::Left, (BODY, 600, INK)) + S2;
+        review::fit_ell(pen, &who(p), x + ship, row.line, (end - x - ship).max(0.0), SMALL);
     }
-    pen.tip(Rect::new(left, y + 14.0, w, top + h - y - 14.0), "blamed");
+    pen.tip(Rect::new(left, y + S4, w, top + h - y - S4), "blamed");
     top + h
 }
 
 /// 拐点 of a battle that is over: when, what, from where to where, how far.
-fn turns(pen: &mut Pen, m: &Model, b: &Battle, y: f32) -> f32 {
+pub(super) fn turns(pen: &mut Pen, m: &Model, b: &Battle, d: &Lists, v: &View, y: f32) -> f32 {
     let (rows, note) = focus::swings(m, b, pen.zh);
     if rows.is_empty() {
         return y;
     }
     let top = pen.heading(y, "拐点", &note);
     let (left, w) = (pen.pane.0, pen.pane.1 - pen.pane.0);
-    let h = 38.0 * rows.len() as f32;
-    pen.fill(left, top, w, h, 8.0, WHITE);
+    let row_h = if b.mode == "clan" { ROW } else { 40.0 };
+    let h = row_h * rows.len() as f32;
+    let target = b.id().filter(|_| d.replay_at.is_none() && can_replay(m, d, v)).map(|id| Id::of(&id));
+    pen.tip(Rect::new(left, y + S4, w, top + h - y - S4), "swings");
+    pen.fill(left, top, w, h, RADIUS, WHITE);
     for (i, s) in rows.into_iter().enumerate() {
-        let row = Row::new(pen, Rect::new(left, top + 38.0 * i as f32, w, 38.0), i > 0);
-        mid(pen, &s.at, row.x, row.c, Align::Left, SMALL);
-        let figure = (19.0, 600, if s.up { US } else { THEM });
-        mid(pen, &s.moved, row.right, row.c, Align::Right, figure);
-        let end = row.right - pen.width(&s.moved, figure) - 10.0;
-        let x = row.x + 48.0;
-        let why = mid_ell(pen, &s.why, x, row.c, end - x, (16.0, 600, INK)) + 10.0;
+        let rect = Rect::new(left, top + row_h * i as f32, w, row_h);
+        let time = mmss(s.to);
+        let jump = target.filter(|_| s.to.is_finite() && s.to >= 0.0);
+        if let Some(id) = jump {
+            let hit = Hit::ReplayTurn(id, s.to as u32);
+            if v.hover == Some(hit) {
+                pen.fill(left, rect.y, w, row_h, 6.0, HOVER);
+            }
+            pen.hit(rect, hit);
+            let at = mmss(f64::from((s.to as u32).saturating_sub(TURN_LEAD)));
+            let tip = crate::lang::fmt("从 {} 开始复盘", &[&at]);
+            pen.say(rect, "replay_turn", Words::Text(tip), true, NAV);
+        }
+        let row = Row::new(pen, rect, i > 0);
+        let (start, ink) = if jump.is_some() {
+            pen.text("▶", row.x, row.line, Align::Left, (MICRO, 600, LINK));
+            (row.x + S4, (TEXT, 600, LINK))
+        } else {
+            (row.x, SMALL)
+        };
+        pen.text(&time, start, row.line, Align::Left, ink);
+        let figure = (BODY, 400, if s.up { US } else { THEM });
+        pen.text(&s.moved, row.right, row.line, Align::Right, figure);
+        let end = row.right - pen.width(&s.moved, figure) - S3;
+        let x = start + review::WHEN.max(pen.width(&time, ink) + S3);
+        let why = pen.ell(&s.why, x, row.line, end - x, Align::Left, (BODY, 600, INK)) + S2;
         if pen.width(&s.beside, SMALL) <= end - x - why {
-            mid(pen, &s.beside, x + why, row.c, Align::Left, SMALL);
+            pen.text(&s.beside, x + why, row.line, Align::Left, SMALL);
         }
     }
-    pen.tip(Rect::new(left, y + 14.0, w, top + h - y - 14.0), "swings");
     top + h
 }

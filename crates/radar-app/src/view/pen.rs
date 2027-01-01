@@ -9,6 +9,11 @@ pub(super) fn base(line: f32, size: f32) -> f32 {
     (line - up - down) / 2.0 + up
 }
 
+/// The baseline of a heading under `y`, the bottom of what is above.
+pub(super) fn heading_line(y: f32) -> f32 {
+    y + S4 + base(LH, HEAD)
+}
+
 pub(super) struct Pen<'a> {
     pub(super) items: Vec<Item<Style>>,
     pub(super) hits: Vec<(Rect, Hit)>,
@@ -27,6 +32,11 @@ pub(super) struct Pen<'a> {
     pub(super) maps: Maps,
     pub(super) turn: f32,
     pub(super) spinning: bool,
+    /// Hover follows the held thumb until the pointer is released.
+    active_thumb: Option<Hit>,
+    /// Player ratings have their own light palette. Keep the original draws
+    /// together so that the fill and its contrasting text travel as a pair.
+    pub(super) light_ratings: bool,
     pub(super) list: Option<Bar>,
     pub(super) rows: Option<Bar>,
     pub(super) ships: Option<Bar>,
@@ -34,6 +44,10 @@ pub(super) struct Pen<'a> {
     pub(super) log: Option<Bar>,
     /// As drawn: the two tables of 战绩, and 胜率解读 under its heading.
     pub(super) heights: [f32; 3],
+    /// The numbers that move to a new value, where they are going (`feel`).
+    pub(super) gauges: [Option<f32>; 2],
+    /// What is on the page under the tab bar, and its top.
+    pub(super) body: (std::ops::Range<usize>, f32),
     /// What a tip says when it is not a key of `TIPS`, by the index in `tips`.
     said: Vec<Option<Said>>,
 }
@@ -80,14 +94,32 @@ impl<'a> Pen<'a> {
             maps: v.prefs.maps,
             turn: v.turn,
             spinning: false,
+            active_thumb: v.hover.filter(|_| v.prefs.neutral_dark()),
+            light_ratings: v.prefs.neutral_dark(),
             list: None,
             rows: None,
             ships: None,
             log: None,
             heights: [0.0; 3],
+            gauges: [None; 2],
+            body: (0..0, 0.0),
             said: Vec::new(),
         }
     }
+    /// The two edges text stands on: headings, names and sentences on the left one; notes, values, links and tick boxes
+    /// on the right one.
+    pub(super) fn edges(&self) -> (f32, f32) {
+        (self.pane.0 + INSET, self.pane.1 - INSET)
+    }
+    /// The items from `first` on are a rating's block and what is written on it: `dark::apply` leaves them as they are
+    /// in the two neutral dark styles. Only actual rating blocks, never other uses of the same RGB (for example the wind
+    /// chart and supporter buttons).
+    pub(super) fn rating_from(&mut self, first: usize) {
+        if self.light_ratings {
+            self.items[first..].iter_mut().for_each(|i| i.id.1 |= dark::LIT);
+        }
+    }
+
     /// What of `r` can be pointed at.
     pub(super) fn seen(&self, r: Rect) -> Option<Rect> {
         let (x, y) = (r.x.max(self.clip.x), r.y.max(self.clip.y));
@@ -176,7 +208,7 @@ impl<'a> Pen<'a> {
         };
         [col(0, false), col(0, true), col(1, false), col(1, true)]
     }
-    /// A table tip: its title line, the pairs two to a line, and the note apart.
+    /// A table tip: its title line unless that is empty, the pairs two to a line, and the note apart.
     pub(super) fn table_size(&self, t: &recent::Tip, swatch: bool) -> (f32, f32) {
         let (label, value) = ((15.0, 400, WHITE), (15.0, 600, WHITE));
         let [l0, v0, l1, v1] = self.table_cols(t, swatch);
@@ -186,27 +218,33 @@ impl<'a> Pen<'a> {
         let w = grid.max(title.min(340.0 - 24.0)).max(note.min(340.0 - 24.0)) + 24.0;
         let lines = t.note.map_or(0, |n| wrap(&crate::lang::t(n), w - 24.0, &|s| self.wide(s, label)).len());
         let rows = t.pairs.len().div_ceil(2) as f32;
-        let h = 18.0 + 23.0 + 11.0 + 23.0 * rows + if lines > 0 { 11.0 + 23.0 * lines as f32 } else { 0.0 };
+        let head = if t.title.is_empty() { 0.0 } else { 34.0 };
+        let h = 18.0 + head + 23.0 * rows + if lines > 0 { 11.0 + 23.0 * lines as f32 } else { 0.0 };
         (w, h)
     }
     pub(super) fn table_tip(&mut self, t: &recent::Tip, swatch: bool, x: f32, y: f32, w: f32) {
         let (label, value) = ((15.0, 400, Color { a: 0.65, ..WHITE }), (15.0, 600, WHITE));
         let thin = Color { a: 0.2, ..WHITE };
         let (left, inner) = (x + 12.0, w - 24.0);
-        self.ell(&t.title, left, y + 9.0 + base(23.0, 15.0), inner, Align::Left, value);
-        self.fill(left, y + 9.0 + 28.0, inner, 1.0, 0.0, thin);
+        let mut top = y + 9.0;
+        if !t.title.is_empty() {
+            self.ell(&t.title, left, top + base(23.0, 15.0), inner, Align::Left, value);
+            self.fill(left, top + 28.0, inner, 1.0, 0.0, thin);
+            top += 34.0;
+        }
         // label, value right-aligned after it, then the second pair
         let [w0, wv0, w1, wv1] = self.table_cols(t, swatch);
         let v0 = left + w0 + 10.0 + wv0;
         let l1 = v0 + 22.0;
         let v1 = l1 + w1 + 10.0 + wv1;
-        let top = y + 9.0 + 34.0;
         for (i, (k, val)) in t.pairs.iter().enumerate() {
             let line = top + 23.0 * (i / 2) as f32 + base(23.0, 15.0);
             let (lx, vx) = if i % 2 == 0 { (left, v0) } else { (l1, v1) };
             let mut at = lx;
             if swatch {
+                let swatch = self.items.len();
                 self.fill(lx, line - 11.0, 10.0, 10.0, 2.0, Color::hex(recent::LEVEL_COLORS[i.min(7)], 1.0));
+                self.rating_from(swatch);
                 at += 16.0;
             }
             self.text(k, at, line, Align::Left, label);
@@ -223,13 +261,14 @@ impl<'a> Pen<'a> {
     /// A scrollbar's thumb: the right pane's is a shade darker than those of 战绩 and 历史, as in the prototypes.
     pub(super) fn bar(&mut self, bar: &Bar, at: &Scroll, hit: Hit, color: Color) {
         let Some(t) = at.thumb(bar.track()) else { return };
+        let color = if self.active_thumb == Some(hit) && color == parts::THUMB { dark::ACTIVE_THUMB } else { color };
         self.fill(t.x + 2.0, t.y + 2.0, t.w - 4.0, t.h - 4.0, 3.0, color);
         self.hit(t, hit);
     }
     /// A white card across the pane whose height is known only once its content is drawn: `grow` sets it.
     pub(super) fn card(&mut self, top: f32) -> usize {
         let at = self.items.len();
-        self.fill(self.pane.0, top, self.pane.1 - self.pane.0, 0.0, 8.0, WHITE);
+        self.fill(self.pane.0, top, self.pane.1 - self.pane.0, 0.0, RADIUS, WHITE);
         at
     }
     pub(super) fn grow(&mut self, at: usize, h: f32) {
@@ -275,30 +314,46 @@ impl<'a> Pen<'a> {
         self.wide(&t(text), ink)
     }
     pub(super) fn wide(&self, text: &str, (size, weight, _): Ink) -> f32 {
-        self.measure.width(text, Style::face(Font::Ui), size, weight)
+        self.measure.width(text, Style::face(Font::of(size)), size, weight)
     }
     /// `y` is the baseline. The kit puts it 0.3806 em below the middle of the line.
     pub(super) fn text(&mut self, text: &str, x: f32, y: f32, align: Align, ink: Ink) {
         self.put(&t(text), x, y, align, ink);
     }
     pub(super) fn put(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink) {
-        self.item(Kind::Text { text: text.into(), x, y: y - 0.3806 * size, align, font: Font::Ui, size, weight, line_height: 0.0, color });
+        self.item(Kind::Text { text: text.into(), x, y: y - 0.3806 * size, align, font: Font::of(size), size, weight, line_height: 0.0, color });
         self.next();
+    }
+    /// A figure; the ≈ of one that is not exact small before it in `mark`, so that the digits are read alone (user,
+    /// 2026-12-30: "+统一改成≈", "并且小点不占用视觉"). A left-aligned figure stands where it would without, its ≈ outside `x`.
+    pub(super) fn figure(&mut self, text: &str, x: f32, y: f32, align: Align, ink: Ink, mark: Color) {
+        let Some(digits) = text.strip_prefix('≈') else { return self.text(text, x, y, align, ink) };
+        let size = ink.0;
+        let small = (size * 0.55).max(9.0);
+        let (wide, w) = (self.wide(digits, ink), self.wide("≈", (small, 500, mark)) + 1.0);
+        let (at, left) = match align {
+            Align::Left => (x, x),
+            Align::Center => (x + w / 2.0, x + (w - wide) / 2.0),
+            Align::Right => (x, x - wide),
+        };
+        // level with the middle of the digits; one with them for `next`, as it comes and goes
+        self.item(Kind::Text { text: "≈".into(), x: left - w, y: y - 0.33 * (size - small) - 0.3806 * small, align: Align::Left, font: Font::Ui, size: small, weight: 500, line_height: 0.0, color: mark });
+        self.put(digits, at, y, align, ink);
     }
     /// The same, with letter spacing or a line.
     pub(super) fn styled(&mut self, text: &str, x: f32, y: f32, align: Align, (size, weight, color): Ink, style: TextStyle) {
-        self.item(Kind::Styled { text: t(text).into(), x, y: y - 0.3806 * size, align, font: Font::Ui, size, weight, line_height: 0.0, color, style });
+        self.item(Kind::Styled { text: t(text).into(), x, y: y - 0.3806 * size, align, font: Font::of(size), size, weight, line_height: 0.0, color, style });
         self.next();
     }
     pub(super) fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
         self.item(Kind::Fill { rect: Rect::new(x, y, w, h), radius, color });
         self.next();
     }
-    /// The padlock of the mini window: 16 by 16, answering a little beyond that.
-    pub(super) fn padlock(&mut self, x: f32, y: f32, locked: bool, color: Color) {
-        self.fill(x + 2.5, y + 7.2, 11.0, 7.8, 1.5, color);
+    /// The padlock of the mini window: 16 by 16, answering a little beyond that, and at its own place however high it hops.
+    pub(super) fn padlock(&mut self, x: f32, y: f32, locked: bool, color: Color, hop: f32) {
+        self.fill(x + 2.5, y - hop + 7.2, 11.0, 7.8, 1.5, color);
         let icon = if locked { Icon::Locked } else { Icon::Unlocked };
-        self.item(Kind::Icon { icon, rect: Rect::new(x, y, 16.0, 16.0), color, rotation: 0.0 });
+        self.item(Kind::Icon { icon, rect: Rect::new(x, y - hop, 16.0, 16.0), color, rotation: 0.0 });
         self.hit(Rect::new(x - 5.0, y - 5.0, 26.0, 26.0), Hit::Lock);
     }
     /// On the pixel grid, as the browser draws a 1px border.
@@ -311,7 +366,7 @@ impl<'a> Pen<'a> {
     }
     /// The same of a text already worded.
     pub(super) fn cut(&mut self, text: &str, x: f32, y: f32, room: f32, align: Align, ink: Ink) -> f32 {
-        let cut = ellipsis(self.measure, text, room, Style::face(Font::Ui), ink.0, ink.1);
+        let cut = ellipsis(self.measure, text, room, Style::face(Font::of(ink.0)), ink.0, ink.1);
         self.put(&cut, x, y, align, ink);
         self.wide(&cut, ink)
     }
@@ -325,12 +380,14 @@ impl<'a> Pen<'a> {
     }
     /// A heading with a note at its right; `y` is the bottom of what is above. Returns the card's top.
     pub(super) fn heading(&mut self, y: f32, title: &str, note: &str) -> f32 {
-        let line = y + 14.0 + base(25.5, 17.0);
-        self.text(title, self.pane.0 + 2.0, line, Align::Left, (17.0, 600, INK));
-        self.text(note, self.pane.1 - 16.0, line, Align::Right, (15.0, 400, MUTE));
-        y + 14.0 + 25.5 + 6.0
+        let (left, right) = self.edges();
+        let line = heading_line(y);
+        self.text(title, left, line, Align::Left, (HEAD, 600, INK));
+        self.text(note, right, line, Align::Right, (TEXT, 400, MUTE));
+        y + S4 + LH + S2
     }
-    /// A titled card of name, class and figures; the names in `size`. Returns its bottom.
+    /// A titled card of name, class and figures; the names in `size`, `TITLE` for the one list a page is opened for (its
+    /// figures then as large) and `BODY` for the others. Returns its bottom.
     pub(super) fn list(&mut self, y: f32, title: &str, note: &str, tip: &'static str, size: f32, rows: &[(impl AsRef<str>, impl AsRef<str>, Vec<(String, Color)>)]) -> f32 {
         self.list_inner(y, title, note, tip, size, rows, false)
     }
@@ -342,41 +399,43 @@ impl<'a> Pen<'a> {
         let top = self.heading(y, title, note);
         let card = self.items.len();
         let mut row = top;
+        let ((left, right), full) = (self.edges(), self.pane.1 - self.pane.0);
         if !rows.is_empty() {
-            self.fill(self.pane.0, top, self.pane.1 - self.pane.0, 48.0 * rows.len() as f32, 8.0, WHITE);
+            self.fill(self.pane.0, top, full, ROW * rows.len() as f32, RADIUS, WHITE);
         }
+        // what the lists before a battle say of a ship is a sentence, not a figure
+        let sentence = matches!(tip, "opening" | "opening_soft" | "watch" | "careful" | "easy");
+        let value = |color| if sentence { (TEXT, 400, INK) } else if size > HEAD { (size, 600, color) } else { (BODY, 400, color) };
+        let kind_ink = (TEXT, 400, MUTE);
         for (i, (name, kind, figures)) in rows.iter().enumerate() {
             let (name, kind) = (name.as_ref(), kind.as_ref());
-            let room = self.pane.1 - self.pane.0 - 32.0;
-            if matches!(tip, "opening" | "watch" | "careful") && let [(figure, color)] = figures.as_slice()
-                && self.width(figure, (21.0, 600, *color)) + self.width(name, (size, 600, INK)) + 72.0 > room
+            let room = right - left;
+            if i > 0 {
+                self.hairline(self.pane.0, row, full);
+            }
+            let line = row + S3 + base(LH, size) + if i > 0 { self.hair / 2.0 } else { 0.0 }; // the hairline is part of the row
+            if sentence && let [(figure, color)] = figures.as_slice()
+                && self.width(figure, value(*color)) + self.width(name, (size, 600, INK)) + self.width(kind, kind_ink) + S2 + S6 > room
             {
-                if i > 0 { self.hairline(self.pane.0, row, self.pane.1 - self.pane.0); }
-                let x = self.pane.0 + 16.0;
-                let w = self.ell(name, x, row + 4.0 + base(24.0, size), (room - 64.0).max(0.), Align::Left, (size, 600, INK));
-                self.ell(kind, x + w + 8.0, row + 4.0 + base(24.0, 15.0), (room - w - 8.0).max(0.), Align::Left, (15.0, 400, MUTE));
-                row += 28.0;
-                let ink = (15.0, 500, *color);
+                let w = self.ell(name, left, line, (room - 64.0).max(0.), Align::Left, (size, 600, INK));
+                self.ell(kind, left + w + S2, line, (room - w - S2).max(0.), Align::Left, kind_ink);
+                row += S3 + LH;
+                let ink = value(*color);
                 for line in wrap(&crate::lang::t(figure), room, &|l| self.wide(l, ink)) {
-                    self.put(&line, x, row + base(21.0, ink.0), Align::Left, ink);
-                    row += 21.0;
+                    self.put(&line, left, row + base(LH_NOTE, ink.0), Align::Left, ink);
+                    row += LH_NOTE;
                 }
-                row += 6.0;
+                row += S3;
                 continue;
             }
-            let c = row + 24.0 + if i > 0 { self.hair / 2.0 } else { 0.0 }; // the hairline is part of the row
-            if i > 0 {
-                self.hairline(self.pane.0, row, self.pane.1 - self.pane.0);
-            }
-            let mut right = self.pane.1 - 16.0;
+            let mut end = right;
             for (figure, color) in figures.iter().rev() {
-                let ink = (21.0, 600, *color);
-                self.text(figure, right, c - 15.75 + base(31.5, 21.0), Align::Right, ink);
-                right -= self.width(figure, ink) + 14.0;
+                let ink = value(*color);
+                self.text(figure, end, line, Align::Right, ink);
+                end -= self.width(figure, ink) + S4;
             }
-            let (x, kind_ink) = (self.pane.0 + 16.0, (16.0, 400, MUTE));
-            let fig_left = if figures.is_empty() { self.pane.1 - 16.0 } else { right + 14.0 - 10.0 };
-            let avail = (fig_left - x).max(0.0);
+            let fig_left = if figures.is_empty() { right } else { end + S4 - S2 };
+            let avail = (fig_left - left).max(0.0);
             let kind_w = if kind.is_empty() {
                 0.0
             } else if raw_kind {
@@ -388,29 +447,24 @@ impl<'a> Pen<'a> {
                 avail
             } else {
                 // Cap kind's reservation so long alert reasons truncate instead of dropping name.
-                let usable = (avail - 10.0).max(0.0);
+                let usable = (avail - S2).max(0.0);
                 usable - kind_w.min(usable * 0.5)
             };
-            let w = if room > 0.0 && !name.is_empty() {
-                self.ell(name, x, c - size * 0.75 + base(size * 1.5, size), room, Align::Left, (size, 600, INK))
-            } else {
-                0.0
-            };
-            let kind_x = if w > 0.0 { x + w + 10.0 } else { x };
+            let w = if room > 0.0 && !name.is_empty() { self.ell(name, left, line, room, Align::Left, (size, 600, INK)) } else { 0.0 };
+            let kind_x = if w > 0.0 { left + w + S2 } else { left };
             let kind_room = (fig_left - kind_x).max(0.0);
             if kind_room > 0.0 && !kind.is_empty() {
-                let kind_y = c - 12.0 + base(24.0, 16.0);
                 if raw_kind {
-                    self.cut(kind, kind_x, kind_y, kind_room, Align::Left, kind_ink);
+                    self.cut(kind, kind_x, line, kind_room, Align::Left, kind_ink);
                 } else {
-                    self.ell(kind, kind_x, kind_y, kind_room, Align::Left, kind_ink);
+                    self.ell(kind, kind_x, line, kind_room, Align::Left, kind_ink);
                 }
             }
-            row += 48.0;
+            row += ROW;
         }
         let bottom = row;
         if !rows.is_empty() { self.grow(card, bottom - top); }
-        self.tip(Rect::new(self.pane.0, y + 14.0, self.pane.1 - self.pane.0, bottom - y - 14.0), tip);
+        self.tip(Rect::new(self.pane.0, y + S4, full, bottom - y - S4), tip);
         bottom
     }
 }

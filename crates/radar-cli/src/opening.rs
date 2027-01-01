@@ -38,7 +38,7 @@ pub(crate) struct Job {
     /// The roster in the countdown.
     frame: Option<FrameIn>,
     asked: Option<Key>,
-    running: Option<Receiver<Option<Opening>>>,
+    pub(crate) running: Option<Receiver<Option<Opening>>>,
     pub done: Option<Opening>,
 }
 
@@ -59,13 +59,6 @@ impl Job {
             let ask = ask();
             move || work_out(ask, frame)
         });
-    }
-
-    /// Stays for the answer that is being worked out: a replay is not to run ahead of it.
-    pub fn wait(&mut self) {
-        if let Some(rx) = self.running.take() {
-            self.done = rx.recv().ok().flatten();
-        }
     }
 
     fn advance<W: FnOnce() -> Option<Opening> + Send + 'static>(&mut self, sec: Option<i64>, key: Key, work: impl FnOnce(FrameIn) -> W) {

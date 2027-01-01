@@ -132,55 +132,180 @@ fn derived(ship: &Map<String, Value>) -> Option<f64> {
     ((float("per_bar")? - made).abs() <= PER_BAR_SLACK).then_some(made)
 }
 
+/// The keys on the way to the numbers of `SCALES`, each path a state: 0 the frame itself, `OFF` where the keys so far
+/// begin no rule. `canonical` asks once a key, not once a number, and compares no whole path.
+struct Rules {
+    /// Per state: its path, its scale (0 for none), and where each next key leads.
+    states: Vec<(&'static str, i64, Vec<(&'static str, u8)>)>,
+    ship: u8,
+}
+const OFF: u8 = u8::MAX;
+
+fn rules() -> &'static Rules {
+    static RULES: std::sync::OnceLock<Rules> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        let mut states: Vec<(&'static str, i64, Vec<(&'static str, u8)>)> = vec![("", 0, Vec::new())];
+        for (rule, scale) in SCALES.iter().copied().chain([(SHIP, 0)]) {
+            let (mut at, mut from) = (0, 0);
+            for end in rule.match_indices('.').map(|(i, _)| i).chain([rule.len()]) {
+                let path = &rule[..end];
+                at = states.iter().position(|s| s.0 == path).unwrap_or_else(|| {
+                    let new = states.len();
+                    states.push((path, 0, Vec::new()));
+                    states[at].2.push((&rule[from..end], new as u8));
+                    new
+                });
+                from = end + 1;
+            }
+            if scale != 0 {
+                states[at].1 = scale;
+            }
+        }
+        let ship = states.iter().position(|s| s.0 == SHIP).unwrap_or_default() as u8;
+        Rules { states, ship }
+    })
+}
+
+impl Rules {
+    fn scale(&self, state: u8) -> i64 {
+        self.states.get(state as usize).map_or(0, |s| s.1)
+    }
+
+    /// The state `key` leads to from `state`.
+    fn next(&self, state: u8, key: &str) -> u8 {
+        let Some((path, _, next)) = self.states.get(state as usize) else { return OFF };
+        if !key.is_empty() && !key.contains('.') {
+            return next.iter().find(|(k, _)| *k == key).map_or(OFF, |(_, to)| *to);
+        }
+        // a rule is the keys joined by dots, whatever is in them
+        let rule = if path.is_empty() { key.to_owned() } else { format!("{path}.{key}") };
+        self.states.iter().position(|s| s.0 == rule).map_or(OFF, |to| to as u8)
+    }
+}
+
+/// What a float read back from its text can differ by and still be told from it: `steady` asks for this much room,
+/// relative, around every place where `canonical` would write other bytes. A serde_json without float_roundtrip reads
+/// the shortest text of a float back within 2^-50 of it (at most 17 digits as an integer, a power of ten from a table
+/// and one multiplication or division, each rounded once, for a number between 1e-280 and 1e280).
+const ROOM: f64 = 1.0 / (1u64 << 44) as f64;
+
+/// Whether `f` goes into `canonical` as the same bytes whatever it is read back as from its text. Where it says no, the
+/// caller reads it back (`reread`).
+fn steady(f: f64, scale: i64) -> bool {
+    let size = f.abs();
+    if f == 0.0 {
+        return true; // "0.0" and "-0.0" are read back as they were
+    }
+    if !(1e-280..1e280).contains(&size) {
+        return false;
+    }
+    if scale != 0 {
+        // `steps` rounds to another whole number where the steps cross a half
+        let n = if scale > 0 { size * scale as f64 } else { size / -scale as f64 };
+        return n < 8e15 && (n - n.floor() - 0.5).abs() > n * ROOM;
+    }
+    if size >= 9e14 {
+        return false;
+    }
+    if f.fract() == 0.0 {
+        return true; // a whole number this small is read back exactly: its digits and the ten are exact, the division rounds once
+    }
+    let room = size * ROOM;
+    // not whole: it must not become whole, nor round to another single-precision number
+    let single = f as f32;
+    let beyond = if (single as f64) < f { single.next_up() } else { single.next_down() };
+    let half = (single as f64 + beyond as f64) / 2.0;
+    (f - f.round()).abs() > room && (single as f64 == f || (f - half).abs() > room)
+}
+
+/// `f` as it is read back from the text it is logged as.
+pub(crate) fn reread(f: f64) -> Option<f64> {
+    let mut text = [0u8; 32];
+    let mut rest = &mut text[..];
+    serde_json::to_writer(&mut rest, &f).ok()?;
+    let len = 32 - rest.len();
+    serde_json::from_slice(&text[..len]).ok()
+}
+
 /// A frame as `pack` keeps it, in bytes that are the same before packing and after (`seal::digest`): the numbers of
 /// `SCALES` as their steps, any other whole number as itself, any other float to single precision; keys in order; no stake at
 /// the top, and no per_bar, which `unpack` works out again.
-pub(crate) fn canonical(v: &Value, rule: &mut String, out: &mut Vec<u8>) {
+pub(crate) fn canonical(v: &Value, out: &mut Vec<u8>) {
+    walk(v, rules(), 0, None, out);
+}
+
+/// floats a last bit off as the reader has them, and None where the text would not be read back (nested too deep, or a
+/// float out of range).
+pub(crate) fn canonical_reread(v: &Value, out: &mut Vec<u8>) -> Option<()> {
+    walk(v, rules(), 0, Some(0), out)
+}
+
+/// serde_json reads no text nested deeper than this.
+const DEPTH: u8 = 127;
+
+/// `reread`: how many arrays and objects `v` is in, when it is to be taken as read back from its text.
+fn walk(v: &Value, rules: &Rules, state: u8, reread_at: Option<u8>, out: &mut Vec<u8>) -> Option<()> {
     let bytes = |tag: u8, b: &[u8], out: &mut Vec<u8>| {
         out.push(tag);
         out.extend_from_slice(&(b.len() as u64).to_le_bytes());
         out.extend_from_slice(b);
     };
+    let inside = match reread_at {
+        Some(depth) if v.is_array() || v.is_object() => Some(depth.checked_add(1).filter(|d| *d <= DEPTH)?),
+        depth => depth,
+    };
     match v {
         Value::Null => out.push(0),
         Value::Bool(b) => out.push(1 + *b as u8),
         Value::Number(n) => {
-            let scale = scale(rule);
-            let stepped = match n.as_f64() {
-                Some(f) if n.is_f64() => steps(f, scale),
-                _ => n.as_i64().filter(|_| scale < 0).and_then(|i| steps(i as f64, scale)),
+            let scale = rules.scale(state);
+            let float = match n.as_f64().filter(|_| n.is_f64()) {
+                Some(f) if reread_at.is_some() && !steady(f, scale) => Some(reread(f)?),
+                f => f,
             };
-            let whole = n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9e15).map(|f| f as i64));
+            let stepped = match float {
+                Some(f) => steps(f, scale),
+                None => n.as_i64().filter(|_| scale < 0).and_then(|i| steps(i as f64, scale)),
+            };
+            let whole = n.as_i64().or_else(|| float.filter(|f| f.fract() == 0.0 && f.abs() < 9e15).map(|f| f as i64));
             match (stepped, whole, n.as_u64()) {
                 (Some(k), _, _) => bytes(3, &k.to_le_bytes(), out),
                 (None, Some(i), _) => bytes(4, &i.to_le_bytes(), out),
                 (None, None, Some(u)) => bytes(5, &u.to_le_bytes(), out),
                 // to single precision: the app reads a float back from text a last bit off now and then (its
                 // serde_json is without float_roundtrip), the author's side reads it exactly
-                _ => bytes(6, &(n.as_f64().unwrap_or_default() as f32).to_bits().to_le_bytes(), out),
+                _ => bytes(6, &(float.unwrap_or_default() as f32).to_bits().to_le_bytes(), out),
             }
         }
         Value::String(s) => bytes(7, s.as_bytes(), out),
         Value::Array(list) => {
             bytes(8, &(list.len() as u64).to_le_bytes(), out);
-            list.iter().for_each(|x| canonical(x, rule, out));
+            for x in list {
+                walk(x, rules, state, inside, out)?;
+            }
         }
         Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().filter(|k| !(rule.is_empty() && *k == "stake" || rule == SHIP && *k == "per_bar")).collect();
-            keys.sort();
-            bytes(9, &(keys.len() as u64).to_le_bytes(), out);
-            for key in keys {
-                bytes(7, key.as_bytes(), out);
-                let len = rule.len();
-                if len > 0 {
-                    rule.push('.');
+            let left_out = if state == 0 { "stake" } else { "per_bar" };
+            let leaves = state == 0 || state == rules.ship;
+            let kept = map.len() - usize::from(leaves && map.contains_key(left_out));
+            bytes(9, &(kept as u64).to_le_bytes(), out);
+            // the keys come in order: serde_json's map is a BTreeMap here
+            for (key, x) in map {
+                if leaves && key == left_out {
+                    // not in the bytes, but in the text that has to be read back
+                    if inside.is_some() {
+                        let len = out.len();
+                        walk(x, rules, OFF, inside, out)?;
+                        out.truncate(len);
+                    }
+                    continue;
                 }
-                rule.push_str(key);
-                canonical(&map[key], rule, out);
-                rule.truncate(len);
+                bytes(7, key.as_bytes(), out);
+                walk(x, rules, rules.next(state, key), inside, out)?;
             }
         }
     }
+    Some(())
 }
 
 fn varint(mut n: u64, out: &mut Vec<u8>) {

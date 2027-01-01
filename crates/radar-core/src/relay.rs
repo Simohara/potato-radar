@@ -44,6 +44,8 @@ pub const MOST_TASKS: u8 = 4;
 const MOST_PULLS: u8 = 4;
 /// Single verification tasks (a server from before) kept waiting for an idle moment; past this the oldest are dropped.
 const MAX_TASKS: usize = 8;
+/// Another region whose vortex did not answer a task from here is offered no more for this long (`Lookup::also`).
+const AWAY_SECS: u64 = 3600;
 /// The most of an answer read from the cache (unzipped): a lookup of 64 accounts with all their ships is about 1.5 MB.
 const MAX_BODY: usize = relay_proto::MAX_ANSWER_BYTES;
 
@@ -284,6 +286,9 @@ pub struct Relay {
     tasks: Mutex<VecDeque<Task>>,
     /// A batch of `check` is running: the next one is dropped meanwhile.
     checking: std::sync::atomic::AtomicBool,
+    /// By region code (`relay_proto::REGIONS`): as another region than the battle's, its tasks are neither offered for
+    /// nor looked up before this (`now`); its vortex did not answer from here.
+    away_until: [AtomicU64; relay_proto::REGIONS.len()],
     fails: AtomicU32,
     pack_fails: AtomicU32,
     slow: AtomicU32,
@@ -363,6 +368,7 @@ impl Relay {
             pack_gate: tokio::sync::Semaphore::new(1),
             tasks: Mutex::default(),
             checking: Default::default(),
+            away_until: Default::default(),
             fails: AtomicU32::new(0),
             pack_fails: AtomicU32::new(0),
             slow: AtomicU32::new(0),
@@ -732,8 +738,8 @@ impl Relay {
 
     /// One battle's lookup. None when the cache is resting, down or says no: the battle goes on without it. It takes up to
     /// `most_tasks` verification tasks along (0 for none; `Answer::tasks`, for `check`). Whatever the server sends, only
-    /// tasks of `region` are kept, `MOST_TASKS` at most; a single `Answer::task` (a server from before) waits for `work`
-    /// between battles.
+    /// tasks of `region` and of the other regions it said it takes (`also`) are kept, `MOST_TASKS` at most; a single
+    /// `Answer::task` (a server from before) waits for `work` between battles.
     pub async fn lookup(&self, region: Region, accounts: Vec<u64>, clans_of: Vec<u64>, ladders: Vec<u64>, most_tasks: u8) -> Option<Answer> {
         self.lookup_heard(region, accounts, clans_of, ladders, most_tasks, None, None, false).await
     }
@@ -752,7 +758,8 @@ impl Relay {
         let most_tasks = if self.is_ask_only() { 0 } else { most_tasks.min(MOST_TASKS) };
         let pov = pov.filter(|seat| accounts.contains(&seat.id) && relay_proto::wg_realm(seat.id) == Some(region.code()));
         let most_pulls = if most_tasks > 0 { MOST_PULLS } else { 0 };
-        let q = Lookup { pov, ship_modes, region: region.code().into(), accounts, clans_of, ladders, help: most_tasks > 0, recent: vec![], most_tasks, most_pulls, stream: heard.is_some() };
+        let also = if most_tasks > 0 { self.also(region) } else { Vec::new() };
+        let q = Lookup { pov, ship_modes, region: region.code().into(), accounts, clans_of, ladders, help: most_tasks > 0, recent: vec![], most_tasks, most_pulls, stream: heard.is_some(), also };
         let r = match heard {
             Some(heard) => self.lookup_streamed(&q, heard).await,
             None => self.call::<_, Answer>("/v1/lookup", &q).await.and_then(|a| a.context("empty answer")),
@@ -776,10 +783,17 @@ impl Relay {
                 q.pop_front();
             }
         }
-        a.tasks.retain(|t| t.region == region.code() && t.account > 0);
+        // this region's, and those of the others it said it takes (`check` looks each up on its own region's vortex)
+        a.tasks.retain(|t| (t.region == region.code() || q.also.contains(&t.region)) && t.account > 0);
         a.tasks.truncate(most_tasks.into());
         a.pulls.retain(|id| relay_proto::check::valid_account_id(*id));
         a.pulls.truncate(most_pulls.into());
+        // another region's players to pull: of one it said it takes (so its region is a code, as written), as many
+        if let Some(p) = &mut a.pulls_of {
+            p.ids.retain(|id| relay_proto::check::valid_account_id(*id));
+            p.ids.truncate(most_pulls.into());
+        }
+        a.pulls_of = a.pulls_of.take().filter(|p| q.also.contains(&p.region) && !p.ids.is_empty());
         Some(a)
     }
 
@@ -1019,6 +1033,30 @@ impl Relay {
         if let Err(e) = self.call::<_, ()>("/v1/upload", &u).await {
             eprintln!("共享缓存没收下七天战绩: {e:#}");
         }
+    }
+
+    /// Pulls in full the players the cache asked for (`Answer::pulls`; `Answer::pulls_of` when `at` is another region
+    /// than the battle's) and sends them up with their ticket. Another region whose vortex gives nothing is left alone
+    /// for `AWAY_SECS`, like its tasks (`check`), and its players are not asked for meanwhile.
+    pub async fn pull(&self, clients: &crate::fetch::Clients, region: Region, at: Region, ticket: &str, ids: &[u64]) {
+        let away = self.away(region, at);
+        if away.is_some_and(|until| now() < until.load(Acquire)) {
+            return;
+        }
+        let stats = crate::fetch::pull_for_cache(clients, at, ids).await;
+        eprintln!("共享缓存：替它拉到 {}/{} 人", stats.len(), ids.len());
+        // shortcut: nothing pulled counts as not reached, also when vortex said none of them exists; upgrade when
+        // `pull_for_cache` says why it stopped
+        if let Some(until) = away.filter(|_| stats.is_empty()) {
+            until.store(now() + AWAY_SECS, Release);
+        }
+        self.upload(ticket, stats, Vec::new(), Vec::new()).await;
+    }
+
+    /// Until when the region `at` is left alone, if it is another than the battle's: that one's vortex is the battle's
+    /// own, and never given up.
+    fn away(&self, region: Region, at: Region) -> Option<&AtomicU64> {
+        region_code(at.code()).and_then(|c| self.away_until.get(usize::from(c))).filter(|_| at != region)
     }
 
     /// What this battle fetched itself, for the ids the ticket covers.
@@ -1404,6 +1442,12 @@ impl Relay {
         }
     }
 
+    /// The other regions whose tasks this client takes now (`Lookup::also`): every one but the battle's, save those
+    /// whose vortex did not answer from here within `AWAY_SECS`. Which of them the server sends is its choice.
+    fn also(&self, region: Region) -> Vec<String> {
+        relay_proto::REGIONS.iter().zip(&self.away_until).filter(|(r, until)| **r != region.code() && now() >= until.load(Acquire)).map(|(r, _)| r.to_string()).collect()
+    }
+
     fn claim_checking(&self) -> Option<CheckingGuard<'_>> {
         if self.checking.swap(true, Relaxed) { None } else { Some(CheckingGuard(&self.checking)) }
     }
@@ -1432,38 +1476,52 @@ impl Relay {
     }
 
     /// Looks the accounts of `tasks` up on vortex through `vortex` (a battle's own client, so its pacing too), one at a
-    /// time, and says what each found. Only tasks of `region` are done, `MOST_TASKS` at most, each account once; the URL
-    /// is vortex's fixed address and the numeric id. One batch at a time (another meanwhile is dropped), and it stops at
-    /// the first lookup vortex does not answer.
+    /// time, and says what each found. Each is looked up on its own region's vortex, those of `region` (the battle's)
+    /// first, `MOST_TASKS` at most, each account once; the URL is that vortex's fixed address and the numeric id. One
+    /// batch at a time (another meanwhile is dropped). It stops at the first lookup `region`'s vortex does not answer.
+    /// Another region's that does not answer is left for `AWAY_SECS`: its tasks are said to have failed, unasked, so
+    /// the server hands them to someone else at once.
     pub async fn check(&self, vortex: &crate::api::Http, region: Region, tasks: Vec<Task>) {
         let Some(_done) = self.claim_checking() else { return };
         self.check_claimed(vortex, region, tasks).await;
     }
 
     async fn check_claimed(&self, vortex: &crate::api::Http, region: Region, tasks: Vec<Task>) {
-        let base = crate::api::vortex_base(region);
+        let mut tasks: Vec<(Region, Task)> =
+            tasks.into_iter().filter(|t| t.account > 0).filter_map(|t| Some((Region::parse(&t.region).filter(|r| r.code() == t.region)?, t))).take(MOST_TASKS.into()).collect();
+        // the battle's region first: its vortex is the one known to answer from here
+        tasks.sort_by_key(|(at, _)| *at != region);
         let mut asked = Vec::new();
-        for t in tasks.into_iter().filter(|t| t.region == region.code() && t.account > 0).take(MOST_TASKS.into()) {
+        for (at, t) in tasks {
             if self.resting() {
                 return;
             }
-            if asked.contains(&(t.what, t.account)) {
+            // another region than the battle's: its vortex may not answer from here
+            let away = self.away(region, at);
+            let gone = away.is_some_and(|until| now() < until.load(Acquire));
+            // an account is looked up once; of a region that is away every task goes back, a second of one account too
+            if !gone && asked.contains(&(at, t.what, t.account)) {
                 continue;
             }
-            asked.push((t.what, t.account));
+            asked.push((at, t.what, t.account));
+            let base = crate::api::vortex_base(at);
             let url = match t.what {
                 What::Stats => format!("{base}{}/", t.account),
                 What::Clan => format!("{base}{}/clans/", t.account),
             };
-            let found = found_of(&t, vortex.wg_json(&url).await);
-            let stop = found == Found::Failed;
+            let found = if gone { Found::Failed } else { found_of(&t, vortex.wg_json(&url).await) };
+            let failed = found == Found::Failed;
             let r = self.report(t.id, found).await;
             self.outcome(&r);
             if let Err(e) = &r {
                 eprintln!("共享缓存：复查结果没送到: {e:#}");
             }
-            if stop || r.is_err() {
-                return;
+            match away {
+                // the cache did not take it: more likely this client's own connection than that region, so not marked
+                _ if r.is_err() => return,
+                Some(until) if failed => until.store(now() + AWAY_SECS, Release),
+                None if failed => return,
+                _ => {}
             }
         }
     }
@@ -1743,10 +1801,19 @@ fn round_with_age(answer: &Answer, players: &[RawPlayer], opts: Options, max_age
     let at: std::collections::HashMap<u64, usize> = ids(players).into_iter().map(|(i, id)| (id, i)).collect();
     let mut out = Round::default();
     let mut seen = std::collections::HashSet::new();
+    let now = crate::feedback::unix_now();
     for h in answer.accounts.iter().filter(|h| h.fresh(max_age) && accept_hit(h)) {
         let Some(&i) = at.get(&h.id) else { continue };
         if !seen.insert(h.id) {
             continue;
+        }
+        // A shared snapshot saved locally can look a few seconds newer after rounding
+        // the two clocks. Never let this tolerance unhide a newer hidden row.
+        if let Some(age) = players[i].evidence.local_age(now) {
+            let older_by = h.age.saturating_sub(age);
+            if older_by > 5 || (older_by > 0 && players[i].status == Status::Hidden && !h.data.account.hidden) {
+                continue;
+            }
         }
         out.fresh.push((i, hit_row(&players[i], h, opts, "relay"), h.age));
     }
@@ -2968,25 +3035,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_battle_lookup_asks_for_four_tasks_and_keeps_four_of_its_region_at_most() {
-        // a server sending seven batched tasks, two of another region, and the old single one too
-        let tasks: Vec<_> = (1..=7).map(|i| task(i, if i == 2 || i == 5 { "eu" } else { "asia" }, "stats")).collect();
-        let body = serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": null, "task": task(9, "asia", "clan"), "tasks": tasks, "pulls": [0, 1, 2, 3, 4, 5]}).to_string();
+    async fn a_battle_lookup_asks_for_four_tasks_and_keeps_four_of_the_regions_it_offered_at_most() {
+        // a server sending seven batched tasks, one of another region and one of a region there is not, and the old single
+        // one too
+        let tasks: Vec<_> = (1..=7).map(|i| task(i, match i { 2 => "eu", 3 => "moon", _ => "asia" }, "stats")).collect();
+        let far = |region: &str, ids: &[u64]| serde_json::json!({"region": region, "ticket": "t9", "ids": ids});
+        let body = serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": null, "task": task(9, "asia", "clan"), "tasks": tasks, "pulls": [0, 1, 2, 3, 4, 5], "pulls_of": far("cn", &[0, 11, 12, 13, 14, 15])}).to_string();
         // a server from before: the single task only, of this region or another
         let old = |region: &str| serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": null, "task": task(8, region, "stats")}).to_string();
         let mut answers = vec![("200 OK", body.clone(), Duration::ZERO), ("200 OK", body, Duration::ZERO), ("200 OK", old("eu"), Duration::ZERO)];
         answers.extend((0..10).map(|_| ("200 OK", old("asia"), Duration::ZERO)));
+        // players to pull of a region it did not offer (its battle's own, one there is not, one not written as its code),
+        // nobody, and last those of a region it takes at other times but did not offer this time
+        answers.extend([far("asia", &[21]), far("moon", &[21]), far("CN", &[21]), far("cn", &[0]), far("cn", &[21])].map(|p| ("200 OK", serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": null, "pulls_of": p}).to_string(), Duration::ZERO)));
         let (addr, srv) = stand_in(answers).await;
         let (relay, dir) = relay_at(addr, "tasks");
         let a = relay.lookup(Region::Asia, vec![7], vec![], vec![], MOST_TASKS).await.unwrap();
         let kept: Vec<_> = a.tasks.iter().map(|t| (t.id, t.region.as_str())).collect();
-        assert_eq!(kept, vec![(1, "asia"), (3, "asia"), (4, "asia"), (6, "asia")]);
+        assert_eq!(kept, vec![(1, "asia"), (2, "eu"), (4, "asia"), (5, "asia")], "its own region's and the others it said it takes");
         // a single task beside a batch is not taken as a fifth
         assert!(a.task.is_none() && !relay.has_task());
         assert_eq!(a.pulls, [1, 2, 3, 4], "four players to pull at most, none of them nobody");
+        assert_eq!(a.pulls_of, Some(relay_proto::Pulls { region: "cn".into(), ticket: "t9".into(), ids: vec![11, 12, 13, 14] }), "and as many of another region it said it takes");
         // a lookup that takes none (the clans' ladders, a replay's import) keeps none, whatever comes
         let a = relay.lookup(Region::Asia, vec![7], vec![], vec![], 0).await.unwrap();
-        assert!(a.tasks.is_empty() && a.pulls.is_empty() && a.task.is_none() && !relay.has_task());
+        assert!(a.tasks.is_empty() && a.pulls.is_empty() && a.pulls_of.is_none() && a.task.is_none() && !relay.has_task());
         // the old single task waits for the gap between battles, as before: of this region only, MAX_TASKS queued at most
         relay.lookup(Region::Asia, vec![7], vec![], vec![], MOST_TASKS).await.unwrap();
         assert!(!relay.has_task());
@@ -2994,9 +3067,18 @@ mod tests {
             relay.lookup(Region::Asia, vec![7], vec![], vec![], MOST_TASKS).await.unwrap();
         }
         assert_eq!(relay.tasks.lock().unwrap().len(), MAX_TASKS);
+        for why in ["its battle's own region", "a region there is not", "not a region's code", "nobody", "cn while it is away"] {
+            if why.starts_with("cn") {
+                relay.away_until[4].store(now() + AWAY_SECS, Relaxed);
+            }
+            assert_eq!(relay.lookup(Region::Asia, vec![7], vec![], vec![], MOST_TASKS).await.unwrap().pulls_of, None, "{why}");
+        }
         let got = srv.await.unwrap();
         let asked: Vec<(u64, bool)> = got.iter().map(|(_, b)| serde_json::from_slice::<serde_json::Value>(b).unwrap()).map(|q| (q["most_tasks"].as_u64().unwrap(), q["help"].as_bool().unwrap())).collect();
         assert_eq!((got[0].0.as_str(), &asked[..3]), ("/v1/lookup", &[(4, true), (0, false), (4, true)][..]));
+        // with tasks it says which other regions' it takes; a lookup that takes none says nothing new
+        let also: Vec<serde_json::Value> = got[..2].iter().map(|(_, b)| serde_json::from_slice::<serde_json::Value>(b).unwrap()["also"].clone()).collect();
+        assert_eq!(also, [serde_json::json!(["eu", "na", "ru", "cn"]), serde_json::Value::Null]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3045,7 +3127,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_does_four_tasks_of_its_region_from_vortex_and_reports_each() {
+    async fn check_does_four_tasks_each_on_its_own_regions_vortex_and_reports_each() {
         let reports = (0..4).map(|_| ("204 No Content", String::new(), Duration::ZERO)).collect();
         let (addr, srv) = stand_in(reports).await;
         let (relay, dir) = relay_at(addr, "check");
@@ -3057,19 +3139,117 @@ mod tests {
             let id = url.trim_end_matches('/').rsplit('/').find(|s| s.parse::<u64>().is_ok()).unwrap().to_string();
             (Duration::ZERO, Some(serde_json::json!({"status": "ok", "data": {id: {"statistics": {"pvp": {"battles_count": 10, "wins": 5}}}, "clan_id": 77}})))
         }));
-        // six of this region, one of another, one with a hostile-looking region: four done, in order
+        // six of this region, one of another, one with a hostile-looking region and one that is no region's code as the
+        // server writes it: the first four there are, this region's first and the other's on its own vortex
         let mut tasks: Vec<Task> = (1..=6).map(|i| serde_json::from_value(task(i, "asia", if i == 2 { "clan" } else { "stats" })).unwrap()).collect();
         tasks.insert(1, serde_json::from_value(task(50, "eu", "stats")).unwrap());
         tasks.insert(0, serde_json::from_value(task(51, "asia/../x", "stats")).unwrap());
+        tasks.insert(0, serde_json::from_value(task(52, "ASIA", "stats")).unwrap());
         relay.check(&vortex, Region::Asia, tasks).await;
-        let base = crate::api::vortex_base(Region::Asia);
-        assert_eq!(*asked.lock().unwrap(), vec![format!("{base}1001/"), format!("{base}1002/clans/"), format!("{base}1003/"), format!("{base}1004/")]);
+        let (base, eu) = (crate::api::vortex_base(Region::Asia), crate::api::vortex_base(Region::Eu));
+        assert_eq!(*asked.lock().unwrap(), vec![format!("{base}1001/"), format!("{base}1002/clans/"), format!("{base}1003/"), format!("{eu}1050/")]);
         let got = srv.await.unwrap();
         let reported: Vec<(String, serde_json::Value)> = got.iter().map(|(p, b)| (p.clone(), serde_json::from_slice(b).unwrap())).collect();
         assert!(reported.iter().all(|(p, _)| p == "/v1/report"));
-        assert_eq!(reported.iter().map(|(_, r)| r["task"].as_u64().unwrap()).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(reported.iter().map(|(_, r)| r["task"].as_u64().unwrap()).collect::<Vec<_>>(), vec![1, 2, 3, 50]);
         // the whole membership, as main's referees read it (audit r01-2), not the bare clan id
         assert_eq!(reported[1].1["found"], serde_json::json!({"clan-full": {"clan_id": 77}}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// cn's and asia's clients check each other's uploads (user, 2026-12-30: "国服的单子和亚服的单子是可以互派的啊，都是
+    /// 一拨人"). A task is looked up on its own region's vortex, the battle's region first. When another region's vortex
+    /// does not answer, that is said of each of its tasks at once, without asking again (the server hands them to
+    /// someone else), and for `AWAY_SECS` this client offers that region no more and keeps none of its tasks.
+    #[tokio::test]
+    async fn check_leaves_another_region_whose_vortex_does_not_answer_and_offers_it_no_more_for_a_while() {
+        let mut answers: Vec<_> = (0..4).map(|_| ("204 No Content", String::new(), Duration::ZERO)).collect();
+        let sent = [task(5, "cn", "stats"), task(6, "asia", "stats")];
+        answers.push(("200 OK", serde_json::json!({"accounts": [], "clans_of": [], "ladders": [], "ticket": null, "tasks": sent}).to_string(), Duration::ZERO));
+        let (addr, srv) = stand_in(answers).await;
+        let (relay, dir) = relay_at(addr, "check-across");
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut vortex = crate::api::Http::new(crate::api::ApiConfig { retry_attempts: 0, ..crate::api::ApiConfig::vortex() }).unwrap();
+        let seen = asked.clone();
+        let (asia, cn) = (crate::api::vortex_base(Region::Asia), crate::api::vortex_base(Region::Cn));
+        // cn's vortex cannot be reached from here; asia's can
+        vortex.answer = Some(Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            let id = url.trim_end_matches('/').rsplit('/').find(|s| s.parse::<u64>().is_ok()).unwrap().to_string();
+            (Duration::ZERO, (!url.starts_with(cn)).then(|| serde_json::json!({"status": "ok", "data": {id: {"statistics": {"pvp": {"battles_count": 10, "wins": 5}}}}})))
+        }));
+        let mut tasks: Vec<Task> = [(1, "cn"), (2, "asia"), (3, "cn"), (4, "asia")].map(|(i, r)| serde_json::from_value(task(i, r, "stats")).unwrap()).to_vec();
+        // two uploads of one account: the second is not looked up again, and goes back like the first
+        tasks[2].account = tasks[0].account;
+        assert_eq!(relay.also(Region::Asia), ["eu", "na", "ru", "cn"]);
+        relay.check(&vortex, Region::Asia, tasks).await;
+        assert_eq!(*asked.lock().unwrap(), vec![format!("{asia}1002/"), format!("{asia}1004/"), format!("{cn}1001/")], "asia's first, and cn's vortex asked once");
+        assert_eq!(relay.also(Region::Asia), ["eu", "na", "ru"]);
+        assert_eq!(relay.also(Region::Cn), ["asia", "eu", "na", "ru"], "a battle there is another matter");
+        // meanwhile cn's tasks are neither offered for nor kept
+        let a = relay.lookup(Region::Asia, vec![7], vec![], vec![], MOST_TASKS).await.unwrap();
+        assert_eq!(a.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [6]);
+        let got = srv.await.unwrap();
+        let said: Vec<serde_json::Value> = got.iter().map(|(_, b)| serde_json::from_slice(b).unwrap()).collect();
+        assert_eq!(said[..4].iter().map(|r| (r["task"].as_u64().unwrap(), r["found"] == "failed")).collect::<Vec<_>>(), [(2, false), (4, false), (1, true), (3, true)]);
+        assert_eq!(said[4]["also"], serde_json::json!(["eu", "na", "ru"]));
+        // and after AWAY_SECS it is offered again
+        let until = relay.away_until[4].load(Relaxed);
+        assert!((now() + AWAY_SECS - 5..=now() + AWAY_SECS).contains(&until), "{until}");
+        relay.away_until[4].store(now(), Relaxed);
+        assert_eq!(relay.also(Region::Asia), ["eu", "na", "ru", "cn"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Players of another region the cache asks for (`Answer::pulls_of`; user, 2026-12-30: "预拉单也跨区吧") are pulled on
+    /// that region's vortex and sent up with their own ticket. When that vortex gives nothing the region is left alone
+    /// for `AWAY_SECS`, like its tasks, and players of it handed before that are not asked for. The battle's own region
+    /// is never left.
+    #[tokio::test]
+    async fn pull_fetches_another_regions_players_there_and_leaves_a_region_that_gives_nothing() {
+        let (addr, srv) = stand_in(["204 No Content", "204 No Content", "500 Internal Server Error"].map(|s| (s, String::new(), Duration::ZERO)).to_vec()).await;
+        let (relay, dir) = relay_at(addr, "pull-across");
+        let (asked, reached) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let mut clients = crate::fetch::Clients::new().unwrap();
+        clients.vortex = crate::api::Http::new(crate::api::ApiConfig { retry_attempts: 0, ..crate::api::ApiConfig::vortex() }).unwrap();
+        let (seen, up) = (asked.clone(), reached.clone());
+        clients.vortex.answer = Some(Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            let id = url.trim_end_matches('/').rsplit('/').find(|s| s.parse::<u64>().is_ok()).unwrap().to_string();
+            (Duration::ZERO, up.load(Relaxed).then(|| serde_json::json!({"status": "ok", "data": {id: {"hidden_profile": true}}})))
+        }));
+        let urls = || std::mem::take(&mut *asked.lock().unwrap());
+        relay.pull(&clients, Region::Asia, Region::Cn, "t2", &[3001, 3002]).await;
+        let there = urls();
+        assert!(!there.is_empty() && there.iter().all(|u| u.starts_with(crate::api::vortex_base(Region::Cn))), "{there:?}");
+        // cn's vortex stops answering: the first player ends it, nothing is sent, and cn is offered no more
+        reached.store(false, Relaxed);
+        relay.pull(&clients, Region::Asia, Region::Cn, "t3", &[3003, 3004]).await;
+        assert_eq!(urls().len(), 1);
+        assert_eq!(relay.also(Region::Asia), ["eu", "na", "ru"]);
+        let until = relay.away_until[4].load(Relaxed);
+        assert!((now() + AWAY_SECS - 5..=now() + AWAY_SECS).contains(&until), "{until}");
+        // meanwhile cn's players handed before are not asked for, though its vortex answers again
+        reached.store(true, Relaxed);
+        relay.pull(&clients, Region::Asia, Region::Cn, "t4", &[3005]).await;
+        assert!(urls().is_empty());
+        // the battle's own region is another matter: cn's are pulled for a battle there though it is away as another's
+        relay.pull(&clients, Region::Cn, Region::Cn, "t5", &[3006]).await;
+        assert!(!urls().is_empty());
+        // and a battle's own region is never left, whatever its vortex does
+        reached.store(false, Relaxed);
+        relay.pull(&clients, Region::Eu, Region::Eu, "t6", &[3007]).await;
+        assert_eq!(urls().len(), 1);
+        assert_eq!((relay.away_until[4].load(Relaxed), relay.away_until[1].load(Relaxed)), (until, 0));
+        // nor is another region whose players came but could not be sent up: that is not its vortex
+        relay.away_until[4].store(0, Relaxed);
+        reached.store(true, Relaxed);
+        relay.pull(&clients, Region::Asia, Region::Cn, "t7", &[3008]).await;
+        assert_eq!(relay.away_until[4].load(Relaxed), 0);
+        let got = srv.await.unwrap();
+        let sent: Vec<(String, Vec<u64>)> = got.iter().map(|(_, b)| serde_json::from_slice::<Upload>(b).unwrap()).map(|u| (u.ticket, u.stats.iter().map(|(id, _)| *id).collect())).collect();
+        assert!(got.iter().all(|(path, _)| path == "/v1/upload"));
+        assert_eq!(sent, [("t2".to_string(), vec![3001, 3002]), ("t5".to_string(), vec![3006]), ("t7".to_string(), vec![3008])]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4268,6 +4448,32 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_battles_accept_the_same_shared_stats_despite_rounding() {
+        use crate::cache::{PlayerCache, KEEP_SECS};
+        let opts = Options::default();
+        let region = Region::Asia;
+        let names = ["SamePlayer".to_string()];
+        let id = 2_000_000_123;
+        let c = Combat { battles: 20, wins: 11, damage: 1_000_000, frags: 15, survived: 8 };
+        let data = Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]), ship_base_xp: Default::default() };
+        let mut answer = Answer { accounts: vec![Hit { id, age: 60, trusted: true, data }], ..Default::default() };
+        let mut cache = PlayerCache::load(None);
+        let mut first = cache.plan(region, &names, opts, KEEP_SECS);
+        first.players[0].account_id = Some(id.to_string());
+        let (_, shared, age) = round(&answer, &first.players, opts).fresh.pop().unwrap();
+        cache.store(region, &first, &[shared], opts, true);
+        cache.backdate(region, &names[0], age);
+
+        let second = cache.plan(region, &names, opts, KEEP_SECS);
+        let local = second.players[0].evidence.local_age(crate::feedback::unix_now()).unwrap();
+        // The same snapshot can look a couple of seconds younger after a round trip through the cache.
+        answer.accounts[0].age = local + 2;
+        assert_eq!(round(&answer, &second.players, opts).fresh.len(), 1);
+        answer.accounts[0].age = local + 60;
+        assert!(round(&answer, &second.players, opts).fresh.is_empty());
+    }
+
+    #[test]
     fn round_rejects_unsound_stats_in_both_fresh_and_shown_buckets() {
         let c = Combat { battles: 20, wins: 11, damage: 1_000_000, frags: 15, survived: 8 };
         let sound = Stats { account: Account { pvp: c, ..Default::default() }, ships: Ships::from([("1".into(), c)]), ..Default::default() };
@@ -4299,6 +4505,7 @@ mod tests {
             latest: None,
             tasks: vec![],
             pulls: vec![],
+            pulls_of: None,
             recent: vec![],
             recent_none: vec![],
             recent_empty: vec![],

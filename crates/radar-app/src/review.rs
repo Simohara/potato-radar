@@ -47,6 +47,9 @@ pub struct Own {
     pub xp: Option<[f64; 2]>,
     pub hit: Option<[f64; 2]>,
     pub life: Option<[f64; 2]>,
+    /// This computer has too few battles in the ship to average the last three from.
+    #[serde(default)]
+    pub few: bool,
 }
 
 /// Something worth telling: "burst", "fire", "melt", "zone", "spot", "tank" or "streak". `sec` is missing for the two
@@ -143,14 +146,18 @@ pub struct Awards {
     /// A Lesta battle: three kinds of awards at most, so the moments stay on the page.
     pub partial: bool,
     pub personal_support: bool,
-    pub summary: Option<radar_core::awards::Summary>,
+    pub spotting: Option<f64>,
+    pub facts: Vec<radar_core::awards::Fact>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Review {
+    pub engagement: Option<radar_core::history::fire::Summary>,
     /// None of a clan battle, of a log without a settlement of everybody, and from a server from before it.
     pub awards: Option<Awards>,
+    #[serde(default, deserialize_with = "panel_or_none")]
+    pub contribution: Option<radar_core::research::contribution::panel::Panel>,
     pub clan: Option<Clan>,
     pub result: Option<Outcome>,
     /// The results are in: everyone has been judged by his final damage and experience.
@@ -168,6 +175,11 @@ pub struct Review {
     pub blamed: Vec<Stood>,
 }
 
+// A mismatched optional panel must not take the older review down with it.
+fn panel_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<radar_core::research::contribution::panel::Panel>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
+}
+
 /// Good or bad news for the user's side, or neither.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tone {
@@ -182,8 +194,6 @@ fn tone(up: bool) -> Tone {
 pub const TITLE: &str = "赛后复盘";
 pub const MOMENTS: &str = "精彩瞬间";
 pub const CLAN: &str = "军团战";
-/// Beside the heading of 军团战: what the number at the right of each line is.
-pub const CLAN_OF: &str = "失误在前 · 右边是胜率涨跌";
 /// The lines of 军团战 at most: the mistakes first, the costliest first.
 const CLAN_LINES: usize = 12;
 pub const BEST: &str = "超常发挥";
@@ -317,7 +327,6 @@ pub struct Portrait {
 }
 
 pub const PORTRAIT: &str = "长期画像";
-pub const PORTRAIT_OF: &str = "全部随机战记录";
 /// Fewer lost battles than this say nothing of where the user loses.
 const LOSSES: u32 = 5;
 

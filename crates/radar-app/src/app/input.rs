@@ -71,10 +71,19 @@ fn read_edit_or_live(edit: HWND, live: &Mutex<Option<String>>) -> String {
     live.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| MULTI_LAST.with_borrow(|last| last.clone()))
 }
 
+/// Leaving the number field to click a preset must not submit the old period.
+pub(super) fn ask_on_enter(owner: isize, at: Rect, scale: f32, text: &str, max: usize, hwnd_slot: Arc<AtomicIsize>) -> Option<String> {
+    edit::<false>(owner, at, scale, text, max, hwnd_slot)
+}
+
 /// The box over `at` (DIPs of `owner`'s client area, `scale` pixels to one), holding `text`, taking at most `max`
 /// characters. What it holds once Enter is pressed or a click lands elsewhere; None after Esc. Blocks until then, so
 /// it runs on a thread of its own, as the dialogs do (`dialog::pick`).
 pub(super) fn ask(owner: isize, at: Rect, scale: f32, text: &str, max: usize, hwnd_slot: Arc<AtomicIsize>) -> Option<String> {
+    edit::<true>(owner, at, scale, text, max, hwnd_slot)
+}
+
+fn edit<const KEEP_ON_BLUR: bool>(owner: isize, at: Rect, scale: f32, text: &str, max: usize, hwnd_slot: Arc<AtomicIsize>) -> Option<String> {
     let owner = HWND(owner as _);
     let px = |v: f32| (v * scale).round() as i32;
     DONE.set(None);
@@ -99,7 +108,7 @@ pub(super) fn ask(owner: isize, at: Rect, scale: f32, text: &str, max: usize, hw
         let margin = px(6.0) as usize;
         SendMessageW(edit, EM_SETMARGINS, Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)), Some(LPARAM((margin | margin << 16) as isize)));
         SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-        OLD.set(SetWindowLongPtrW(edit, GWLP_WNDPROC, keys as *const () as isize));
+        OLD.set(SetWindowLongPtrW(edit, GWLP_WNDPROC, keys::<KEEP_ON_BLUR> as *const () as isize));
         // the window's thread has the keyboard: shared with it, the box can take it
         let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(owner, None));
         let shared = AttachThreadInput(me, them, true).as_bool();
@@ -263,7 +272,7 @@ pub(super) fn ask_multiline(
     }
 }
 
-unsafe extern "system" fn keys(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+unsafe extern "system" fn keys<const KEEP_ON_BLUR: bool>(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let done = |keep| {
         if DONE.get().is_none() {
             DONE.set(Some(keep));
@@ -284,7 +293,7 @@ unsafe extern "system" fn keys(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             done(false);
             return LRESULT(0);
         }
-        WM_KILLFOCUS => done(true),
+        WM_KILLFOCUS => done(KEEP_ON_BLUR),
         _ => {}
     }
     // SAFETY: OLD is the edit box's procedure, set before this one was put in

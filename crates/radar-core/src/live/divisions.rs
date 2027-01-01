@@ -44,8 +44,13 @@ pub fn points(logit: f64) -> f64 {
     100.0 / (1.0 + (-logit).exp()) - 50.0
 }
 
+/// `CUTS` for a division of `size`.
+pub fn cuts(size: usize) -> [f64; 4] {
+    CUTS.iter().find(|c| c.0 == size.min(3)).map_or(CUTS[0].1, |c| c.1)
+}
+
 fn kind(size: usize, points: f64, record: Option<f64>) -> Kind {
-    let [boss, boss_wr, toy, toy_wr] = CUTS.iter().find(|c| c.0 == size.min(3)).map_or(CUTS[0].1, |c| c.1);
+    let [boss, boss_wr, toy, toy_wr] = cuts(size);
     if points <= toy || record.is_some_and(|r| r < toy_wr) {
         Kind::Toy
     } else if points >= boss && record.is_none_or(|r| r >= boss_wr) {

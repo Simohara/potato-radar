@@ -113,7 +113,7 @@ fn now(m: &Model) -> (&'static str, Side) {
     }
 }
 /// The chance on screen, for the headline, its words and the damage goal: the joint model's from its first live
-fn display_chance_now(m: &Model) -> Option<f64> {
+pub(super) fn display_chance_now(m: &Model) -> Option<f64> {
     m.joint_p().or_else(|| if live_p(m) { None } else { m.opening_p().or_else(|| m.forecast()) }).or_else(|| m.p())
 }
 /// Which tip explains `display_chance_now`.
@@ -412,13 +412,115 @@ fn pill(side: Side) -> Color {
     }
 }
 /// The alert's words, red on the dark band (user, 2026-12-16: "需要重点关注的加个红色字体").
-const ALERT: Color = Color::hex(0xff7a70, 1.0);
+pub(super) const ALERT: Color = Color::hex(0xff7a70, 1.0);
 /// 沉没风险's words, amber beside the alert's red.
 const SINKING: Color = Color::hex(0xffc46b, 1.0);
+fn slipping_side(m: &Model, grade: &Volatility, stale: bool) -> Option<bool> {
+    let f = m.important()?;
+    if stale || !(1..=3).contains(&grade.level) || grade.second % 5 != 0 || grade.second / 5 != f.second / 5 {
+        return None;
+    }
+    f.slipped
+}
+
+fn slipped(m: &Model, grade: &Volatility, stale: bool) -> Option<String> {
+    Some(crate::lang::t(if slipping_side(m, grade, stale)? { "我方回落" } else { "敌方回落" }).into_owned())
+}
+
+fn race_times([us, them]: [u16; 2]) -> String {
+    use crate::lang::fmt;
+    match (us, them) {
+        (0, s) => fmt("敌约{}秒", &[&s.to_string()]),
+        (s, 0) => fmt("我约{}秒", &[&s.to_string()]),
+        (a, b) => fmt("我约{}秒 · 敌约{}秒", &[&a.to_string(), &b.to_string()]),
+    }
+}
+
+pub(super) fn race_text(eta @ [us, them]: [u16; 2]) -> String {
+    let ahead = us > 0 && (them == 0 || us < them);
+    let advice = if ahead { "我方抢家快一步，别让人断了！" } else { "敌方抢家快一步，快给他断个占！" };
+    format!("{} · {}", race_times(eta), crate::lang::t(advice))
+}
+
+fn mini_race([us, them]: [u16; 2]) -> String {
+    use crate::lang::fmt;
+    let gap = us.abs_diff(them).to_string();
+    let word = match (us, them) {
+        (0, _) => "家要没了！{}秒",
+        (_, 0) => "偷家还剩{}秒",
+        (a, b) if a < b => "偷家快了{}秒",
+        _ => "偷家慢了{}秒",
+    };
+    fmt(word, &[&gap])
+}
+
+struct MiniPill {
+    grade: String,
+    note: Option<String>,
+    width: f32,
+    below: bool,
+}
+
+fn volatility_pill(pen: &Pen, m: &Model, s: &Volatility, stale: bool, room: f32, full: f32) -> Option<MiniPill> {
+    use crate::lang::t;
+    let wide = |text: &str| pen.wide(text, (11.5, 700, WHITE));
+    if let Some(ours) = slipping_side(m, s, stale) {
+        let note = t(if ours { "别浪了" } else { "对面在犯病机会来了" });
+        let compact = match s.level { 1 => "易变·中", 2 => "易变·高", _ => "易变·很高" };
+        for (below, available) in [(false, room), (true, full)] {
+            for grade in [s.said(), s.short(), compact] {
+                let grade = t(grade);
+                let width = wide(&grade) + wide(&note) + 18.;
+                if width <= available {
+                    return Some(MiniPill { grade: grade.into_owned(), note: Some(note.into_owned()), width, below });
+                }
+            }
+        }
+    }
+    [s.said(), s.short()].into_iter().find_map(|grade| {
+        let grade = t(grade);
+        let width = wide(&grade) + 12.;
+        (width <= room).then(|| MiniPill { grade: grade.into_owned(), note: None, width, below: false })
+    })
+}
+
 /// Height of the head band; those under it are `Band::height`.
 const HEAD_H: f32 = 44.0;
 /// How long a new alert's band pulses, and how long each of its three pulses lasts.
 pub const ALERT_PULSE: (f32, f32) = (1.5, 0.5);
+
+/// How long into the battle the mini window's open padlock asks to be shut: red and hopping (user, 2026-12-31:
+/// "战斗开始后,要是小窗没锁,那个锁就变成红色并且跳动", "持续一分钟").
+pub const LOCK_ASKS: f32 = 60.0;
+/// It hops twice, each so high and so long, once in so many seconds; at its highest it is still on its tile.
+const LOCK_HOPS: [(f32, f32); 2] = [(4.0, 0.34), (2.0, 0.24)];
+const LOCK_EVERY: f32 = 1.5;
+/// The padlock and the tile under it while it asks: the head band can be red itself.
+const LOCK_RED: Color = Color::hex(0xd92d27, 1.0);
+const LOCK_TILE: Color = Color::hex(0xfff6f5, 1.0);
+const LOCK_TILE_LIT: Color = Color::hex(0xffd6d3, 1.0);
+
+/// The open padlock asks to be shut: from the end of the countdown, for the battle's first minute.
+pub fn lock_asks(m: &Model, locked: bool) -> bool {
+    let sec = m.frame.as_ref().and_then(|f| f.sec);
+    !locked && !m.ended && m.past.is_none() && sec.is_some_and(|s| (0.0..f64::from(LOCK_ASKS)).contains(&s))
+}
+/// How high the padlock is, `t` seconds after it began to ask.
+fn lock_hop(t: f32) -> f32 {
+    let mut t = t % LOCK_EVERY;
+    for (high, long) in LOCK_HOPS {
+        if t < long {
+            return 4.0 * high * (t / long) * (1.0 - t / long);
+        }
+        t -= long;
+    }
+    0.0
+}
+/// Milliseconds till its next picture: every frame while it hops, then none till the next hop.
+pub fn lock_wait(t: f32) -> u32 {
+    let t = t % LOCK_EVERY;
+    if t < LOCK_HOPS.iter().map(|h| h.1).sum() { 16 } else { (((LOCK_EVERY - t) * 1000.0).ceil() as u32).max(16) }
+}
 
 /// What the mini panel's alert row or its 沉没风险 row says: whose ship, what of it, and of which kind, for the pulse of a new one.
 pub struct Pressing<'a> {
@@ -445,6 +547,7 @@ const SINK_MINI: f64 = 0.65;
 /// that (user, 2026-12-24: "优先显示友方", "没有符合条件友方就报敌人").
 pub fn sinker(m: &Model) -> Option<Pressing<'_>> {
     let (b, rows) = (m.battle.as_ref()?, m.sinking()?);
+    let rows = m.dual_sink().map_or(rows, |d| d.mini.as_slice());
     let worst = |side: u8| {
         let likely = rows.iter().filter(|r| r.side == side && r.probability >= SINK_MINI);
         likely.filter_map(|r| Some((r, b.player(r.account)?))).max_by(|x, y| x.0.probability.total_cmp(&y.0.probability))
@@ -468,14 +571,23 @@ fn volatile(pen: &mut Pen, m: &Model, r: Rect, size: f32, big: f32, hug: bool, l
     let Some((v, stale)) = m.volatility() else { return };
     let ink = shaky_ink(&v, stale, lit);
     let bold = if v.high() { 600 } else { 400 };
-    let rest = 28.0 + pen.wide("100%", (big, 700, ink));
-    let words = [(v.said(), size), (v.said(), 12.0), (v.short(), size), (v.short(), 12.0)];
-    let Some((word, size, long)) = words.into_iter().map(|(w, size)| (w, size, pen.width(w, (size, bold, ink)))).find(|w| w.2 + rest <= r.w) else { return };
-    let r = if hug { Rect::new(r.right() - long - rest, r.y, long + rest, r.h) } else { r };
+    let rest = S2 + S3 + S2 + pen.wide("100%", (big, 600, ink));
+    let words = [(v.said(), size), (v.said(), MICRO), (v.short(), size), (v.short(), MICRO)];
+    let mut fits = words.into_iter().map(|(w, size)| (w, size, pen.width(w, (size, bold, ink)))).filter(|w| w.2 + rest <= r.w);
+    let Some(widest) = fits.next() else { return };
+    // whose lead it is about to loosen, after the grade
+    let note = slipped(m, &v, stale).map(|s| { let w = pen.wide(&s, (MICRO, bold, ink)) + S2; (s, w) });
+    let (word, size, long) = note.as_ref().and_then(|(_, w)| std::iter::once(widest).chain(fits).find(|f| f.2 + rest + w <= r.w)).unwrap_or(widest);
+    let note = note.filter(|(_, w)| long + rest + w <= r.w);
+    let full = long + rest + note.as_ref().map_or(0.0, |n| n.1);
+    let r = if hug { Rect::new(r.right() - full, r.y, full, r.h) } else { r };
     pen.fill(r.x, r.y, r.w, r.h, 6.0, shaky_ground(&v, stale, lit));
     let line = r.y + base(r.h, big);
-    pen.text(word, r.x + 10.0, line, Align::Left, (size, bold, ink));
-    pen.put(&pct(Some(v.probability * 100.0), 0), r.right() - 8.0, line, Align::Right, (big, if v.high() { 700 } else { 600 }, ink));
+    pen.text(word, r.x + S2, line, Align::Left, (size, bold, ink));
+    if let Some((text, _)) = note {
+        pen.put(&text, r.x + 2.0 * S2 + long, line, Align::Left, (MICRO, bold, ink));
+    }
+    pen.put(&pct(Some(v.probability * 100.0), 0), r.right() - S2, line, Align::Right, (big, 600, ink));
     pen.tip(r, "volatile");
 }
 /// The words of 局势易变 and the ground under them: dark on yellow and yellow on dark by turns while it is high.
@@ -491,14 +603,14 @@ fn shaky_ground(v: &Volatility, stale: bool, lit: bool) -> Color {
 }
 /// 倒计时预览 on a small pill that ends at `right`, `room` wide at most; the narrow window's.
 fn countdown(pen: &mut Pen, p: f64, right: f32, y: f32, room: f32) {
-    let (text, ink) = (crate::lang::fmt("倒计时预览 {}", &[&pct(Some(p * 100.0), 0)]), (12.0, 600, pill(Side::Even)));
+    let (text, ink) = (crate::lang::fmt("倒计时预览 {}", &[&pct(Some(p * 100.0), 0)]), (MICRO, 600, pill(Side::Even)));
     let w = pen.wide(&text, ink) + 12.0;
     if w > room {
         return;
     }
     let r = Rect::new(right - w, y, w, 20.0);
     pen.fill(r.x, r.y, r.w, r.h, 4.0, Color { a: 0.36, ..PANE });
-    pen.put(&text, right - 6.0, r.y + base(r.h, 12.0), Align::Right, ink);
+    pen.put(&text, right - 6.0, r.y + base(r.h, MICRO), Align::Right, ink);
     pen.tip(r, "preview");
 }
 
@@ -539,7 +651,7 @@ fn outlined(front: &[Item<Style>], measure: &dyn TextMeasure, dark: f32) -> Vec<
         for item in run {
             let (at, ink) = match &item.kind {
                 Kind::Text { text, x, y, align, size, weight, color, .. } => {
-                    let w = measure.width(text, Style::face(Font::Ui), *size, *weight);
+                    let w = measure.width(text, Style::face(Font::of(*size)), *size, *weight);
                     let left = match align {
                         Align::Left => *x,
                         Align::Center => x - w / 2.0,
@@ -626,7 +738,7 @@ fn mini_rows(m: &Model, v: &View, pen: &Pen, room: f32) -> (Vec<(Band, Option<Mi
     let mut collapse = false;
     if let Some(b) = m.battle.as_ref().filter(|_| !m.ended && m.past.is_none()) {
         if let Some(f) = m.weighed() {
-            for (slot, w) in primary.iter_mut().zip(top2(&f.ship_weights, false)) {
+            for (slot, w) in primary.iter_mut().zip(m.priority(f, false)) {
                 *slot = Some(MiniTarget::new(b.player(w.account).map_or("?", |p| p.ship_name(v.prefs.zh)), pp(w.dp, 1), ""));
             }
         } else if let Some(opening) = opening::Opening::current(m, b) {
@@ -699,14 +811,18 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     let main = m.battle.as_ref().filter(|b| !b.allies_only()).map(|_| figure(m));
     let at = x + main.as_ref().map_or(0., |p| pen.width(p, white(32., 600)) + 8.);
     let lock = right - 16.;
-    let room = (lock - if v.locked { 0. } else { 27. } - 6. - at).max(0.);
+    // open, the padlock can stand on a tile a little wider than itself
+    let room = (lock - if v.locked { 0. } else { 5. } - 6. - at).max(0.);
     // Use the spare second line of the title. If it already shows the chance, or the
     // summary would be clipped, extend the same header below the controls.
     let note = white(11.5, 600);
     let inline = summary.as_ref().is_some_and(|s| pen.width(s, note) <= room
         && !(opening_lean(m).is_some() && display_chance_now(m).is_some())
         && m.volatility().is_none_or(|(s, _)| s.level == 0));
-    let extra = if summary.is_some() && !inline { 16. } else { 0. };
+    let summary_h = if summary.is_some() && !inline { 16. } else { 0. };
+    let badge = m.volatility().filter(|(s, _)| s.level > 0 && allies.is_none() && opening_lean(m).is_none())
+        .and_then(|(s, stale)| volatility_pill(&pen, m, &s, stale, room, right - x).map(|b| (s, stale, b)));
+    let extra = summary_h + if badge.as_ref().is_some_and(|(_, _, b)| b.below) { 20. } else { 0. };
     let row_height = |(band, t): &(Band, Option<MiniTarget>)| t.as_ref().map_or_else(|| band.height(), MiniTarget::height);
     let wanted = 2.0 * pad + HEAD_H + extra + rows.iter().map(|row| row_height(row) + gap).sum::<f32>();
     // the grounds, by their places in the scene: the back layer (`fade`)
@@ -721,24 +837,18 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     if let Some(p) = main {
         pen.text(&p, x, line, Align::Left, white(32.0, 600));
     }
-    // the padlock keeps the corner, locked or not: a second click on it is on nothing else
+    // the padlock keeps the corner, locked or not, and is all there is to click: the big window closes this one (user,
+    // 2026-12-31: "小窗没有关闭按钮", "要从大窗关")
     let top = pad + (head - 16.0) / 2.0;
-    let lit = |pen: &mut Pen, r: Rect, hit: Hit| {
-        if v.hover == Some(hit) {
-            pen.fill(r.x, r.y, r.w, r.h, 4.0, Color { a: 0.22, ..WHITE });
+    let (tile, lit) = (Rect::new(lock - 5.0, top - 5.0, 26.0, 26.0), v.hover == Some(Hit::Lock));
+    if !v.locked && v.fx.lock.is_finite() {
+        pen.fill(tile.x, tile.y, tile.w, tile.h, 5.0, if lit { LOCK_TILE_LIT } else { LOCK_TILE });
+        pen.padlock(lock, top, false, LOCK_RED, lock_hop(v.fx.lock));
+    } else {
+        if lit {
+            pen.fill(tile.x, tile.y, tile.w, tile.h, 4.0, Color { a: 0.22, ..WHITE });
         }
-    };
-    lit(&mut pen, Rect::new(lock - 5.0, top - 5.0, 26.0, 26.0), Hit::Lock);
-    pen.padlock(lock, top, v.locked, WHITE);
-    if !v.locked {
-        let close = Rect::new(lock - 5.0 - 22.0, top - 3.0, 22.0, 22.0);
-        lit(&mut pen, close, Hit::MiniClose);
-        let (cx, cy, d) = (close.x + close.w / 2.0, close.y + close.h / 2.0, 3.6);
-        for y in [-d, d] {
-            pen.item(Kind::Line { points: vec![(cx - d, cy + y), (cx + d, cy - y)], width: 1.6, color: WHITE, dash: None });
-            pen.next();
-        }
-        pen.hit(close, Hit::MiniClose);
+        pen.padlock(lock, top, v.locked, WHITE, 0.0);
     }
     if let Some(b) = allies {
         pen.ell(&map_name(&b.map, pen.maps), at, pad + base(head, 16.0), room, Align::Left, white(16.0, 600));
@@ -748,7 +858,7 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
                 pen.text(s, at, pad + 23. + base(17., note.0), Align::Left, note);
             } else {
                 let size = (note.0 * (right - x) / pen.width(s, note)).min(note.0);
-                pen.text(s, x, pad + head + base(extra, size), Align::Left, white(size, 600));
+                pen.text(s, x, pad + head + base(summary_h, size), Align::Left, white(size, 600));
             }
         }
         if inline {
@@ -786,16 +896,25 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
             } else {
                 pen.ell(lean_label(o.without), at, line, room, Align::Left, white(16.0, 600));
             }
-        } else if let Some((s, stale)) = m.volatility().filter(|(s, _)| s.level > 0)
-            && let Some((word, w)) = [s.said(), s.short()].into_iter().map(|t| (t, pen.width(t, (11.5, 700, WHITE)) + 12.0)).find(|(_, w)| *w <= room)
-        {
+        } else if let Some((s, stale, badge)) = badge {
             let lit = v.fx.blink();
             // 局势易变 on a pill under the word, none while the battle is steady (user, 2026-12-24: "局势易变拿胶囊展示",
             // "高的时候黄色闪烁局势易变", "稳定就不显示")
-            pen.ell(text, at, pad + 3.0 + base(17.0, 14.0), room, Align::Left, white(14.0, 700));
-            let r = Rect::new(at, pad + 23.0, w, 17.0);
+            let (left, top) = if badge.below {
+                pen.ell(text, at, line, room, Align::Left, white(16., 600));
+                (x, pad + head + summary_h)
+            } else {
+                pen.ell(text, at, pad + 3. + base(17., 14.), room, Align::Left, white(14., 700));
+                (at, pad + 23.)
+            };
+            let ink = (11.5, 700, shaky_ink(&s, stale, lit));
+            let r = Rect::new(left, top, badge.width, 17.);
             pen.fill(r.x, r.y, r.w, r.h, 8.5, shaky_ground(&s, stale, lit));
-            pen.text(word, r.x + 6.0, r.y + base(r.h, 11.5), Align::Left, (11.5, 700, shaky_ink(&s, stale, lit)));
+            let y = r.y + base(r.h, ink.0);
+            pen.put(&badge.grade, r.x + 6., y, Align::Left, ink);
+            if let Some(note) = badge.note {
+                pen.put(&note, r.x + 12. + pen.wide(&badge.grade, ink), y, Align::Left, ink);
+            }
         } else {
             // on the figure's line, or in the middle when there is none
             let line = if m.battle.is_some() { line } else { pad + base(head, 16.0) };
@@ -906,6 +1025,16 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
                 }
                 // red, or amber for a ship about to sink, and it pulses when it comes (user, 2026-12-16: "突发情况些微闪烁一下")
                 Band::Alert | Band::Sink if live => {
+                    if band == Band::Alert && let Some(f) = m.important() {
+                        let notice = if f.urgent && v.prefs.why {
+                            Some(crate::lang::t("要互相开始送了").into_owned())
+                        } else { f.home.map(mini_race) };
+                        if let Some(text) = notice {
+                            ground(&mut pen, top, h, band_w, 0.5);
+                            pen.put(&text, x, line, Align::Left, (15., 600, ALERT));
+                            continue;
+                        }
+                    }
                     let (p, color, since) = if band == Band::Sink { (sinker(m).filter(|_| v.prefs.sink), SINKING, v.fx.sinker) } else { (pressing(m), ALERT, v.fx.alert) };
                     let Some(p) = p else { continue };
                     let ink = (15.0, 600, color);
@@ -932,10 +1061,10 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
                     match (d, dealt) {
                         (Some(d), _) if roster::greyed(m, d.sunk.is_some()) => {
                             pen.fill(block.x, block.y, block.w, block.h, 4.0, roster::SUNK);
-                            pen.put(&said, block.x + block.w / 2.0, at, Align::Center, (15.0, 600, WHITE));
+                            pen.figure(&said, block.x + block.w / 2.0, at, Align::Center, (15.0, 600, WHITE), Color { a: 0.6, ..WHITE });
                         }
                         (Some(PlayerNow { band: Some(band), .. }), Dealt::Exact(_) | Dealt::Floor(_)) => roster::pill(&mut pen, &said, *band, false, block, at),
-                        _ => pen.put(&said, right, line, Align::Right, small),
+                        _ => pen.figure(&said, right, line, Align::Right, small, Color { a: 0.6, ..small.2 }),
                     }
                     let room = block.x - 8.0 - x;
                     let ship = crate::lang::t(p.ship_name(v.prefs.zh));
@@ -979,7 +1108,7 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         }
     }
     fade(&mut pen, &back, v.prefs.mini_opacity);
-    Page { scene: Scene { height: wanted, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted, pane: None, list: None, rows: None, ships: None, log: None, side: None, heights: [0.0; 3], has_bar: false, nav_bar: None }
+    Page { scene: Scene { height: wanted, items: pen.items }, hits: pen.hits, tips: Vec::new(), spinning: false, wanted, pane: None, list: None, rows: None, ships: None, log: None, side: None, heights: [0.0; 3], has_bar: false, marks: Vec::new(), boxes: Vec::new(), gauges: [None; 2] }
 }
 
 fn compact_warns(m: &Model) -> (Vec<String>, bool) {
@@ -1010,18 +1139,18 @@ struct SummaryColors {
 }
 
 impl SummaryColors {
-    fn new(side: Side, fx: Fx, dark_mode: bool) -> Self {
+    fn new(side: Side, fx: Fx, prefs: &Prefs) -> Self {
         let t = anim::ease_at(&anim::SIDE_COLOR, fx.side, anim::SIDE_COLOR_D);
         let from = Color::hex(fx.side_from, 1.0);
-        if !dark_mode {
+        if !prefs.dark {
             return Self { ground: blend(from, ground(side), t), accent: WHITE, text: WHITE };
         }
-        let (bg, accent) = dark::battle(side);
+        let (bg, accent) = dark::battle(side, prefs.dark_style);
         let previous = if from == US { Side::Ally } else if from == THEM { Side::Enemy } else { Side::Even };
         if t >= 1.0 || fx.side_from == 0 || previous == side {
             return Self { ground: bg, accent, text: dark::SIDE_TEXT };
         }
-        let (old_bg, old_accent) = dark::battle(previous);
+        let (old_bg, old_accent) = dark::battle(previous, prefs.dark_style);
         Self { ground: blend(old_bg, bg, t), accent: blend(old_accent, accent, t), text: dark::SIDE_TEXT }
     }
 
@@ -1047,11 +1176,14 @@ pub(super) fn compact_h(m: &Model) -> f32 {
     }
 }
 
+/// Left and right of the compact bar's texts: `Pen::edges` of a pane that does not scroll, so that they stay when it does.
+const COMPACT_X: f32 = 26.0 + INSET;
+
 /// Compact top summary bar for narrow-portrait / narrow-strip windows: winrate, lean, paper share, and damage goal.
 pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, v: &View) {
     let bar_h = compact_h(m);
     if let Some(b) = m.battle.as_ref().filter(|b| b.allies_only()) {
-        allies_summary(pen, m, b, w, y, bar_h, true);
+        allies_summary(pen, m, b, w, y, bar_h, v);
         return;
     }
     let all = m.battle.as_ref().map_or(0, |b| b.everyone().count());
@@ -1062,23 +1194,25 @@ pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, v: &View) {
         _ if loading => ("查水表中", Side::Even),
         _ => now(m),
     };
-    let colors = SummaryColors::new(side, v.fx, v.prefs.dark);
-    let pill = |s| if v.prefs.dark { dark::battle(s).1 } else { pill(s) };
+    let colors = SummaryColors::new(side, v.fx, &v.prefs);
+    let pill = |s| if v.prefs.dark { dark::battle(s, v.prefs.dark_style).1 } else { pill(s) };
     pen.section("side-ground");
     pen.fill(0.0, y, w, bar_h, 0.0, colors.ground);
     pen.section("side");
-    let (pad_x, right) = (18.0, w - 18.0);
+    // under the tabs and over the cards: on the edges of the page's texts
+    let (pad_x, right) = (COMPACT_X, w - COMPACT_X);
     if m.battle.is_none() {
-        pen.text(text, pad_x, y + base(bar_h, 18.0), Align::Left, (18.0, 600, colors.accent));
+        pen.text(text, pad_x, y + base(bar_h, HEAD), Align::Left, (HEAD, 600, colors.accent));
         return;
     }
     // Row 1: winrate + verdict on the left, matchmaking lean pill on the right.
-    let big = if loading { format!("{}/{all}", all - left) } else { figure(m) };
-    let big_ink = (24.0, 700, colors.accent);
-    let word_ink = (15.0, 600, colors.accent);
-    pen.text(&big, pad_x, y + 6.0 + base(30.0, 24.0), Align::Left, big_ink);
-    let wx = pad_x + pen.width(&big, big_ink) + 8.0;
-    pen.text(text, wx, y + 6.0 + base(30.0, 15.0), Align::Left, word_ink);
+    let big = if loading { format!("{}/{all}", all - left) } else { feel::counted(pen, figure(m), &v.fx) };
+    let big_ink = (24.0, 600, colors.accent);
+    let word_ink = (TEXT, 600, colors.accent);
+    let one = y + 6.0 + base(30.0, 24.0);
+    pen.text(&big, pad_x, one, Align::Left, big_ink);
+    let wx = pad_x + pen.width(&big, big_ink) + S2;
+    pen.text(text, wx, one, Align::Left, word_ink);
     let left_end = wx + pen.width(text, word_ink);
     let opening_mm = (!loading).then(|| opening_lean(m)).flatten();
     if !loading && (opening_mm.is_some() || display_chance_now(m).is_some() || unforecast(m)) {
@@ -1108,12 +1242,12 @@ pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, v: &View) {
     };
     let mut chip_left = right + 8.0;
     if let Some((key_label, score, p_side, word, show_word, pts, tip)) = right_pill {
-        let (key, num) = ((12.0, 400, Color { a: 0.85, ..colors.text }), (14.5, 700, pill(p_side)));
+        let (key, num) = ((MICRO, 400, Color { a: 0.85, ..colors.text }), (TEXT, 600, pill(p_side)));
         let kw = pen.width(key_label, key);
         let sw = pen.width(&score, num);
         let avail = (right - left_end - 8.0).max(0.0);
         let emph = show_word && p_side != Side::Even && (p_side != side || pts >= 40.0);
-        let w_ink = if emph { (12.5, 600, pill(p_side)) } else { (12.5, 400, colors.text) };
+        let w_ink = if emph { (MICRO, 600, pill(p_side)) } else { (MICRO, 400, colors.text) };
         let ww = if show_word { pen.width(word, w_ink) } else { 0.0 };
         let pad_l = if emph { 10.0 } else { 8.0 };
         let full_w = pad_l + kw + 4.0 + sw + 8.0 + ww + 8.0;
@@ -1137,10 +1271,11 @@ pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, v: &View) {
                 pen.fill(px, py, 3.0, 24.0, 2.0, bar_color);
             }
             let kx = px + if emph { 10.0 } else { 7.0 };
-            pen.text(key_label, kx, py + base(24.0, 12.0), Align::Left, key);
-            pen.text(&score, kx + kw + 4.0, py + base(24.0, 14.5), Align::Left, num);
+            let line = py + base(24.0, TEXT);
+            pen.text(key_label, kx, line, Align::Left, key);
+            pen.text(&score, kx + kw + 4.0, line, Align::Left, num);
             if with_word {
-                pen.text(word, right - 8.0, py + base(24.0, 12.5), Align::Right, w_ink);
+                pen.text(word, right - 8.0, line, Align::Right, w_ink);
             }
             explain(pen, Rect::new(px, py, pw, 24.0), m, tip);
         }
@@ -1175,18 +1310,18 @@ pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, v: &View) {
     if let Some(p) = m.preview().filter(|_| !loading) {
         countdown(pen, p, free.right(), y + 11.0, free.w);
     }
-    volatile(pen, m, free, 12.5, 14.5, true, v.fx.blink());
+    volatile(pen, m, free, NOTE, TEXT, true, v.fx.blink());
     let mut share_end = pad_x;
     if let Some(o) = own {
         let share_label = crate::lang::t(if o.division { "车队胜率贡献" } else { "我的胜率贡献" });
         let share_val = paper(o);
-        let label_ink = (12.5, 400, Color { a: 0.85, ..colors.text });
-        let val_ink = (14.5, 700, colors.text);
+        let label_ink = (NOTE, 400, Color { a: 0.85, ..colors.text });
+        let val_ink = (TEXT, 600, colors.text);
         let total_w = right - pad_x;
         let max_share_w = if goal_info.is_some() { total_w * 0.52 } else { total_w };
         let val_w = pen.width(&share_val, val_ink);
         let label_room = (max_share_w - val_w - 6.0).max(0.0);
-        let line_y = y + 42.0 + base(24.0, 14.5);
+        let line_y = y + 42.0 + base(24.0, TEXT);
         let drawn_lw = pen.ell(&share_label, pad_x, line_y, label_room, Align::Left, label_ink);
         let vx = pad_x + drawn_lw + if drawn_lw > 0.0 { 6.0 } else { 0.0 };
         pen.text(&share_val, vx, line_y, Align::Left, val_ink);
@@ -1196,13 +1331,14 @@ pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, v: &View) {
     if let Some((gtext, gcolor, frac)) = &goal_info {
         let room = (right - share_end - 8.0).max(0.0);
         if room > 40.0 {
-            let ink = (13.0, 600, colors.value(*gcolor));
-            let gw = pen.ell(gtext, right, y + 41.0 + base(18.0, 13.0), room, Align::Right, ink);
+            let ink = (NOTE, 600, colors.value(*gcolor));
+            // on the line of the share, its bar under it
+            let gw = pen.ell(gtext, right, y + 42.0 + base(24.0, TEXT), room, Align::Right, ink);
             let mut bar_left = right - gw;
             if let Some(f) = *frac {
                 let bar_w = gw.max(64.0).min(room);
                 let bx = right - bar_w;
-                let by = y + 63.0;
+                let by = y + 66.0;
                 pen.fill(bx, by, bar_w, 4.0, 2.0, Color { a: 0.28, ..WHITE });
                 if f > 0.0 {
                     pen.fill(bx, by, (bar_w * f).max(4.0), 4.0, 2.0, colors.progress(*gcolor));
@@ -1216,7 +1352,7 @@ pub(super) fn compact_bar(pen: &mut Pen, m: &Model, w: f32, y: f32, v: &View) {
     if !warns.is_empty() {
         let joined = warns.join(" · ");
         let color = if stand_in { ALERT } else { colors.text };
-        pen.ell(&joined, pad_x, y + 72.0 + base(18.0, 12.5), right - pad_x, Align::Left, (12.5, 400, color));
+        pen.ell(&joined, pad_x, y + 72.0 + base(LH_NOTE, NOTE), right - pad_x, Align::Left, (NOTE, 400, color));
     }
 }
 
@@ -1240,15 +1376,17 @@ pub(super) fn blend(from: Color, to: Color, t: f32) -> Color {
 }
 
 /// Operations and Co-op keep the map, elapsed time and unknown-ship notice.
-fn allies_summary(pen: &mut Pen, m: &Model, b: &Battle, w: f32, y: f32, h: f32, compact: bool) {
+fn allies_summary(pen: &mut Pen, m: &Model, b: &Battle, w: f32, y: f32, h: f32, v: &View) {
+    let compact = is_compact(v.size);
+    let bg = if v.prefs.neutral_dark() { dark::battle(Side::Even, v.prefs.dark_style).0 } else { ground(Side::Even) };
     pen.section("side-ground");
-    pen.fill(0.0, y, w, h, 0.0, ground(Side::Even));
+    pen.fill(0.0, y, w, h, 0.0, bg);
     pen.section("side");
-    let (x, top) = (18.0, y + if compact { 0.0 } else { 18.0 });
+    let (x, top) = if compact { (COMPACT_X, y) } else { (20.0, y + 18.0) };
     let clock = m.frame.as_ref().and_then(|f| f.sec).map(mmss).unwrap_or_default();
-    let ink = (18.0, 600, WHITE);
+    let ink = (HEAD, 600, WHITE);
     let room = w - 2.0 * x;
-    let line = top + base(40.0, 18.0);
+    let line = top + base(40.0, HEAD);
     let map_room = if compact { room - pen.width(&clock, ink) - 10.0 } else { room };
     pen.ell(&map_name(&b.map, pen.maps), x, line, map_room, Align::Left, ink);
     if compact {
@@ -1257,7 +1395,7 @@ fn allies_summary(pen: &mut Pen, m: &Model, b: &Battle, w: f32, y: f32, h: f32, 
         pen.text(&clock, x, line + 36.0, Align::Left, ink);
     }
     if compact_warns(m).1 {
-        pen.ell(STAND_IN, x, line + if compact { 24.0 } else { 72.0 }, room, Align::Left, (15.0, 400, ALERT));
+        pen.ell(STAND_IN, x, line + if compact { 24.0 } else { 72.0 }, room, Align::Left, (TEXT, 400, ALERT));
     }
 }
 
@@ -1265,7 +1403,7 @@ fn allies_summary(pen: &mut Pen, m: &Model, b: &Battle, w: f32, y: f32, h: f32, 
 pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &View, fx: Fx) -> Option<Bar> {
     let (x, right) = (20.0, SIDE - 20.0);
     if let Some(b) = m.battle.as_ref().filter(|b| b.allies_only()) {
-        allies_summary(pen, m, b, SIDE, 0.0, bottom, false);
+        allies_summary(pen, m, b, SIDE, 0.0, bottom, v);
         letter::foot(pen, v, right, bottom - 20.0);
         return None;
     }
@@ -1279,10 +1417,10 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
         _ if loading => ("查水表中", Side::Even),
         _ => now(m),
     };
-    let colors = SummaryColors::new(side, fx, v.prefs.dark);
+    let colors = SummaryColors::new(side, fx, &v.prefs);
     let headline = |size| (size, 600, colors.accent);
     let plain = |size| (size, 400, colors.text);
-    let pill = |s| if v.prefs.dark { dark::battle(s).1 } else { pill(s) };
+    let pill = |s| if v.prefs.dark { dark::battle(s, v.prefs.dark_style).1 } else { pill(s) };
     pen.section("side-ground");
     pen.fill(0.0, 0.0, SIDE, bottom, 0.0, colors.ground);
     pen.section("side");
@@ -1371,11 +1509,12 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
     let shaky = strip.is_none() && !loading && m.volatility().is_some();
     let ahead = m.preview().filter(|_| strip.is_none() && !loading);
     let header_h = if strip.is_some() || shaky || ahead.is_some() { 150.0 } else { 116.0 };
-    // 录像回放 of a finished battle: a button, and in a window that is not low a line under it
+    // 录像回放 of a finished battle: a button, and in a window that is not low why it failed under it
     let replay = can_replay(m, d, v);
     let replay_h = |short: bool| match (replay, short) {
         (false, _) => 0.0,
         (true, true) => 44.0,
+        (true, false) if d.replay_at.is_some() || d.battle_replay_err.is_empty() => 52.0,
         (true, false) => 68.0,
     };
     let notices_h = (usize::from(b.mode == "ranked")
@@ -1412,7 +1551,7 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
     // The foot: the map over the clock. While there is no clock the links stand there, the map at their left, or over
     // them where its name is too long for that (most of the English ones).
     let links = clock.is_empty().then(|| letter::foot_size(pen));
-    let aside = links.filter(|b| pen.width(&map, plain(18.0)) + 12.0 + b.0 <= right - x);
+    let aside = links.filter(|b| pen.width(&map, plain(HEAD)) + 12.0 + b.0 <= right - x);
     let foot_h = match (aside, links) {
         (Some((_, h)), _) => h,
         (None, Some((_, h))) => 27.0 + h,
@@ -1429,7 +1568,7 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
     let line_height = |small: &str, bar: Option<f32>| height(short, small, bar);
     let low = bottom - if short { 12.0 } else { 20.0 };
     // in a low window the clock stands beside the map, unless the map's name is too long for that (the English ones)
-    let beside = short && links.is_none() && pen.width(&map, plain(18.0)) + pen.width(&clock, plain(18.0)) + 12.0 <= right - x;
+    let beside = short && links.is_none() && pen.width(&map, plain(HEAD)) + pen.width(&clock, plain(HEAD)) + 12.0 <= right - x;
     let foot = low - if beside { 27.0 } else { foot_h };
     // while the clock runs the links stand over the map, where a row is left with all there is to say and the lowest curve
     let links_row = if links.is_none() && !short && spare(false) >= room(why_rows) + letter::ROW { letter::ROW } else { 0.0 };
@@ -1486,18 +1625,18 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
     let mut live_anchor_rect = None;
     if let Some((score, lean_side)) = &live_anchor {
         let anchor_text = crate::lang::fmt("开局分房 {}", &[score]);
-        let anchor_ink = (12.0, 600, pill(*lean_side));
+        let anchor_ink = (MICRO, 600, pill(*lean_side));
         let aw = pen.wide(&anchor_text, anchor_ink) + 12.0;
         let pill_rect = Rect::new(right - aw, 18.0 + dy, aw, 20.0);
         pen.fill(pill_rect.x, pill_rect.y, pill_rect.w, pill_rect.h, 4.0, Color { a: 0.36, ..PANE });
-        pen.put(&anchor_text, right - 6.0, pill_rect.y + base(pill_rect.h, 12.0), Align::Right, anchor_ink);
+        pen.put(&anchor_text, right - 6.0, pill_rect.y + base(pill_rect.h, MICRO), Align::Right, anchor_ink);
         live_anchor_rect = Some(pill_rect);
         title_room = (pill_rect.x - 6.0 - x).max(0.0);
     }
     if let Some(title) = title {
-        pen.ell(title, x, 16.0 + dy + base(24.0, 16.0), title_room, Align::Left, plain(16.0));
+        pen.ell(title, x, S4 + dy + base(LH, BODY), title_room, Align::Left, plain(BODY));
     }
-    let big = if loading { format!("{}/{all}", all - left) } else { figure(m) };
+    let big = if loading { format!("{}/{all}", all - left) } else { feel::counted(pen, figure(m), &fx) };
     // the word takes what the figure leaves, down to 18 (优势在我), then the figure gets smaller
     let (gap, line) = (14.0, 40.0 + dy + base(74.0, 66.0));
     let wide = pen.width(&big, headline(66.0));
@@ -1535,26 +1674,26 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
             };
             pen.fill(x, top, 3.5, h, 2.0, bar_color);
         }
-        let (key, num) = ((14.0, 400, Color { a: 0.85, ..colors.text }), (20.0, 700, pill(*strip_side)));
-        let kx = x + 10.0;
+        let (key, num) = ((NOTE, 400, Color { a: 0.85, ..colors.text }), (TITLE, 600, pill(*strip_side)));
+        let (kx, line) = (x + S2, top + base(h, TITLE));
         let kw = pen.width(key_label, key);
         let nw = pen.width(score, num);
-        pen.text(key_label, kx, top + base(h, 20.0), Align::Left, key);
-        pen.text(score, kx + kw + 5.0, top + base(h, 20.0), Align::Left, num);
-        let word_ink = if emph { (14.5, 600, pill(*strip_side)) } else { (15.0, 400, colors.text) };
-        let word_room = (right - 8.0 - (kx + kw + 5.0 + nw + 6.0)).max(0.0);
-        pen.ell(word, right - 8.0, top + base(h, 20.0), word_room, Align::Right, word_ink);
+        pen.text(key_label, kx, line, Align::Left, key);
+        pen.text(score, kx + kw + S1, line, Align::Left, num);
+        let word_ink = if emph { (TEXT, 600, pill(*strip_side)) } else { (TEXT, 400, colors.text) };
+        let word_room = (right - S2 - (kx + kw + S1 + nw + S2)).max(0.0);
+        pen.ell(word, right - S2, line, word_room, Align::Right, word_ink);
         explain(pen, Rect::new(x, top, right - x, h), m, tip);
     }
     if let Some(p) = ahead {
-        let (r, line) = (Rect::new(x, 118.0 + dy, right - x, 30.0), 118.0 + dy + base(30.0, 20.0));
+        let (r, line) = (Rect::new(x, 118.0 + dy, right - x, 30.0), 118.0 + dy + base(30.0, TITLE));
         pen.fill(r.x, r.y, r.w, r.h, 6.0, Color { a: 0.40, ..PANE });
-        pen.text("倒计时预览", x + 10.0, line, Align::Left, plain(15.0));
-        pen.put(&pct(Some(p * 100.0), 0), right - 8.0, line, Align::Right, (20.0, 700, colors.text));
+        pen.text("倒计时预览", x + S2, line, Align::Left, plain(TEXT));
+        pen.put(&pct(Some(p * 100.0), 0), right - S2, line, Align::Right, (TITLE, 600, colors.text));
         pen.tip(r, "preview");
     }
     if shaky {
-        volatile(pen, m, Rect::new(x, 118.0 + dy, right - x, 30.0), 15.0, 20.0, false, fx.blink());
+        volatile(pen, m, Rect::new(x, 118.0 + dy, right - x, 30.0), TEXT, TITLE, false, fx.blink());
     }
     if !scroll_all {
         pen.clip = area;
@@ -1567,17 +1706,17 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
     }
     // the models know random battles only (user, 2026-12-14: "排位可以记录，但是提示排位为未开发功能，可能不准")
     if b.mode == "ranked" {
-        pen.text("排位为未开发功能，可能不准", x, y + 8.0 + base(22.5, 15.0), Align::Left, plain(15.0));
+        pen.text("排位为未开发功能，可能不准", x, y + 8.0 + base(22.5, TEXT), Align::Left, plain(TEXT));
         y += 30.5;
     }
     // a test ship (user, 2026-12-17: "实况检测到这类船时，提醒「当前为未识别舰船，已用相似船数据进行替换」")
     if b.allies.players.iter().chain(&b.enemies.players).any(|p| p.ship.stand_in.is_some()) {
-        pen.ell(STAND_IN, x, y + 8.0 + base(22.5, 15.0), right - x, Align::Left, (15.0, 400, ALERT));
+        pen.ell(STAND_IN, x, y + 8.0 + base(22.5, TEXT), right - x, Align::Left, (TEXT, 400, ALERT));
         y += 30.5;
     }
     // a clan battle: what the figure goes by, the whole battle long
     if b.mode == "clan" {
-        pen.text("军团战只看实况", x, y + 8.0 + base(22.5, 15.0), Align::Left, plain(15.0));
+        pen.text("军团战只看实况", x, y + 8.0 + base(22.5, TEXT), Align::Left, plain(TEXT));
         pen.tip(Rect::new(x, y + 4.0, right - x, 26.5), "clan");
         y += 30.5;
     }
@@ -1590,7 +1729,7 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
         pen.section("side-low");
         y += curve_h;
         if broke_off {
-            pen.text(&format!("止于 {}", mmss(stop)), x, y + 8.0 + base(22.5, 15.0), Align::Left, plain(15.0));
+            pen.text(&format!("止于 {}", mmss(stop)), x, y + 8.0 + base(22.5, TEXT), Align::Left, plain(TEXT));
             y += 30.5;
         }
     }
@@ -1598,11 +1737,11 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
         let gap_top = if short { 8.0 } else { 14.0 };
         let line = y + gap_top + base(31.2, 26.0);
         // a name too long to stand beside its figure is written smaller, then clipped if still over
-        let room = (right - x - pen.width(figure, (24.0, 600, *color)) - 8.0).max(0.0);
-        let full_w = pen.width(label, plain(18.0));
-        let mut size = 18.0;
+        let room = (right - x - pen.width(figure, (TITLE, 600, *color)) - 8.0).max(0.0);
+        let full_w = pen.width(label, plain(HEAD));
+        let mut size = HEAD;
         if full_w > room {
-            size = (18.0 * room / full_w).clamp(11.0, 18.0);
+            size = (HEAD * room / full_w).clamp(11.0, HEAD);
             while size > 11.0 {
                 let w = pen.width(label, plain(size));
                 if w <= room {
@@ -1616,11 +1755,11 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
         } else {
             let up = if short { 2.0 } else { 0.0 };
             pen.ell(label, x, line - 8.0 - up, room, Align::Left, plain(size));
-            pen.ell(aside, x, line + 5.0 - up, room, Align::Left, plain(12.0));
+            pen.ell(aside, x, line + 5.0 - up, room, Align::Left, plain(MICRO));
         }
-        pen.text(figure, right, line, Align::Right, (24.0, 600, colors.value(*color)));
+        pen.text(figure, right, line, Align::Right, (TITLE, 600, colors.value(*color)));
         if let Some(full) = full {
-            let room = right - x;
+            let (full, room) = (&pen.gauge(feel::GOAL, *full, &fx), right - x);
             let bar_y = y + if short { 42.0 } else { 52.0 };
             pen.fill(x, bar_y, room, 6.0, 3.0, Color { a: 0.28, ..WHITE });
             if *full > 0.0 {
@@ -1628,11 +1767,11 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
             }
             if !small.is_empty() {
                 let sub_y = y + if short { 53.0 } else { 64.0 };
-                pen.text(small, right, sub_y + base(22.5, 15.0), Align::Right, plain(15.0));
+                pen.text(small, right, sub_y + base(22.5, TEXT), Align::Right, plain(TEXT));
             }
         } else if !small.is_empty() {
             let sub_y = y + if short { 36.0 } else { 46.6 };
-            pen.text(small, right, sub_y + base(22.5, 15.0), Align::Right, plain(15.0));
+            pen.text(small, right, sub_y + base(22.5, TEXT), Align::Right, plain(TEXT));
         }
         let next = y + line_height(small, *full);
         let tip_top = (y + 6.0).max(area.y);
@@ -1664,8 +1803,8 @@ pub(super) fn standing(pen: &mut Pen, m: &Model, d: &Lists, bottom: f32, v: &Vie
         pen.bar(sb, &at, Hit::SideBar, Color { a: 0.45, ..WHITE });
     }
     let (cx, cy, align) = if beside { (right, foot, Align::Right) } else { (x, foot + 27.0, Align::Left) };
-    pen.ell(&map, x, foot + base(27.0, 18.0), right - x, Align::Left, plain(18.0));
-    pen.text(&clock, cx, cy + base(27.0, 18.0), align, plain(18.0));
+    pen.ell(&map, x, foot + base(27.0, HEAD), right - x, Align::Left, plain(HEAD));
+    pen.text(&clock, cx, cy + base(27.0, HEAD), align, plain(HEAD));
     if links.is_some() {
         letter::foot(pen, v, right, low);
     } else if links_row > 0.0 {
@@ -1688,35 +1827,28 @@ fn replay_button(pen: &mut Pen, d: &Lists, colors: SummaryColors, area: Rect, sh
     let err = crate::lang::t(d.battle_replay_err);
     // written smaller to fit `room`, down to `least`
     let fit = |pen: &Pen, text: &str, ink: Ink, room: f32, least: f32| (ink.0 * room / pen.wide(text, ink).max(1.0)).clamp(least, ink.0);
-    let under = if let Some(done) = d.replay_at {
+    if let Some(done) = d.replay_at {
         pen.fill(r.x, r.y, r.w, r.h, 7.0, Color { a: 0.25, ..PANE });
         pen.fill(r.x, r.y, r.w * f32::from(done.min(100)) / 100.0, r.h, 7.0, Color { a: 0.30, ..colors.accent });
         pen.item(Kind::Border { rect: r, radius: 7.0, color: Color { a: 0.50, ..colors.accent }, width: 1.0 });
-        pen.put(&crate::lang::fmt("补算中 {}%", &[&done.to_string()]), mid, r.y + base(h, 14.0), Align::Center, (14.0, 600, colors.text));
-        "正在准备录像回放"
+        pen.put(&crate::lang::fmt("补算中 {}%", &[&done.to_string()]), mid, r.y + base(h, TEXT), Align::Center, (TEXT, 600, colors.text));
     } else {
         let hover = v.hover == Some(Hit::ReplayBattle);
         pen.fill(r.x, r.y, r.w, r.h, 7.0, if hover { blend(colors.accent, colors.ground, 0.1) } else { colors.accent });
         if short && !err.is_empty() {
-            let ink = (12.0, 600, if v.prefs.dark { colors.ground } else { THEM });
+            let ink = (MICRO, 600, if v.prefs.dark { colors.ground } else { THEM });
             let size = fit(pen, &err, ink, r.w - 10.0, 10.0);
             pen.cut(&err, mid, r.y + base(h, size), r.w - 10.0, Align::Center, (size, ink.1, ink.2));
         } else {
-            let (text, ink) = (crate::lang::t("▶ 逐秒复盘本局"), (15.0, 700, colors.ground));
+            let (text, ink) = (crate::lang::t("▶ 逐秒复盘本局"), (TEXT, 600, colors.ground));
             let size = fit(pen, &text, ink, r.w - 14.0, 11.5);
             pen.cut(&text, mid, r.y + base(h, size), r.w - 14.0, Align::Center, (size, ink.1, ink.2));
         }
         pen.hit(r, Hit::ReplayBattle);
-        "拖动时间轴，查看胜率和拐点"
-    };
-    if !short {
-        let line = r.bottom() + 4.0 + base(16.0, 12.0);
-        if d.replay_at.is_none() && !err.is_empty() {
-            let ink = (12.0, 600, GOLD);
+        if !short && !err.is_empty() {
+            let ink = (MICRO, 600, GOLD);
             let size = fit(pen, &err, ink, r.w, 10.5);
-            pen.cut(&err, mid, line, r.w, Align::Center, (size, ink.1, ink.2));
-        } else {
-            pen.ell(under, mid, line, r.w, Align::Center, (12.0, 400, Color { a: 0.88, ..colors.text }));
+            pen.cut(&err, mid, r.bottom() + S1 + base(16.0, MICRO), r.w, Align::Center, (size, ink.1, ink.2));
         }
     }
     replay_tip(pen, Rect::new(r.x, r.y, r.w, area.bottom() - r.y), d);
@@ -1731,8 +1863,8 @@ const WHY_PAD: f32 = 4.0;
 /// the last part is on a line of its own that nothing leads on to.
 fn wrap_parts(pen: &Pen, parts: &[String], apart: bool, room: f32) -> (Vec<String>, f32) {
     let wide = |s: &str, size| pen.wide(&format!("{s} ·"), (size, 400, WHITE));
-    let widest = parts.iter().map(|p| wide(p, 13.0)).fold(room, f32::max);
-    let size = (13.0 * room / widest).max(11.0);
+    let widest = parts.iter().map(|p| wide(p, NOTE)).fold(room, f32::max);
+    let size = (NOTE * room / widest).max(11.0);
     let mut lines: Vec<String> = Vec::new();
     for (n, part) in parts.iter().enumerate() {
         match lines.last_mut().filter(|_| !(apart && n + 1 == parts.len())) {
@@ -1781,6 +1913,61 @@ fn draw_curve(pen: &mut Pen, curve: &[(f64, f64)], end: f64, r: Rect, swings: &[
 mod tests {
     use super::*;
     use crate::view::tests::{Flat, fixture, play};
+
+    #[test]
+    fn graphite_and_fog_match_on_wide_and_compact_battle_summaries() {
+        let mut loading = fixture();
+        loading.win.margin = None;
+        loading.allies.players[0].pending.push("stats".into());
+        let waiting = Model::default();
+        let loading = Model { battle: Some(loading), ..Default::default() };
+        let mut m = Model { battle: Some(fixture()), ..Default::default() };
+        for dark_style in [DarkStyle::Graphite, DarkStyle::Fog] {
+            for width in [480.0, 1060.0] {
+                let prefs = Prefs { dark: true, dark_style, ..Default::default() };
+                let v = View { tab: Tab::Roster, size: (width, PAGE_H), prefs, ..Default::default() };
+                let check = |model: &Model, expected| {
+                    let page = super::super::page(model, &Lists::default(), &v, &Flat);
+                    assert!(page.scene.items.iter().any(|i| i.id.0 == "side-ground" &&
+                        matches!(i.kind, Kind::Fill { color, .. } if color == Color::hex(expected, 1.0))),
+                        "{dark_style:?} at {width}, expected {expected:#x}");
+                };
+                check(&waiting, 0x303030);
+                check(&loading, 0x303030);
+                for (mode, chance, bg) in [
+                    ("pvp", 0.63, 0x0c492a), ("pvp", 0.37, 0x7a1b26), ("pvp", 0.50, 0x303030),
+                    ("pve", 0.63, 0x303030), ("cooperative", 0.37, 0x303030),
+                ] {
+                    let battle = m.battle.as_mut().unwrap();
+                    battle.mode = mode.into();
+                    battle.win.margin = Some(chance);
+                    check(&m, bg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vivid_summary_blends_selected_endpoints_without_recolouring_the_mini() {
+        let m = Model { battle: Some(fixture()), ..Default::default() };
+        let mut v = View { size: MINI, ..Default::default() };
+        let original = mini(&m, &v, &Flat);
+        for style in [DarkStyle::Graphite, DarkStyle::Fog] {
+            v.prefs.dark_style = style;
+            v.prefs.dark = false;
+            assert_eq!(SummaryColors::new(Side::Enemy, Fx::default(), &v.prefs).ground, THEM);
+            v.prefs.dark = true;
+            assert_eq!(original.scene, mini(&m, &v, &Flat).scene);
+            let at = |side| SummaryColors::new(Side::Enemy, Fx { side, side_from: 0x11603f, ..Default::default() }, &v.prefs);
+            let (start, end) = (at(0.0), at(anim::SIDE_COLOR_D));
+            assert_eq!((start.ground, start.accent), dark::battle(Side::Ally, style));
+            assert_eq!((end.ground, end.accent), dark::battle(Side::Enemy, style));
+            let half = anim::SIDE_COLOR_D * 0.5;
+            let t = anim::ease_at(&anim::SIDE_COLOR, half, anim::SIDE_COLOR_D);
+            assert_eq!(at(half).ground, blend(start.ground, end.ground, t));
+            assert_eq!(at(half).accent, blend(start.accent, end.accent, t));
+        }
+    }
 
     fn swing(to: f64, p0: f64, p1: f64) -> Swing {
         Swing { to, p0, p1, causes: vec![Cause { kind: "zone".into(), account: None, ally: None, zone: Some(0), owner: None, hp: None, seen: None }], score: vec![] }
@@ -1926,7 +2113,9 @@ mod tests {
 
     #[test]
     fn wr_l2_mini_mates_show_d19_estimate_when_not_exact() {
+        use crate::view::tests::written;
         use radar_core::live::divisions as div;
+        let has = |t: &[String], what: &str| t.iter().any(|t| t == what);
 
         let mut m = Model { battle: Some(fixture()), ..Default::default() };
         play(&mut m);
@@ -1954,33 +2143,33 @@ mod tests {
 
         // Zh: !exact mate uses D19 ≈4.2w without red observed-damage pill; exact mate keeps 8.1w
         let p_zh = mini(&m, &view_for(Lang::Zh), &Flat);
-        let t_zh = page_texts(&p_zh);
-        assert!(t_zh.contains(&"≈4.2w") && !t_zh.contains(&"0.5w+"), "non-exact mate must show D19 estimate: {t_zh:?}");
-        assert!(t_zh.contains(&"8.1w") && !t_zh.contains(&"≈9.9w"), "exact mate must stay unchanged: {t_zh:?}");
-        let red_pill = p_zh.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, rect, .. } if color == Color::hex(BANDS[0], 1.0) && rect.w == 62.0));
+        let t_zh = written(&p_zh);
+        assert!(has(&t_zh, "≈4.2w") && !has(&t_zh, "≈0.5w"), "non-exact mate must show D19 estimate: {t_zh:?}");
+        assert!(has(&t_zh, "8.1w") && !has(&t_zh, "≈9.9w"), "exact mate must stay unchanged: {t_zh:?}");
+        let red_pill = p_zh.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, rect, .. } if color == Color::hex(0xcf3030, 1.0) && rect.w == 62.0));
         assert!(!red_pill, "D19 estimate must not wear observed-damage band pill");
 
         // En and Ja: use ≈42k (no Chinese w), exact mate keeps 81k
         for lang in [Lang::En, Lang::Ja] {
             let p_l = mini(&m, &view_for(lang), &Flat);
-            let t_l = page_texts(&p_l);
-            assert!(t_l.contains(&"≈42k") && !t_l.contains(&"≈4.2w") && !t_l.contains(&"5k+"), "{lang:?}: {t_l:?}");
-            assert!(t_l.contains(&"81k") && !t_l.contains(&"≈99k"), "{lang:?}: {t_l:?}");
+            let t_l = written(&p_l);
+            assert!(has(&t_l, "≈42k") && !has(&t_l, "≈4.2w") && !has(&t_l, "≈5k"), "{lang:?}: {t_l:?}");
+            assert!(has(&t_l, "81k") && !has(&t_l, "≈99k"), "{lang:?}: {t_l:?}");
         }
 
         // Sunk !exact mate keeps SUNK pill with D19 estimate text
         m.did[0].sunk = Some(240.0);
         let p_sunk = mini(&m, &view_for(Lang::Zh), &Flat);
-        let t_sunk = page_texts(&p_sunk);
-        assert!(t_sunk.contains(&"≈4.2w") && !t_sunk.contains(&"0.5w+"), "sunk !exact mate must show D19 estimate: {t_sunk:?}");
+        let t_sunk = written(&p_sunk);
+        assert!(has(&t_sunk, "≈4.2w") && !has(&t_sunk, "≈0.5w"), "sunk !exact mate must show D19 estimate: {t_sunk:?}");
         assert!(p_sunk.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, rect, .. } if color == roster::SUNK && rect.w == 62.0)));
 
         // Stopping D19 falls back immediately to observed damage
         m.did[0].sunk = None;
         m.joint.as_mut().unwrap().d19_stop = Some("boundary".into());
         let p_stop = mini(&m, &view_for(Lang::Zh), &Flat);
-        let t_stop = page_texts(&p_stop);
-        assert!(t_stop.contains(&"0.5w+") && !t_stop.contains(&"≈4.2w"), "stopped D19 must fall back to observed damage: {t_stop:?}");
+        let t_stop = written(&p_stop);
+        assert!(has(&t_stop, "≈0.5w") && !has(&t_stop, "≈4.2w"), "stopped D19 must fall back to observed damage: {t_stop:?}");
 
         crate::lang::set(Lang::Zh);
     }

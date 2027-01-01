@@ -3,6 +3,12 @@ use crate::wire::Wire;
 
 pub const LIB_ID: &str = env!("RADAR_MODEL_LIB_ID");
 
+pub const XP_LIB_ID: &str = "public-stub";
+
+pub fn settled_xp(_: &[u64]) -> Option<[u64; 266]> {
+    None
+}
+
 pub fn is_stub() -> bool {
     true
 }

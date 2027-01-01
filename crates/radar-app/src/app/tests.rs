@@ -95,8 +95,7 @@ fn the_friends_mod_goes_to_the_install_found_as_well_as_one_picked() {
     r.games = vec![Found { path: game.clone(), source: Source::GameCenter, played: None }];
     assert_eq!((r.saved.game.as_ref(), r.in_use()), (None, Some(0)));
     r.word_games();
-    r.go(Tab::Settings);
-    r.settle();
+    r.shelf(view::Topic::Display);
     // ticked: the window shared with 小本本 asks first (user, 2026-12-17: "换成共用确认窗"); 取消 leaves it all off
     use crate::view::Ask;
     use radar_core::streamer::Link;
@@ -353,8 +352,7 @@ fn a_click_on_another_install_is_kept_and_followed() {
         Found { path: r"D:\steam".into(), source: Source::Steam, played: ago(400) },
     ];
     r.word_games();
-    r.go(Tab::Settings);
-    r.settle();
+    r.shelf(view::Topic::Game);
     assert!(r.want_recent.load(Ordering::Relaxed));
     assert_eq!((r.in_use(), r.game_rows[0].note.as_str(), r.game_rows[1].note.as_str()), (Some(0), "WG 游戏中心 · 最近一局：今天 · 自动选的", "Steam · 最近一局：1 年前"));
     r.press(Hit::Game(1));
@@ -363,15 +361,19 @@ fn a_click_on_another_install_is_kept_and_followed() {
     assert!(!r.game_rows.iter().any(|g| g.note.contains("自动")));
     r.saved.game = Some(r"D:\gone".into()); // uninstalled since: the one played last again
     assert_eq!(r.in_use(), Some(0));
-    // the same page: a map's name the way the China server has it, and kept
+    r.shelf(view::Topic::Display);
+    // a map's name the way the China server has it, and kept
     r.press(Hit::Maps(crate::battle::Maps::China));
     assert_eq!((r.view.prefs.maps, r.saved.prefs.maps), (crate::battle::Maps::China, crate::battle::Maps::China));
     // and the win model: both on until unticked, kept like the rest
     assert_eq!((r.view.prefs.model, r.view.prefs.personal), (Mode::Full, true));
+    r.shelf(view::Topic::Model);
     r.press(Hit::Toggle(Toggle::Full));
     assert_eq!((r.view.prefs.model, r.saved.prefs.model, r.view.prefs.personal), (Mode::NoApi, Mode::NoApi, true));
     r.press(Hit::Toggle(Toggle::Personal));
     assert_eq!((r.saved.prefs.model, r.saved.prefs.personal), (Mode::NoApi, false));
+    assert!(r.at(Hit::Toggle(Toggle::PersonalOperator)).is_none(), "not without 个人修正");
+    r.press(Hit::Toggle(Toggle::Personal));
     // 共享个人修正 is off until ticked, and kept
     assert!(!r.view.prefs.personal_operator);
     r.press(Hit::Toggle(Toggle::PersonalOperator));
@@ -409,8 +411,7 @@ fn a_folder_picked_by_hand_is_listed_and_followed() {
     let refused = (r.game_pick.clone(), r.saved.game.clone());
     r.take_game(cn.clone());
     let picked = r.in_use().map(|i| (r.games[i].source, r.game_rows[i].note.clone()));
-    r.go(Tab::Settings);
-    r.settle();
+    r.shelf(view::Topic::Game);
     std::fs::remove_dir_all(&root).unwrap();
     assert!(refused.0.contains("WorldOfWarships.exe") && refused.1.is_none(), "{refused:?}");
     assert_eq!((r.game_pick.as_str(), r.saved.game.as_deref()), ("", Some(cn.as_path())));
@@ -422,14 +423,7 @@ fn a_folder_picked_by_hand_is_listed_and_followed() {
 fn a_replay_opens_at_its_start_and_goes_wherever_it_is_dragged_or_sent() {
     let mut r = radar(1600.0);
     r.view.why = Some(view::WhyTab::Origin);
-    r.go(Tab::Settings);
-    r.settle();
-    // Replay is the last row. Scroll to the actual end, independent of the row count.
-    if let Some(pane) = r.bars.get()[0] {
-        r.view.pane.fit(pane.area.h, pane.content);
-        r.view.pane.jump(pane.content);
-        r.frame();
-    }
+    r.shelf(view::Topic::Lab);
     assert!(r.at(Hit::Replay).is_some());
     r.show_replay(just_opened());
     r.settle();
@@ -458,6 +452,133 @@ fn a_replay_opens_at_its_start_and_goes_wherever_it_is_dragged_or_sent() {
     // back to 设置, and the replay is gone
     r.press(Hit::Back);
     assert_eq!((r.view.tab, r.playback.is_none(), r.lists().playback.is_none()), (Tab::Settings, true, true));
+    assert_eq!(r.view.topic, Some(view::Topic::Lab), "where it was opened from");
+    // left for another page, 设置 starts on 快捷设置 again
+    r.go(Tab::Focus);
+    r.go(Tab::Settings);
+    assert_eq!(r.view.topic, None);
+}
+
+#[test]
+fn a_post_battle_turn_opens_fifteen_seconds_early_and_returns_to_the_same_row() {
+    use crate::battle::Outcome;
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut p = just_opened();
+    let id = p.battle.id().unwrap();
+    let key = Id::of(&id);
+    p.swings[1].to = 410.0;
+    r.view.size = (1060.0, 520.0);
+    r.history = Some(vec![Past { id: id.clone(), battle: p.battle.clone(), result: Some(Outcome::Win),
+        duration: Some(p.end), account: None, replay_id: None, recovery: None }]);
+    r.go(Tab::History);
+    r.open(key);
+    let m = &mut r.opened.as_mut().unwrap().1;
+    m.review = Some(crate::view::tests::podium());
+    // The display is ordered by time. Neither its index nor the replay's original index is the target.
+    m.swings = p.swings.iter().rev().cloned().collect();
+    r.settle();
+    let bar = r.bars.get()[0].unwrap();
+    r.view.pane.fit(bar.area.h, bar.content);
+    r.view.pane.jump(bar.content);
+    r.settle();
+    let scroll = r.view.pane.offset();
+    assert!(scroll > 0.);
+    let hit = Hit::ReplayTurn(key, 410);
+    let rect = r.at(hit).unwrap();
+    assert!(rect.w > 600.);
+    r.pointer(Pointer::Move, rect.right() - 18., rect.y + 19.);
+    r.frame();
+    assert!(r.hand());
+    r.press(hit);
+    assert_eq!(r.replay_target.as_ref().unwrap().turn, Some(410));
+    r.click(Hit::ReplayTurn(key, 200));
+    tell.send(News::Replaying(47)).unwrap();
+    r.woken();
+    r.settle();
+    assert!(r.at(hit).is_none());
+    assert_eq!(r.replay_target.as_ref().unwrap().turn, Some(410));
+    p.no_replay = true;
+    tell.send(News::Replay(Ok((p, String::new())))).unwrap();
+    r.woken();
+    r.settle();
+    let playback = r.playback.as_ref().unwrap();
+    assert_eq!((playback.at, playback.preview_turn, playback.no_replay), (395., Some(410), true));
+    assert_eq!(r.view.replay_from, view::ReplayFrom::Detail);
+    assert!(r.model().frame.as_ref().unwrap().sec.unwrap() <= 395.);
+    assert!(r.scene().items.iter().any(|it| matches!(&it.kind, kit::scene::Kind::Text { text, .. } if text == "6:35")));
+    assert!(r.at(hit).is_none());
+    r.press(Hit::Node(1));
+    let playback = r.playback.as_ref().unwrap();
+    assert_eq!((playback.at, playback.preview_turn), (410., None));
+    r.press(Hit::Back);
+    assert_eq!((r.opened.as_ref().unwrap().0.as_str(), r.view.pane.offset()), (id.as_str(), scroll));
+    assert!(r.at(hit).is_some());
+    r.press(Hit::Back);
+    assert_eq!(r.view.tab, Tab::History);
+}
+
+#[test]
+fn turn_lead_in_stays_in_the_available_log_and_never_leaks_to_another_open() {
+    for (to, at) in [(7_u32, 0.), (15, 0.), (16, 1.), (410, 395.), (700, 576.)] {
+        let (tell, news) = channel();
+        let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+        let p = just_opened();
+        let id = Id::of(&p.battle.id().unwrap());
+        r.view.size = (840., 1200.);
+        r.live = Model { battle: Some(p.battle.clone()), ended: true, swings: p.swings.clone(), ..Default::default() };
+        r.live.swings[0].to = f64::from(to) + 0.75;
+        r.go(Tab::Focus);
+        r.settle();
+        let hit = Hit::ReplayTurn(id, to);
+        r.press(hit);
+        // A recomputed replay may have a different set of nodes.
+        tell.send(News::Replay(Ok((p, String::new())))).unwrap();
+        r.woken();
+        r.settle();
+        assert_eq!(r.playback.as_ref().unwrap().at, at);
+        assert_eq!(r.playback.as_ref().unwrap().preview_turn, Some(to));
+        assert_eq!(r.view.replay_from, view::ReplayFrom::After);
+        r.press(Hit::Back);
+        r.press(Hit::ReplayBattle);
+        tell.send(News::Replay(Ok((just_opened(), String::new())))).unwrap();
+        r.woken();
+        let full = r.playback.as_ref().unwrap();
+        assert_eq!((full.at, full.preview_turn), (0., None));
+    }
+}
+
+#[test]
+fn a_turn_request_is_scoped_to_the_finished_battle_including_failures() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let p = just_opened();
+    let id = Id::of(&p.battle.id().unwrap());
+    let hit = Hit::ReplayTurn(id, 400);
+    r.view.size = (840., 1200.);
+    r.live = Model { battle: Some(p.battle.clone()), ended: true, swings: p.swings.clone(), ..Default::default() };
+    r.go(Tab::Focus);
+    r.settle();
+    r.click(Hit::ReplayTurn(Id::of("20260101_010000"), 400));
+    r.click(Hit::ReplayTurn(id, 410));
+    assert!(r.replay_target.is_none());
+    r.press(hit);
+    tell.send(News::Replay(Err("no log".into()))).unwrap();
+    r.woken();
+    r.settle();
+    assert!(r.replay_target.is_none() && r.playback.is_none());
+    assert_eq!(r.lists().battle_replay_err, "no log");
+    r.press(hit);
+    assert!(r.lists().battle_replay_err.is_empty());
+    r.live.battle.as_mut().unwrap().date_time = "12.12.2026 09:24:35".into();
+    tell.send(News::Replay(Ok((p, "ready".into())))).unwrap();
+    r.woken();
+    assert!(r.replay_target.is_none() && r.playback.is_none() && r.replay_return.is_none());
+    assert!(!r.replaying.load(Ordering::Acquire));
+    r.click(Hit::ReplayBattle);
+    tell.send(News::Replay(Ok((just_opened(), String::new())))).unwrap();
+    r.woken();
+    assert_eq!(r.playback.as_ref().unwrap().at, 0.);
 }
 
 /// 录像回放 of a finished battle: ← goes back to it as it was, and from there to the list. What comes for it meanwhile
@@ -484,7 +605,7 @@ fn a_replay_opened_from_a_battle_goes_back_to_it_as_it_was() {
     r.go(Tab::Focus);
     r.settle();
     r.press(Hit::ReplayBattle);
-    assert_eq!(r.replay_target.as_ref(), Some(&id));
+    assert_eq!(r.replay_target.as_ref().map(|target| &target.id), Some(&id));
     r.go(Tab::Roster);
     r.view.size.1 = 440.0;
     r.settle();
@@ -641,6 +762,12 @@ impl Radar {
     fn at(&self, hit: Hit) -> Option<Rect> {
         self.hits.borrow().iter().find(|h| h.1 == hit).map(|h| h.0)
     }
+    /// To a category of 设置, as by a click on it.
+    fn shelf(&mut self, topic: view::Topic) {
+        self.go(Tab::Settings);
+        self.settle();
+        self.press(Hit::Topic(Some(topic)));
+    }
     fn press(&mut self, hit: Hit) {
         let r = self.at(hit).unwrap_or_else(|| panic!("{hit:?} is not on the page"));
         let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
@@ -655,6 +782,229 @@ impl Radar {
             kit::scene::Kind::Fill { rect, color, .. } if color == mark && rect.h == 40.0 => Some(rect),
             _ => None,
         }).unwrap()
+    }
+}
+
+#[test]
+fn period_picker_validates_input_and_rejects_late_or_failed_responses() {
+    let (tx, rx) = channel();
+    let mut r = radar(720.);
+    r.news = rx;
+    r.settle();
+    let week = r.selection.get();
+    r.press(Hit::PeriodToggle);
+    let seq = r.period_seq;
+    for text in ["", "0", "-1", "1.5", "366", "3650", "not a number"] {
+        tx.send(News::PeriodText(seq, text.into())).unwrap();
+        r.woken();
+        r.settle();
+        assert!(r.view.stats.invalid_days && r.view.stats.period_open);
+        assert_eq!(r.selection.get(), week);
+    }
+    tx.send(News::PeriodText(seq, " 21 ".into())).unwrap();
+    r.woken();
+    r.settle();
+    let first = r.selection.get();
+    assert_eq!((first.days, r.view.pending_days), (21, Some(21)));
+    assert_eq!(r.recent.as_ref().unwrap().answer.window_days(), 7);
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(30));
+    r.press(Hit::PeriodToggle);
+    tx.send(News::PeriodText(r.period_seq, "21".into())).unwrap();
+    r.woken();
+    r.settle();
+    let last = r.selection.get();
+    assert_ne!(first, last);
+    tx.send(News::Recent(first, None)).unwrap();
+    tx.send(News::Recent(week, Some(answer().answer))).unwrap();
+    r.woken();
+    assert_eq!(r.view.pending_days, Some(21));
+    assert!(!r.recent.as_ref().unwrap().down);
+    tx.send(News::Recent(last, None)).unwrap();
+    r.woken();
+    r.settle();
+    assert_eq!((r.requested_days(), r.view.pending_days), (7, None));
+    assert!(r.recent.as_ref().unwrap().down);
+    r.press(Hit::PeriodToggle);
+    assert!(r.key_down(0x1B, 0));
+    tx.send(News::PeriodText(seq, "90".into())).unwrap();
+    r.woken();
+    assert!(!r.view.stats.period_open);
+    assert_eq!(r.requested_days(), 7);
+}
+
+#[test]
+fn selected_window_empty_today_can_return_to_the_week_without_displaying_weekly_totals() {
+    let (tx, rx) = channel();
+    let mut r = radar(700.);
+    r.news = rx;
+    r.settle();
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(1));
+    let mut empty = answer().answer;
+    empty.stats_days = Some(1);
+    for summary in std::iter::once(&mut empty.summary).chain(empty.summaries.values_mut()) {
+        summary.periods.insert("selected".into(), None);
+        summary.days.clear();
+        assert!(summary.window().is_none());
+    }
+    tx.send(News::Recent(r.selection.get(), Some(empty))).unwrap();
+    r.woken();
+    r.settle();
+    assert!(r.at(Hit::Day(None)).is_none());
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(7));
+    tx.send(News::Recent(r.selection.get(), Some(answer().answer))).unwrap();
+    r.woken();
+    r.settle();
+    assert!(r.at(Hit::Day(None)).is_some());
+    assert_eq!(r.active_summary().unwrap().window().unwrap().total.battles, 67);
+}
+
+#[test]
+fn period_pages_keep_totals_and_overflow_dates_reachable() {
+    let (tx, rx) = channel();
+    let mut r = radar(920.);
+    r.news = rx;
+    r.settle();
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(14));
+    let mut longer = answer().answer;
+    longer.stats_days = Some(14);
+    let s = &mut longer.summary;
+    let card = s.days.values().next().unwrap().clone();
+    for day in 1..=9 { s.days.insert(format!("2026-12-{day:02}"), card.clone()); }
+    let mut total = s.periods["7d"].clone().unwrap();
+    total.total.battles = 101;
+    s.periods.insert("selected".into(), Some(total));
+    tx.send(News::Recent(r.selection.get(), Some(longer))).unwrap();
+    r.woken();
+    r.settle();
+    let first = Day::of("2026-12-01");
+    assert_eq!(r.active_summary().unwrap().window().unwrap().total.battles, 101);
+    r.press(Hit::DayPage(1));
+    r.press(Hit::Day(Some(first)));
+    assert_eq!(r.view.stats.shown, Some(first));
+    r.press(Hit::DayPage(0));
+    assert_eq!((r.view.stats.shown, r.view.stats.day_page), (None, 0));
+    // The curve can select a date outside the current page.
+    r.click(Hit::Day(Some(first)));
+    r.settle();
+    assert_eq!((r.view.stats.shown, r.view.stats.day_page), (Some(first), 1));
+    assert_eq!(r.marker().y, r.at(Hit::Day(Some(first))).unwrap().y);
+}
+
+#[test]
+fn sparse_long_period_keeps_history_day_access_and_returns_to_the_summary() {
+    let (tx, rx) = channel();
+    let mut r = radar(720.);
+    r.news = rx;
+    r.view.size = (1060., 720.);
+    r.settle();
+    let deliver = |r: &mut Radar, days| {
+        let mut a = answer().answer;
+        if days != 7 {
+            a.stats_days = Some(days);
+            let period = a.summary.periods["7d"].clone();
+            a.summary.periods.insert("selected".into(), period);
+        }
+        assert_eq!(r.selection.get().days, days);
+        tx.send(News::Recent(r.selection.get(), Some(a))).unwrap();
+        r.woken();
+        r.settle();
+    };
+    let day_hits = |r: &Radar| r.hits.borrow().iter().filter(|(_, h)| matches!(h, Hit::Day(Some(_)) | Hit::DayPage(_))).count();
+    // Both windows contain only two active days. The requested range decides the layout.
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(14));
+    deliver(&mut r, 14);
+    let daily = day_hits(&r);
+    assert!(daily >= 2);
+    r.press(Hit::PeriodToggle);
+    tx.send(News::PeriodText(r.period_seq, "15".into())).unwrap();
+    r.woken();
+    r.settle();
+    assert_eq!((r.view.pending_days, day_hits(&r)), (Some(15), daily));
+    deliver(&mut r, 15);
+    assert_eq!(day_hits(&r), 0);
+
+    r.go(Tab::History);
+    r.settle();
+    let day = Day::of("2026-12-11");
+    r.press(Hit::DayLink(day));
+    assert_eq!((r.view.tab, r.view.stats.shown, day_hits(&r)), (Tab::Stats, Some(day), 1));
+    assert_eq!(r.marker().y, r.at(Hit::Day(Some(day))).unwrap().y);
+    r.press(Hit::Day(None));
+    assert_eq!((r.view.stats.shown, r.requested_days(), day_hits(&r)), (None, 15, 0));
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(7));
+    deliver(&mut r, 7);
+    assert_eq!(day_hits(&r), daily);
+}
+
+#[test]
+fn ship_history_waits_for_the_selected_period_but_includes_older_matches() {
+    let (tx, rx) = channel();
+    let mut r = radar(720.);
+    r.view.size.0 = 1060.;
+    r.news = rx;
+    r.settle();
+    let ship = Id::of("3552524080");
+    r.press(Hit::PeriodToggle);
+    r.press(Hit::PeriodDays(30));
+    assert_eq!(r.view.pending_days, Some(30));
+    r.click(Hit::ShipHistory(ship));
+    assert_eq!(r.view.tab, Tab::Stats);
+
+    let mut got = answer();
+    got.answer.stats_days = Some(30);
+    let period = got.answer.summary.periods["7d"].clone();
+    got.answer.summary.periods.insert("selected".into(), period);
+    got.answer.battles.clear();
+    for (id, day, key) in [
+        ("20241101_120000", "2024-11-01", ship.as_str()),
+        ("20261212_120000", "2026-12-12", "4276041424"),
+    ] {
+        got.answer.battles.insert(id.into(), recent::Brief {
+            id: id.into(), ship: key.into(), day: day.into(), t: "12:00".into(), div: 3,
+            mode: "pvp".into(), margin: Some(0.53), win: 1, damage: 20000., ..Default::default()
+        });
+    }
+    r.history = Some(logged(&got));
+    tx.send(News::Recent(r.selection.get(), Some(got.answer))).unwrap();
+    r.woken();
+    r.settle();
+    if let Some(pane) = r.bars.get()[0] {
+        r.view.pane.fit(pane.area.h, pane.content);
+        r.view.pane.jump(pane.content);
+        r.settle();
+    }
+    r.press(Hit::ShipHistory(ship));
+    r.press(Hit::ShipDivision(Some(3)));
+    assert_eq!(r.view.tab, Tab::History);
+    assert_eq!(r.requested_days(), 30);
+    assert!(r.at(Hit::Open(Id::of("20241101_120000"))).is_some());
+    assert!(r.at(Hit::Open(Id::of("20261212_120000"))).is_none());
+}
+
+#[test]
+fn period_picker_and_paging_work_at_the_minimum_size() {
+    for (lang, _) in Lang::ALL {
+        let mut r = radar(400.);
+        r.view.size = (480., 400.);
+        r.view.prefs.lang = lang;
+        r.settle();
+        r.press(Hit::PeriodToggle);
+        let custom = r.at(Hit::PeriodCustom).unwrap();
+        assert!(custom.h >= 27.5);
+        for days in [1, 7, 14, 30, 90] {
+            let hit = Hit::PeriodDays(days);
+            let b = r.at(hit).unwrap();
+            assert_eq!(r.hit(b.x + b.w / 2., b.y + b.h / 2.), Some(hit));
+            assert!(b.right() <= 480. && b.x >= 0. && b.h >= 27.5);
+        }
+        r.press(Hit::PeriodDays(90));
+        assert_eq!(r.requested_days(), 90);
     }
 }
 
@@ -694,7 +1044,7 @@ fn a_bar_shows_its_battle_under_the_chart_and_the_page_stays() {
 fn coming_back_from_a_battle_restores_every_scroll() {
     let mut r = radar(600.0);
     r.press(Hit::Day(Some(Day::of(r.recent.as_ref().unwrap().answer.summary.days.keys().last().unwrap()))));
-    r.view.pane.jump(330.0);
+    r.view.pane.jump(430.0);
     r.view.stats.rows.jump(72.0);
     r.settle();
     let id = r.hits.borrow().iter().find_map(|h| match h.1 {
@@ -706,7 +1056,7 @@ fn coming_back_from_a_battle_restores_every_scroll() {
     assert_eq!(r.view.pane.offset(), 0.0);
     r.press(Hit::Back);
     assert!(r.opened.is_none() && r.view.tab == Tab::Stats);
-    assert_eq!((r.view.pane.offset(), r.view.stats.rows.offset(), r.view.stats.flash), (330.0, 72.0, Some(id)));
+    assert_eq!((r.view.pane.offset(), r.view.stats.rows.offset(), r.view.stats.flash), (430.0, 72.0, Some(id)));
 }
 
 #[test]
@@ -772,8 +1122,7 @@ fn the_backup_rows_word_what_the_server_said() {
     assert_eq!(backup_note(false, None), "没导出成：后台没有回应");
     // what the thread brings back lands on its row; a click in the tests opens no dialog and asks nothing
     let mut r = radar(1000.0);
-    r.go(Tab::Settings);
-    r.settle();
+    r.shelf(view::Topic::Replays);
     r.press(Hit::ImportData);
     assert!(!r.backing.load(Ordering::Acquire) && r.backup[1].is_empty());
     r.backup[1] = "导入了 37 局".into();
@@ -789,8 +1138,7 @@ fn the_log_row_says_how_the_export_went() {
     assert_eq!(log_note(&Err(Error::from(ErrorKind::AlreadyExists))), "没导出成：已有同名文件，换个名字");
     assert_eq!(log_note(&Err(Error::from(ErrorKind::PermissionDenied))), "没导出成：写不进去，换个文件夹");
     let mut r = radar(1500.0);
-    r.go(Tab::Settings);
-    r.settle();
+    r.shelf(view::Topic::Update);
     r.press(Hit::ExportLog);
     assert!(!r.backing.load(Ordering::Acquire) && r.log_note.is_empty());
     r.log_note = "已导出".into();
@@ -851,6 +1199,7 @@ fn a_newer_release_asks_once_and_never_over_a_battle() {
     r.press(Hit::Tab(Tab::Settings));
     // 自动更新 is on until unticked, and kept
     assert!(r.saved.prefs.update);
+    r.press(Hit::Topic(Some(view::Topic::Update)));
     r.press(Hit::Toggle(Toggle::Update));
     assert!(!r.saved.prefs.update && !r.view.prefs.update);
 }
@@ -1169,6 +1518,55 @@ fn ship_same_div_preserves_the_roster_until_details_arrive() {
     r.live.battle.as_mut().unwrap().enemies.players[0].status = "hidden".into();
     r.sevens_in();
     assert_eq!(wins(&r), None);
+}
+
+/// 本船单排 / 双排 / 三排 of a battle of the past are looked up when a row is opened (user, 2026-12-30: "怎么这三列没有的");
+/// 近7天 are not. A battle that starts meanwhile leaves no spinner, and a playback keeps them wherever it is dragged.
+#[test]
+fn ship_modes_are_asked_for_in_a_battle_of_the_past_and_in_a_playback() {
+    use crate::battle::{ShipModeCombat, ShipModes};
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let b = crate::view::tests::fixture();
+    let id = b.id().unwrap();
+    let who = &b.enemies.players[0];
+    let key = (who.account_id.clone().unwrap(), who.ship.id.clone());
+    r.history = Some(vec![Past { replay_id: None, recovery: None, id: id.clone(), battle: b.clone(), result: None, duration: None, account: None }]);
+    let first = |r: &Radar| r.opened.as_ref().unwrap().1.battle.as_ref().unwrap().enemies.players[0].clone();
+    let wins = |r: &Radar| first(r).ship_modes.map(|m| m.solo.wins);
+    let modes = |wins| ShipModes { solo: ShipModeCombat { battles: 24., wins, damage: 0. }, ..Default::default() };
+
+    r.open(Id::of(&id));
+    r.click(Hit::Player(true, 0));
+    assert!(r.asking_modes.contains(&key) && first(&r).waits("ship_modes"));
+    assert!(r.asking.is_empty(), "a battle of the past asks for no 近7天");
+    tell.send(News::Seven(r.lineup_generation, key.0.clone(), None, Some(key.1.clone()), Some(modes(12.)))).unwrap();
+    r.woken();
+    assert_eq!((wins(&r), first(&r).waits("ship_modes")), (Some(12.), false));
+    // opened again: from what is known
+    r.open(Id::of(&id));
+    r.click(Hit::Player(true, 0));
+    assert_eq!((wins(&r), r.asking_modes.is_empty()), (Some(12.), true));
+
+    // a battle starts while he is being looked up: that answer is not waited for
+    r.ship_modes.clear();
+    r.open(Id::of(&id));
+    r.click(Hit::Player(true, 0));
+    assert!(first(&r).waits("ship_modes"));
+    tell.send(News::Battle(r.live_starts(), b.clone(), Vec::new())).unwrap();
+    r.woken();
+    assert!(r.opened.is_some() && !first(&r).waits("ship_modes"));
+
+    let playback = just_opened();
+    let who = &playback.battle.enemies.players[0];
+    let key = (who.account_id.clone().unwrap(), who.ship.id.clone());
+    r.show_replay(playback);
+    r.click(Hit::Player(true, 0));
+    assert!(r.asking_modes.contains(&key));
+    r.asking_modes.clear();
+    r.ship_modes.insert(key, modes(13.));
+    r.seek(300.0);
+    assert_eq!((wins(&r), first(&r).waits("ship_modes")), (Some(13.), false));
 }
 
 /// 近7天 is asked for when a live row is opened, once a battle, and the answer outlives the server's next lineups.
@@ -1550,6 +1948,7 @@ fn an_account_is_counted_once_and_only_with_the_switch_on() {
     r.view.size = (840.0, 1600.0);
     r.frame();
     r.press(Hit::Tab(Tab::Settings));
+    r.press(Hit::Topic(Some(view::Topic::Share)));
     r.press(Hit::Toggle(Toggle::Stats));
     assert!(!r.view.prefs.stats);
     r.woken();
@@ -1591,15 +1990,15 @@ fn a_new_opacity_is_taken_over_and_kept_by_the_migration() {
     let (tell, news) = channel();
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
     let four = [Some(Band::Target1), Some(Band::Target2), Some(Band::Goal), Some(Band::Alert), None, None, None];
-    let layout = Some(Layout { mini: four, mini_opacity: 25, ..Layout::default() });
-    tell.send(News::Layout { epoch: r.layout_epoch, at: None, layout }).unwrap();
+    let layout = Layout { mini: four, mini_opacity: 25, score: crate::view::Rating::Strength, ..Layout::default() };
+    tell.send(News::Layout { epoch: r.layout_epoch, at: None, layout: Some(layout) }).unwrap();
     r.woken();
     assert_eq!(r.view.prefs.mini_opacity, 25);
     r.saved.ape_default_v1 = false;
     r.migrate_ape_default();
     assert!(r.saved.ape_default_v1);
     r.write_layout();
-    assert_eq!(r.view.prefs.mini_opacity, 25);
+    assert_eq!(r.view.prefs.layout(), layout);
 }
 
 #[test]
@@ -1619,6 +2018,75 @@ fn account_first_is_for_new_installs_only() {
     let old: Layout = serde_json::from_str(r#"{"figs":[],"figs_live":["Hp"]}"#).unwrap();
     assert_eq!(old.figs, [None; 6]);
     assert_eq!(old.figs_live.unwrap()[0], Some(Hp));
+}
+
+/// 综合实力 is the default for who never set the layout; what others see stays (user, 2026-12-31).
+#[test]
+fn an_unset_layout_goes_to_overall_strength_and_a_set_one_stays() {
+    use crate::view::Rating::{self, *};
+    let first = |layout: &str| {
+        let mut r = radar(1060.0);
+        r.saved = serde_json::from_str::<Saved>("{}").unwrap().upgraded();
+        r.view.prefs.set_layout(serde_json::from_str(layout).unwrap());
+        r.migrate_score();
+        assert!(r.saved.score_v1);
+        r
+    };
+    let after = |layout: &str| first(layout).view.prefs.score;
+    let six = r#"["ShipBattles","ShipWin","ShipDamage","Battles","Win","Xp"]"#;
+    // as the program wrote them by itself: a new install of v0.1.19, and an older one
+    assert_eq!(after(r#"{"ape":true,"figs":["Battles","Win","Pr","ShipBattles","ShipWin","ShipDamage"]}"#), Strength);
+    assert_eq!(after(&format!(r#"{{"ape":true,"figs":{six}}}"#)), Strength);
+    // saved from the page, though nothing was changed on it; its own pick; figures picked before there was a page
+    assert_eq!(after(&format!(r#"{{"ape":true,"group":true,"figs":{six}}}"#)), Ship);
+    assert_eq!(after(r#"{"group":true,"score":"account"}"#), Account);
+    assert_eq!(after(r#"{"figs":["Pr","Win"]}"#), Ship);
+    // once: 单船表现 picked after it stays, and a new install has nothing to go over
+    let mut r = first("{}");
+    r.view.prefs.score = Ship;
+    r.migrate_score();
+    assert_eq!(r.view.prefs.score, Ship);
+    assert!(Saved::default().score_v1 && Layout::default().score == Strength);
+    assert_eq!(Rating::default(), Ship, "what a file without the word reads as");
+}
+
+/// 界面设置 glints after the update, on 阵容 only, till it is clicked once; a new install has none of it.
+#[test]
+fn the_layout_button_glints_till_clicked() {
+    use crate::view::figs_glint;
+    assert!(!Radar::bare(0, Box::new(Flat), channel().1, None, Saved::default()).view.figs_new);
+    let old = serde_json::from_str::<Saved>("{}").unwrap().upgraded();
+    let mut r = Radar::bare(0, Box::new(Flat), channel().1, None, old);
+    (r.view.tab, r.view.envelope) = (Tab::Roster, 0.07);
+    assert!(figs_glint(&r.view) > 0.9 && r.next_wake().is_some_and(|s| s < 0.05));
+    let lit = r.scene_key();
+    r.view.envelope = 0.6;
+    assert!(figs_glint(&r.view) == 0.0 && r.next_wake().is_some_and(|s| s > 0.5), "at rest it does not draw");
+    assert!(lit != r.scene_key());
+    r.view.envelope = 0.07;
+    r.view.tab = Tab::Focus;
+    assert!(!r.view.glints());
+    r.view.tab = Tab::Roster;
+    r.click(Hit::Figs);
+    assert!(r.saved.figs_clicked && !r.view.figs_new && figs_glint(&r.view) == 0.0);
+}
+
+#[test]
+fn hardware_acceleration_defaults_on_and_remembers_an_explicit_opt_out() {
+    assert!(Saved::default().prefs.hardware_acceleration);
+    for old in [r#"{}"#, r#"{"prefs":{"dark":true}}"#] {
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        assert!(saved.upgraded().prefs.hardware_acceleration);
+    }
+    let mut r = radar(1060.0);
+    r.click(Hit::Toggle(Toggle::HardwareAcceleration));
+    assert!(!kit::renderer::hardware_acceleration());
+    let text = serde_json::to_string(&r.saved).unwrap();
+    let saved: Saved = serde_json::from_str(&text).unwrap();
+    assert!(!saved.upgraded().prefs.hardware_acceleration);
+    r.click(Hit::Toggle(Toggle::HardwareAcceleration));
+    assert!(r.saved.prefs.hardware_acceleration);
+    assert!(kit::renderer::hardware_acceleration());
 }
 
 #[test]
@@ -1798,6 +2266,86 @@ fn ape_default_migration_runs_once_and_preserves_custom_layout() {
 }
 
 #[test]
+fn ship_row_opens_the_whole_history_and_keeps_the_division_on_back() {
+    let ship = Id::of("3552524080");
+    let mut r = radar(720.);
+    r.view.size.0 = 1060.;
+    let got = r.recent.as_mut().unwrap();
+    // Keep the statistics cards intact. The third match is outside even the week.
+    got.answer.battles.clear();
+    for (id, day, div, key) in [
+        ("20261211_120000", "2026-12-11", 1, ship.as_str()),
+        ("20261210_120000", "2026-12-10", 2, ship.as_str()),
+        ("20261101_120000", "2026-11-01", 3, ship.as_str()),
+        ("20261209_120000", "2026-12-09", 1, "4276041424"),
+    ] {
+        got.answer.battles.insert(id.into(), recent::Brief {
+            id: id.into(), ship: key.into(), day: day.into(), t: "12:00".into(), div,
+            mode: "pvp".into(), margin: Some(0.55), ..Default::default()
+        });
+    }
+    r.history = Some(logged(got));
+    r.refresh_hist_days();
+    r.settle();
+    r.press(Hit::Day(Some(Day::of("2026-12-11"))));
+    let pane = r.bars.get()[0].unwrap();
+    r.view.pane.fit(pane.area.h, pane.content);
+    r.view.pane.jump(pane.content);
+    r.settle();
+    let row = r.at(Hit::ShipHistory(ship)).unwrap();
+    for x in [row.x + 4., row.right() - 4.] {
+        assert_eq!(r.hit(x, row.y + row.h / 2.), Some(Hit::ShipHistory(ship)));
+    }
+    r.press(Hit::ShipHistory(ship));
+    assert_eq!(r.view.tab, Tab::History);
+    assert_eq!(r.view.ship_filter, Some(view::ShipFilter { ship, division: None }));
+    let matches = |r: &Radar| r.hits.borrow().iter().filter_map(|(_, h)| match h {
+        Hit::Open(id) => Some(*id),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let all = ["20261211_120000", "20261210_120000", "20261101_120000"].map(Id::of);
+    assert_eq!(matches(&r), all);
+    for (size, id) in [(1, all[0]), (2, all[1]), (3, all[2])] {
+        r.press(Hit::ShipDivision(Some(size)));
+        assert_eq!(matches(&r), [id]);
+    }
+    r.press(Hit::Open(all[2]));
+    assert_eq!(r.opened.as_ref().unwrap().0, all[2].as_str());
+    r.press(Hit::Back);
+    assert_eq!(r.view.tab, Tab::History);
+    assert_eq!(r.view.ship_filter, Some(view::ShipFilter { ship, division: Some(3) }));
+    assert_eq!(matches(&r), [all[2]]);
+    r.press(Hit::ShipDivision(None));
+    assert_eq!(matches(&r), all);
+    r.press(Hit::ClearShip);
+    assert!(r.view.ship_filter.is_none() && r.at(Hit::ShipDivision(None)).is_none());
+    assert!(r.at(Hit::Open(Id::of("20261209_120000"))).is_some());
+}
+
+#[test]
+fn empty_ship_history_still_allows_clearing_and_switching_mode_or_account() {
+    for exit in [Hit::ClearShip, Hit::Mode(recent::BattleMode::Ranked), Hit::Account] {
+        let mut r = radar(1800.);
+        let a = &mut r.recent.as_mut().unwrap().answer;
+        a.accounts = vec![
+            recent::Account { id: 2_000_000_910, region: "ASIA".into(), name: "alpha".into() },
+            recent::Account { id: 500_000_901, region: "EU".into(), name: "bravo".into() },
+        ];
+        a.account = Some(a.accounts[0].id);
+        for b in a.battles.values_mut() { b.div = 1; }
+        r.refresh_hist_days();
+        r.settle();
+        r.press(Hit::ShipHistory(Id::of("3552524080")));
+        r.press(Hit::ShipDivision(Some(2)));
+        assert!(!r.hits.borrow().iter().any(|(_, h)| matches!(h, Hit::Open(_))));
+        assert!(r.at(Hit::ShipDivision(None)).is_some());
+        r.press(exit);
+        assert!(r.view.ship_filter.is_none(), "{exit:?}");
+        assert!(r.at(Hit::ClearShip).is_none());
+    }
+}
+
+#[test]
 fn clicking_account_switch_cycles_accounts_and_resets_stats_day() {
     let mut r = radar(900.0);
     let got = r.recent.as_mut().unwrap();
@@ -1814,7 +2362,7 @@ fn clicking_account_switch_cycles_accounts_and_resets_stats_day() {
     assert_eq!((said(&r).as_str(), r.account), ("亚服 · gasome", None));
     r.press(Hit::Account);
     assert_eq!(r.account, Some(500_000_901));
-    assert_eq!(r.chosen_account.load(Ordering::Relaxed), 500_000_901);
+    assert_eq!(r.selection.get().account.unwrap_or(0), 500_000_901);
     assert_eq!((r.view.stats.day, r.view.stats.shown), (None, None));
     assert_eq!(said(&r), "亚服 · gasome", "the battles on show are still gasome's: the switch must not name the account just picked");
     r.recent.as_mut().unwrap().answer.account = Some(500_000_901); // its answer is in
@@ -1823,10 +2371,10 @@ fn clicking_account_switch_cycles_accounts_and_resets_stats_day() {
     let restarted = |r: &Radar| Radar::bare(0, Box::new(Flat), channel().1, None, serde_json::from_str(&serde_json::to_string(&r.saved).unwrap()).unwrap()).account;
     assert_eq!(restarted(&r), None);
     r.press(Hit::Account);
-    assert_eq!((r.account, r.chosen_account.load(Ordering::Relaxed)), (Some(ALL), ALL));
+    assert_eq!((r.account, r.selection.get().account.unwrap_or(0)), (Some(ALL), ALL));
     assert_eq!(restarted(&r), Some(ALL));
     r.press(Hit::Account);
-    assert_eq!((r.account, r.chosen_account.load(Ordering::Relaxed)), (None, 0));
+    assert_eq!((r.account, r.selection.get().account.unwrap_or(0)), (None, 0));
     assert_eq!(restarted(&r), None);
 }
 
@@ -1845,7 +2393,7 @@ fn recent_opens_on_the_account_last_played_and_answers_for_another_are_dropped()
     let mut filtered_b = all.clone();
     filtered_b.account = Some(acc_b.id);
     let hear = |r: &mut Radar, answer: &recent::Answer| {
-        tell.send(News::Recent(Some(answer.clone()))).unwrap();
+        tell.send(News::Recent(r.selection.get(), Some(answer.clone()))).unwrap();
         r.woken();
         r.recent.as_ref().map(|g| g.answer.account)
     };
@@ -1860,20 +2408,20 @@ fn recent_opens_on_the_account_last_played_and_answers_for_another_are_dropped()
     assert_eq!(hear(&mut r, &played_b), Some(Some(acc_b.id)));
 
     r.account = Some(ALL);
-    r.chosen_account.store(ALL, Ordering::Relaxed);
+    r.selection.choose(r.account, recent::DEFAULT_DAYS);
     assert_eq!(hear(&mut r, &filtered_a), Some(Some(acc_b.id)), "one account's answer is stale now");
     assert_eq!(hear(&mut r, &all), Some(None));
 
     r.account = Some(acc_b.id);
-    r.chosen_account.store(acc_b.id, Ordering::Relaxed);
+    r.selection.choose(r.account, recent::DEFAULT_DAYS);
     assert_eq!(hear(&mut r, &all), Some(None), "the answer for all accounts is stale now");
     assert_eq!(hear(&mut r, &filtered_b), Some(Some(acc_b.id)));
 
     // An account picked that is gone from the records: back to the one last played, which is what the server answers.
     r.account = Some(9999);
-    r.chosen_account.store(9999, Ordering::Relaxed);
+    r.selection.choose(r.account, recent::DEFAULT_DAYS);
     assert_eq!(hear(&mut r, &filtered_a), Some(Some(acc_a.id)));
-    assert_eq!((r.account, r.chosen_account.load(Ordering::Relaxed)), (None, 0));
+    assert_eq!((r.account, r.selection.get().account.unwrap_or(0)), (None, 0));
 }
 
 #[test]
@@ -1932,7 +2480,7 @@ fn clicking_mode_switch_shares_mode_across_pages_and_falls_back_on_account_switc
     let mut pvp_only = crate::view::tests::answer().answer;
     pvp_only.summaries.clear();
     pvp_only.battles.retain(|_, b| recent::BattleMode::from_key(&b.mode) == Some(recent::BattleMode::Pvp));
-    tell.send(News::Recent(Some(pvp_only))).unwrap();
+    tell.send(News::Recent(r2.selection.get(), Some(pvp_only))).unwrap();
     r2.woken();
     assert_eq!(r2.view.mode, recent::BattleMode::Pvp);
 }
@@ -1950,7 +2498,7 @@ fn review_mt1_6_history_before_recent_does_not_hijack_default_random_mode() {
     r.woken();
     assert_eq!(r.view.mode, recent::BattleMode::Pvp, "News::History before /recent must keep default 随机");
     let full = crate::view::tests::answer().answer;
-    tell.send(News::Recent(Some(full))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(full))).unwrap();
     r.woken();
     assert_eq!(r.view.mode, recent::BattleMode::Pvp, "first /recent with pvp battles must stay on 随机");
 }
@@ -1980,9 +2528,9 @@ fn review_mt1_7_account_click_with_two_account_history_falls_back_mode() {
         Past { replay_id: None, recovery: None, id: "20261212_042900".into(), account: Some(acc_b.id), battle: pb, result: Some(crate::battle::Outcome::Win), duration: Some(600.0) },
     ];
     r.account = Some(acc_a.id);
-    r.chosen_account.store(acc_a.id, Ordering::Relaxed);
+    r.selection.choose(r.account, recent::DEFAULT_DAYS);
     tell.send(News::History(0, Some(hist))).unwrap();
-    tell.send(News::Recent(Some(ans_a))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(ans_a))).unwrap();
     r.woken();
     r.go(Tab::History);
     r.settle();
@@ -1990,7 +2538,7 @@ fn review_mt1_7_account_click_with_two_account_history_falls_back_mode() {
     assert_eq!(r.view.mode, recent::BattleMode::Clan);
     r.press(Hit::Account);
     assert_eq!(r.account, Some(acc_b.id));
-    tell.send(News::Recent(Some(ans_b))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(ans_b))).unwrap();
     r.woken();
     r.settle();
     assert_eq!(r.view.mode, recent::BattleMode::Pvp);
@@ -2008,7 +2556,7 @@ fn review_mt2_3_clicking_fallback_selected_segment_on_stats_is_noop() {
     // Remove clan from 7d summaries so it exists only in History (e.g. older than 7 days)
     ans.summaries.remove("clan");
     let day = Day::of(ans.summary.days.keys().next_back().unwrap());
-    tell.send(News::Recent(Some(ans))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(ans))).unwrap();
     r.woken();
     r.go(Tab::History);
     r.settle();
@@ -2225,6 +2773,33 @@ fn review_notebook_section_beyond_128_cannot_be_opened() {
         "section 128 (未贴标签) could not be unfolded (book_open={:?})",
         r.book_open
     );
+}
+
+/// The sections of an opened player start folded; what is unfolded stays so for the next one opened and over another page.
+#[test]
+fn an_opened_players_sections_stay_as_left() {
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 1500.0);
+    r.live = Model { battle: Some(crate::view::tests::fixture()), ..Default::default() };
+    r.go(Tab::Roster);
+    r.settle();
+    r.press(Hit::Player(true, 0));
+    let next = |r: &Radar| r.at(Hit::Player(true, 1)).unwrap().y;
+    let folded = next(&r);
+    r.press(Hit::Section(2));
+    r.settle();
+    assert!(next(&r) > folded + 40.0 && r.view.sections == 1 << 2);
+    r.press(Hit::Player(true, 1));
+    r.go(Tab::Focus);
+    r.go(Tab::Roster);
+    r.settle();
+    r.press(Hit::Player(true, 0));
+    r.settle();
+    assert!(next(&r) > folded + 40.0, "as it was left");
+    r.press(Hit::Section(2));
+    r.settle();
+    assert_eq!((next(&r), r.view.sections), (folded, 0));
 }
 
 #[test]
@@ -2837,8 +3412,7 @@ fn audit_i01_1_single_install_row_has_hit_and_wakes_stopped_server() {
     let mut r = radar(1600.0);
     r.games = vec![Found { path: r"D:\wgc".into(), source: Source::GameCenter, played: None }];
     r.word_games();
-    r.go(Tab::Settings);
-    r.settle();
+    r.shelf(view::Topic::Game);
     assert!(r.at(Hit::Game(0)).is_some(), "single listed install must expose Hit::Game(0)");
     r.press(Hit::Game(0));
     assert_eq!(r.saved.game.as_deref(), Some(std::path::Path::new(r"D:\wgc")));
@@ -2938,7 +3512,7 @@ fn failed_update_dismiss_stays_failed_without_badge_and_retries_on_check() {
     let (tell, news) = channel();
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
     r.view.size = (840.0, 1600.0);
-    r.view.tab = Tab::Settings;
+    (r.view.tab, r.view.topic) = (Tab::Settings, Some(view::Topic::Update));
     let hear = |r: &mut Radar, msg: News| {
         tell.send(msg).ok().unwrap();
         r.woken();
@@ -3360,16 +3934,16 @@ fn feature14_scale_and_height_persistence() {
 
     r.go(Tab::Settings);
     r.frame();
-    r.press(Hit::UiScale(80));
-    assert!((r.saved.ui_scale - 0.8).abs() < 0.001);
-    assert!((r.view.ui_scale - 0.8).abs() < 0.001);
-    let ops = r.take_ops();
-    assert!(ops.iter().any(|op| matches!(op, Op::Scale(s) if (*s - 0.8).abs() < 0.001)));
+    for (pct, scale) in [(80, 0.8), (90, 0.9), (110, 1.1), (150, 1.5), (200, 2.0), (100, 1.0)] {
+        r.press(Hit::UiScale(pct));
+        assert_eq!((r.saved.ui_scale, r.view.ui_scale), (scale, scale));
+        let ops = r.take_ops();
+        assert!(ops.iter().any(|op| matches!(op, Op::Scale(s) if *s == scale)));
 
-    let json = serde_json::to_string(&r.saved).unwrap();
-    let restored: Saved = serde_json::from_str(&json).unwrap();
-    assert!((restored.ui_scale - 0.8).abs() < 0.001);
-    assert_eq!(restored.height, Some(560.0));
+        let json = serde_json::to_string(&r.saved).unwrap();
+        let restored: Saved = serde_json::from_str(&json).unwrap();
+        assert_eq!((restored.ui_scale, restored.height), (scale, Some(560.0)));
+    }
 }
 
 /// A global hotkey takes its key from every program: a bare letter bound to one could not be typed anywhere, in game chat
@@ -3410,8 +3984,7 @@ fn feature15_hotkey_state_machine_capture_and_conflict() {
 
     // Capture toggle hotkey (slot 0) via Settings UI + key_down
     r.view.size = (1060.0, 1800.0);
-    r.go(Tab::Settings);
-    r.frame();
+    r.shelf(view::Topic::Keys);
     r.press(Hit::HotkeyRecord(0));
     assert_eq!(r.view.capturing_hotkey, Some(0));
     assert!(r.key_down(0x52, 0x0002 | 0x0004)); // Ctrl+Shift+R
@@ -3451,8 +4024,7 @@ fn feature15_hotkey_state_machine_capture_and_conflict() {
 
     // Clear hotkey
     r.view.size = (1060.0, 1800.0);
-    r.go(Tab::Settings);
-    r.frame();
+    r.shelf(view::Topic::Keys);
     r.press(Hit::HotkeyClear(0));
     assert!(r.saved.hotkey_toggle.is_none());
     assert!(r.take_ops().iter().any(|op| matches!(op, Op::UnregisterHotKey(HK_TOGGLE))));
@@ -3554,6 +4126,62 @@ fn nav_theme_switch_shares_the_setting_and_survives_overflow() {
     assert!(!r.view.nav_menu);
     assert!(!r.view.prefs.dark && !r.saved.prefs.dark);
     assert_eq!(r.view.tab, Tab::Settings);
+}
+
+#[test]
+fn dark_style_round_trips_without_changing_the_theme_switch() {
+    use view::DarkStyle;
+    for old in [r#"{"prefs":{"dark":true}}"#, r#"{"prefs":{"dark":true,"dark_style":"Future"}}"#] {
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        assert!(saved.prefs.dark);
+        assert_eq!(saved.prefs.dark_style, DarkStyle::Original);
+    }
+    let mut r = radar(720.0);
+    r.go(Tab::Settings);
+    r.settle();
+    // the row under it stays where it is
+    let below = r.at(Hit::Toggle(Toggle::Yuyuko)).unwrap();
+    r.press(Hit::Toggle(Toggle::Dark));
+    assert_eq!(r.at(Hit::Toggle(Toggle::Yuyuko)), Some(below));
+    for style in [DarkStyle::Graphite, DarkStyle::Fog, DarkStyle::Original] {
+        r.press(Hit::DarkStyle(style));
+        assert!(r.view.prefs.dark && r.saved.prefs.dark);
+        assert_eq!(r.saved.prefs.dark_style, style);
+        r.press(Hit::NavTheme);
+        assert!(r.at(Hit::DarkStyle(style)).is_none());
+        let restored: Saved = serde_json::from_str(&serde_json::to_string(&r.saved).unwrap()).unwrap();
+        assert!(!restored.prefs.dark);
+        assert_eq!(restored.prefs.dark_style, style);
+        r.press(Hit::Toggle(Toggle::Dark));
+        assert!(r.view.prefs.dark);
+        assert_eq!(r.view.prefs.dark_style, style);
+    }
+}
+
+#[test]
+fn dark_choices_fit_beside_the_switch_in_every_language() {
+    use view::DarkStyle;
+    let mut r = radar(720.0);
+    r.go(Tab::Settings);
+    r.view.prefs.dark = true;
+    for (lang, _) in Lang::ALL {
+        r.view.prefs.lang = lang;
+        for size in [(480.0, 720.0), (640.0, 540.0), (1060.0, 720.0)] {
+            r.view.size = size;
+            r.bump_scene();
+            r.settle();
+            let switch = r.at(Hit::Toggle(Toggle::Dark)).unwrap();
+            let mut x = switch.x;
+            for style in [DarkStyle::Fog, DarkStyle::Graphite, DarkStyle::Original] {
+                let hit = Hit::DarkStyle(style);
+                let rect = r.at(hit).unwrap();
+                assert!(rect.right() <= x && rect.y == switch.y && rect.h == 48.0, "{lang:?} {size:?} {rect:?}");
+                assert_eq!(r.hit(rect.x + rect.w / 2.0, rect.y + 24.0), Some(hit));
+                x = rect.x;
+            }
+            assert_eq!(r.hit(x - 10.0, switch.y + 24.0), Some(Hit::Toggle(Toggle::Dark)));
+        }
+    }
 }
 
 #[test]
@@ -3715,7 +4343,7 @@ fn h3_nav_underline_glides_to_new_tab_and_clears_on_resize_or_layout_change() {
     let mid = nav_underline(&r);
     assert!(mid.x > focus.x + 1.0 && mid.x < roster.x, "expected x between {} and {}, got {}", focus.x, roster.x, mid.x);
     assert!(mid.w > focus.w + 0.5 && mid.w < roster.w, "expected w between {} and {}, got {}", focus.w, roster.w, mid.w);
-    assert!(r.view.fx.nav_from.is_some());
+    assert!(r.motion.borrow().gliding());
     assert!(r.animating());
 
     // Mid-flight switch Roster -> Numbers glides from current drawn position and settles onto Numbers.
@@ -3727,17 +4355,17 @@ fn h3_nav_underline_glides_to_new_tab_and_clears_on_resize_or_layout_change() {
     r.settle();
     let at_numbers = nav_underline(&r);
     assert!((at_numbers.x - numbers.x).abs() < 0.01 && (at_numbers.w - numbers.w).abs() < 0.01);
-    assert!(r.view.fx.nav_from.is_none());
+    assert!(!r.motion.borrow().gliding());
 
     // Resizing window mid-glide clears the tween immediately and draws at the new layout's live coordinates.
     r.click(Hit::Tab(Tab::Focus));
     r.frame();
-    assert!(r.view.fx.nav_from.is_some());
+    assert!(r.motion.borrow().gliding());
     let now = r.now + 1.0 / 60.0;
     r.tick(now, (500.0, 720.0), 1.0);
     let compact_bar = nav_underline(&r);
     let compact_focus = r.at(Hit::Tab(Tab::Focus)).unwrap();
-    assert!(r.view.fx.nav_from.is_none() && r.marks.nav.is_none());
+    assert!(!r.motion.borrow().gliding());
     assert!(compact_focus.x < 100.0, "expected compact layout x, got {}", compact_focus.x);
     assert!((compact_bar.x - compact_focus.x).abs() < 0.01 && (compact_bar.w - compact_focus.w).abs() < 0.01);
 
@@ -3747,22 +4375,22 @@ fn h3_nav_underline_glides_to_new_tab_and_clears_on_resize_or_layout_change() {
     r.settle();
     r.click(Hit::Tab(Tab::Roster));
     r.frame();
-    assert!(r.view.fx.nav_from.is_some());
+    assert!(r.motion.borrow().gliding());
     r.apply_layout(None, Some(Layout { ape: !r.view.prefs.ape, ..Layout::default() }));
-    assert!(r.view.fx.nav_from.is_none() && r.marks.nav.is_none() && r.nav_bar.get().is_none());
+    assert!(!r.motion.borrow().gliding());
     r.frame();
     let snapped = nav_underline(&r);
     assert!((snapped.x - roster.x).abs() < 0.01 && (snapped.w - roster.w).abs() < 0.01);
 
     r.click(Hit::Tab(Tab::Focus));
     r.frame();
-    assert!(r.view.fx.nav_from.is_some());
+    assert!(r.motion.borrow().gliding());
     r.mini(true);
-    assert!(r.view.fx.nav_from.is_none() && r.marks.nav.is_none() && r.nav_bar.get().is_none());
+    assert!(!r.motion.borrow().gliding());
 
     // and the underline is back with the next frame
     r.frame();
-    assert!(r.nav_bar.get().is_some(), "scene_cache must not leave nav_bar stuck at None");
+    nav_underline(&r);
 }
 
 #[test]
@@ -3832,8 +4460,7 @@ fn m6_hotkey_capture_ignores_ime_keys_and_suspends_registered_hotkeys() {
     let mut r = Radar::bare(0, Box::new(Flat), news, None, saved);
     r.take_ops();
     r.view.size = (1060.0, 1800.0);
-    r.go(Tab::Settings);
-    r.frame();
+    r.shelf(view::Topic::Keys);
     r.take_ops();
 
     // Starting capture unregisters both active hotkeys so WM_HOTKEY cannot hijack capture.
@@ -3873,8 +4500,7 @@ fn m6_hotkey_capture_ignores_ime_keys_and_suspends_registered_hotkeys() {
     assert!(ops.contains(&Op::RegisterHotKey { id: HK_SWITCH, modifiers: bind_switch.modifiers, vk: bind_switch.vk }));
 
     // Clicking empty background while capturing cancels capture and re-registers hotkeys.
-    r.go(Tab::Settings);
-    r.frame();
+    r.shelf(view::Topic::Keys);
     r.press(Hit::HotkeyRecord(0));
     r.take_ops();
     r.pointer(Pointer::Down, 1.0, 1.0);
@@ -4149,9 +4775,10 @@ fn the_running_battle_opened_from_the_history_keeps_its_sunk_grey() {
     let grey = |r: &mut Radar| {
         r.view.tab = Tab::Roster;
         let page = view::page(r.model(), &r.lists(), &r.view, &Flat);
-        let blocks = |hex| page.scene.items.iter().any(|i| matches!(i.kind, Kind::Fill { color, .. } if color == Color::hex(hex, 1.0)));
-        assert_ne!(blocks(0x6b737b), blocks(0x24804a), "grey or the green of band 3");
-        blocks(0x6b737b)
+        let green = page.scene.items.iter().any(|i| matches!(&i.kind, Kind::Text { text, color, .. } if text == "5.0w" && *color == Color::hex(0x24804a, 1.0)));
+        let grey = page.scene.items.iter().any(|i| matches!(&i.kind, Kind::Text { text, color, .. } if text == "5.0w" && *color == Color::hex(0x9aa2ab, 1.0)));
+        assert_ne!(grey, green, "grey, or the green of band 3");
+        grey
     };
     let mut ended = frames.last().unwrap().clone();
     (ended.live.p, ended.live.sec, ended.clock) = (None, None, ended.clock + 1.0);
@@ -4336,6 +4963,30 @@ fn a_high_volatility_blinks_twice_a_second_and_no_faster() {
     assert_eq!(say(0, 125, 104.1), (false, false));
 }
 
+/// The open padlock asks from 0:00 to 1:00 and only while it is open; the big window needs no frames for it.
+#[test]
+fn the_open_padlock_asks_till_it_is_shut_or_the_minute_is_over() {
+    let mut r = radar(900.0);
+    r.live = Model { battle: Some(crate::view::tests::fixture()), ..Default::default() };
+    crate::view::tests::play(&mut r.live);
+    r.live.ended = false;
+    let at = |r: &mut Radar, sec: Option<f64>, now: f64| {
+        r.live.frame.as_mut().unwrap().sec = sec;
+        r.tick(now, r.view.size, 1.0);
+        assert!(!r.view.fx.moving());
+        r.view.fx.lock
+    };
+    assert_eq!(at(&mut r, None, 100.0), f32::INFINITY, "the countdown");
+    assert_eq!([(1.0, 101.0), (2.0, 102.0)].map(|(sec, now)| at(&mut r, Some(sec), now)), [0.0, 1.0]);
+    r.click(Hit::Lock);
+    assert_eq!(at(&mut r, Some(3.0), 103.0), f32::INFINITY, "shut");
+    r.click(Hit::Lock);
+    assert_eq!([(20.0, 120.0), (59.0, 159.0)].map(|(sec, now)| at(&mut r, Some(sec), now)), [0.0, 39.0], "open again");
+    assert_eq!(at(&mut r, Some(60.0), 160.0), f32::INFINITY, "the minute is over");
+    // the stream stands still at 0:30: a minute and no more
+    assert_eq!([200.0, 259.0, 261.0].map(|now| at(&mut r, Some(30.0), now)), [0.0, 59.0, f32::INFINITY]);
+}
+
 #[test]
 fn the_sinking_band_is_added_once() {
     use crate::view::{BANDS_MINI, Band};
@@ -4471,7 +5122,7 @@ fn settlement_refreshes_open_history_and_ignores_a_stale_list() {
     radar.woken();
     radar.open(Id::of(&past.id));
     got.answer.history_revision = 1;
-    tell.send(News::Recent(Some(got.answer))).unwrap();
+    tell.send(News::Recent(radar.selection.get(), Some(got.answer))).unwrap();
     radar.woken();
     assert_eq!(radar.history_revision, Some(1));
     past.result = Some(crate::battle::Outcome::Win);
@@ -4498,7 +5149,7 @@ fn settlement_open_uses_replay_for_figures_and_log_for_detail() {
         }
         radar.open(Id::of("20261212_041500"));
         if late {
-            tell.send(News::Recent(Some(answer().answer))).unwrap();
+            tell.send(News::Recent(radar.selection.get(), Some(answer().answer))).unwrap();
             radar.woken();
         }
         let (id, m) = radar.opened.as_ref().unwrap();
@@ -4509,7 +5160,7 @@ fn settlement_open_uses_replay_for_figures_and_log_for_detail() {
         let mut fresh = answer().answer;
         let line = fresh.battles.get_mut(&replay).unwrap();
         line.support = Some(radar_core::support::Support { cap: 120.0, ..Default::default() });
-        tell.send(News::Recent(Some(fresh))).unwrap();
+        tell.send(News::Recent(radar.selection.get(), Some(fresh))).unwrap();
         radar.woken();
         assert_eq!(radar.opened.as_ref().unwrap().1.brief.as_ref().unwrap().support.unwrap().cap, 120.0);
     }
@@ -4531,7 +5182,7 @@ fn a_battle_just_ended_gets_its_line_of_the_recent_battles() {
             let line = a.battles.values().next().unwrap().clone();
             a.battles.insert(id.clone(), line);
         }
-        News::Recent(Some(a))
+        News::Recent(RecentQuery::default(), Some(a))
     };
 
     // before the results nothing is asked for; from then on until the line is there, whatever page is on show
@@ -4560,7 +5211,7 @@ fn a_battle_just_ended_gets_its_line_of_the_recent_battles() {
     line.support = Some(radar_core::support::Support { cap: 120.0, ..Default::default() });
     fresh.battles.insert(id.clone(), line);
     let requests = r.asked.borrow().len();
-    tell.send(News::Recent(Some(fresh))).unwrap();
+    tell.send(News::Recent(r.selection.get(), Some(fresh))).unwrap();
     r.woken();
     assert_eq!(r.live.brief.as_ref().unwrap().v, "support");
     assert!(!wants(&r));
@@ -4589,7 +5240,7 @@ fn a_review_told_before_the_battles_line_was_there_is_asked_for_again_once() {
     let line = with.battles.values().next().unwrap().clone();
     with.battles.extend([(live.clone(), line.clone()), ("20261224_161335".into(), line)]);
     let mut asked = |answer: &recent::Answer| {
-        tell.send(News::Recent(Some(answer.clone()))).ok().unwrap();
+        tell.send(News::Recent(r.selection.get(), Some(answer.clone()))).ok().unwrap();
         r.woken();
         let mut all = r.asked.take();
         all.sort();
@@ -5861,6 +6512,7 @@ fn the_export_row_asks_the_server_only_once_the_notes_are_saved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(test)] mod motion_tests;
 
 #[test]
 fn the_letter_opens_scrolls_to_its_end_and_closes() {
@@ -6559,7 +7211,7 @@ fn store_version_hides_sponsor_links_privacy_and_never_touches_game_folder() {
     r.click(Hit::SponsorBmc);
     assert!(r.opened_urls.borrow().is_empty());
 
-    // 2. Privacy Policy link opens the locale-matched Cloudflare Pages URL.
+    // 2. The Privacy Policy and website links open the locale-matched Cloudflare Pages URLs.
     for (lang, expected) in [
         (crate::lang::Lang::Zh, "https://potatoradar.pages.dev/privacy"),
         (crate::lang::Lang::Tw, "https://potatoradar.pages.dev/zh-tw/privacy"),
@@ -6569,6 +7221,8 @@ fn store_version_hides_sponsor_links_privacy_and_never_touches_game_folder() {
         r.click(Hit::Lang(lang));
         r.click(Hit::Privacy);
         assert_eq!(r.opened_urls.borrow().last().map(String::as_str), Some(expected));
+        r.click(Hit::Site);
+        assert_eq!(r.opened_urls.borrow().last().map(String::as_str), expected.strip_suffix("privacy"));
     }
     r.click(Hit::Lang(crate::lang::Lang::Zh));
     r.opened_urls.borrow_mut().clear();
@@ -6680,6 +7334,7 @@ fn opened_live_history_switches_from_pr_to_live_when_battle_starts() {
     let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
     r.starts_override = Some(1);
     r.view.size = (1060.0, 900.0);
+    r.view.prefs.score = view::Rating::Ship;
     r.history = Some(vec![past]);
 
     tell.send(News::Battle(1, running, vec![])).unwrap();
@@ -6687,7 +7342,7 @@ fn opened_live_history_switches_from_pr_to_live_when_battle_starts() {
     r.open(Id::of(&id));
     r.view.tab = Tab::Roster;
     let before = texts_of(&crate::view::page(r.model(), &r.lists(), &r.view, &Flat));
-    assert!(before.iter().any(|s| s == "评分") && before.iter().any(|s| s == "2,347") && !before.iter().any(|s| s == "本局"), "pre-start opened battle must show PR: {before:?}");
+    assert!(before.iter().any(|s| s == "单船表现") && before.iter().any(|s| s == "2,347") && !before.iter().any(|s| s == "本局伤害"), "pre-start opened battle must show PR: {before:?}");
 
     let frame: Frame = serde_json::from_value(serde_json::json!({
         "clock": 30.0,
@@ -6706,7 +7361,7 @@ fn opened_live_history_switches_from_pr_to_live_when_battle_starts() {
     r.woken();
     assert!(!r.opened.as_ref().unwrap().1.did.is_empty(), "opened live history must sync live did when battle starts");
     let after = texts_of(&crate::view::page(r.model(), &r.lists(), &r.view, &Flat));
-    assert!(after.iter().any(|s| s == "本局") && !after.iter().any(|s| s == "评分"), "started live battle must flip opened history page to 本局: {after:?}");
+    assert!(after.iter().any(|s| s == "本局伤害") && !after.iter().any(|s| s == "单船表现"), "started live battle must flip opened history page to 本局: {after:?}");
     assert!(after.iter().any(|s| s == "1.2w"), "started live battle must render live damage: {after:?}");
 
     let frame2: Frame = serde_json::from_value(serde_json::json!({
@@ -6726,4 +7381,168 @@ fn opened_live_history_switches_from_pr_to_live_when_battle_starts() {
     r.woken();
     let after2 = texts_of(&crate::view::page(r.model(), &r.lists(), &r.view, &Flat));
     assert!(after2.iter().any(|s| s == "2.5w"), "subsequent frames must update opened live damage: {after2:?}");
+}
+
+/// Sorted, the rows slide to their new places from the old ones, one after another (user, 2026-12-31: "动画也没做"); the
+/// first picture has them where they were, a click in the middle goes on from there, and another battle's do not slide.
+#[test]
+fn sorted_rows_slide_from_where_they_were() {
+    use crate::view::{anim, SortBy::Centre};
+    use kit::scene::Kind;
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    let known = b.allies.players.iter().find_map(|p| p.overall.clone()).map(|o| crate::battle::Overall { battles: 1000.0, ..o });
+    b.allies.players.iter_mut().enumerate().for_each(|(i, p)| (p.status, p.name, p.score, p.overall, p.flags, p.account_id) = ("ready".into(), format!("P{i}"), Some(1000.0 + i as f64), known.clone(), Default::default(), Some((i + 1).to_string())));
+    let last = b.allies.players.len() - 1;
+    r.live = Model { battle: Some(b), ..Default::default() };
+    (r.view.tab, r.view.size) = (Tab::Roster, (1060.0, 900.0));
+    r.view.prefs.score = view::Rating::Ship;
+    r.settle();
+    // where a row is seen: its place and what the group round its name moves it by
+    let seen = |r: &Radar, i: usize| {
+        let (scene, mut by) = (r.scene(), vec![0.0]);
+        let name = format!("P{i}");
+        scene.items.iter().find_map(|item| match &item.kind {
+            Kind::PushGroup { dy, .. } => { by.push(by.last().unwrap() + dy); None }
+            Kind::PopGroup => { by.pop(); None }
+            Kind::Text { text, y, .. } | Kind::Styled { text, y, .. } if *text == name => Some(y + by.last().unwrap()),
+            _ => None,
+        }).unwrap()
+    };
+    let turn = |r: &mut Radar, secs: f64| { let (now, size) = (r.now + secs, r.view.size); r.tick(now, size, 1.0); r.scene(); };
+    let (first, end) = (seen(&r, 0), seen(&r, last));
+    r.click(Hit::Order(Centre));
+    turn(&mut r, 0.0);
+    assert!(r.view.fx.moving() && (seen(&r, 0) - first).abs() < 0.5 && (seen(&r, last) - end).abs() < 0.5);
+    turn(&mut r, 0.1);
+    let (a, z) = (seen(&r, 0), seen(&r, last));
+    assert!(first < a && z < end, "{first} {a} {z} {end}");
+    // the other way round before they are there: no jump
+    r.click(Hit::Order(Centre));
+    turn(&mut r, 0.0);
+    assert!((seen(&r, 0) - a).abs() < 12.0 && (seen(&r, last) - z).abs() < 12.0, "{a} {} {z} {}", seen(&r, 0), seen(&r, last));
+    turn(&mut r, f64::from(anim::ROWS_D) + 0.01);
+    assert!(!r.view.fx.moving() && r.scene().items.iter().all(|i| !matches!(i.kind, Kind::PushGroup { .. })));
+    // another battle comes in its order at once
+    r.live.battle.as_mut().unwrap().date_time = "31.12.2026 20:00:00".into();
+    r.live.battle.as_mut().unwrap().allies.players.iter_mut().for_each(|p| p.score = p.score.map(|s| 3000.0 - s));
+    r.bump_scene();
+    turn(&mut r, 0.1);
+    assert!(r.view.fx.order >= anim::ROWS_D);
+}
+
+/// A click on a head of the roster sorts it and is kept; no row moves under the pointer or while a player is open.
+#[test]
+fn a_click_on_a_roster_head_sorts_it_and_rows_stay_under_the_pointer() {
+    use crate::view::SortBy::Centre;
+    let (_tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    let known = b.allies.players.iter().find_map(|p| p.overall.clone()).map(|o| crate::battle::Overall { battles: 1000.0, ..o });
+    b.allies.players.iter_mut().enumerate().for_each(|(i, p)| (p.status, p.name, p.score, p.overall, p.flags, p.account_id) = ("ready".into(), format!("P{i}"), Some(1000.0 + i as f64), known.clone(), Default::default(), Some((i + 1).to_string())));
+    let last = b.allies.players.len() - 1;
+    r.live = Model { battle: Some(b), ..Default::default() };
+    (r.view.tab, r.view.size) = (Tab::Roster, (1060.0, 900.0));
+    r.view.prefs.score = view::Rating::Ship;
+    r.settle();
+    let y = |r: &Radar, i: usize| r.at(Hit::Player(false, i)).unwrap().y;
+    assert!(y(&r, 0) < y(&r, last));
+    r.press(Hit::Order(Centre));
+    assert_eq!((r.view.prefs.sort, r.saved.prefs.sort), (Some((Centre, true)), Some((Centre, true))));
+    assert!(y(&r, last) < y(&r, 0), "drawn anew, not from the scene kept");
+    // the pointer on a row, then a player open: the order stands though its time is up
+    let set = |r: &mut Radar, i: usize, x: f64| { r.live.battle.as_mut().unwrap().allies.players[i].score = Some(x); r.bump_scene(); };
+    let at = r.at(Hit::Player(false, 1)).unwrap();
+    r.pointer(Pointer::Move, at.x + 200.0, at.y + 20.0);
+    set(&mut r, 0, 5000.0);
+    r.now += 60.0;
+    r.settle();
+    assert!(y(&r, last) < y(&r, 0));
+    r.click(Hit::Player(false, 1));
+    r.pointer(Pointer::Leave, 0.0, 0.0);
+    r.now += 60.0;
+    r.settle();
+    assert!(r.view.open == Some((false, 1)) && y(&r, last) < y(&r, 0));
+    r.click(Hit::Player(false, 1));
+    r.pointer(Pointer::Leave, 0.0, 0.0);
+    r.now += 60.0;
+    r.settle();
+    assert!(y(&r, 0) < y(&r, last));
+    // the third click is the game's order again
+    r.press(Hit::Order(Centre));
+    r.press(Hit::Order(Centre));
+    set(&mut r, 0, 0.0);
+    r.settle();
+    assert!(r.view.prefs.sort.is_none() && r.view.order.is_none() && y(&r, 0) < y(&r, last));
+}
+
+#[test]
+fn contribution_click_returns_to_scrolled_roster_and_rejects_late_selection() {
+    let mut r = radar(440.);
+    r.live = crate::view::tests::contribution_match();
+    r.go(Tab::Roster);
+    r.view.open = Some((false, 0));
+    r.settle();
+    r.view.pane.jump(100.);
+    r.frame();
+    let before = r.view.pane.offset();
+    assert!(before > 0.);
+    let (rect, hit) = r.hits.borrow().iter().copied().find(|h| matches!(h.1, Hit::Contribution(Some(_)))).unwrap();
+    assert_eq!(r.hit(rect.x + rect.w / 2., rect.y + rect.h / 2.), Some(hit));
+    r.click(hit);
+    r.frame();
+    assert_eq!(Hit::Contribution(r.view.contribution), hit);
+    assert_eq!(r.view.pane.offset(), 0.);
+    assert!(r.hits.borrow().iter().any(|h| h.1 == Hit::Contribution(None)));
+    let another = r.hits.borrow().iter().find(|h| matches!(h.1, Hit::Contribution(Some(_))) && h.1 != hit).unwrap().1;
+    r.click(another);
+    r.frame();
+    assert_eq!(Hit::Contribution(r.view.contribution), another);
+    r.click(Hit::Contribution(None));
+    r.frame();
+    assert_eq!((r.view.pane.offset(), r.view.open), (before, Some((false, 0))));
+    r.live.battle.as_mut().unwrap().date_time = "11.12.2026 12:30:15".into();
+    r.click(hit);
+    assert!(r.view.contribution.is_none());
+}
+
+#[test]
+fn contribution_estimate_is_bound_to_selection_and_review_revision() {
+    use radar_core::research::contribution::local::Estimate;
+    let mut r = radar(1060.);
+    let (tx, rx) = channel();
+    r.news = rx;
+    r.live = crate::view::tests::contribution_match();
+    r.go(Tab::Focus);
+    r.settle();
+    let id = r.live.battle.as_ref().unwrap().id().unwrap();
+    let mut review = r.live.review.as_ref().unwrap().clone();
+    let cards = r.hits.borrow().iter().filter_map(|h| matches!(h.1, Hit::Contribution(Some(_))).then_some(h.1)).collect::<Vec<_>>();
+    let estimate = Estimate { raw: 800, board: 1200, personal: 500., team: 220., fixed: 80., limited: false, floor: false, fallback: false, without_spot: Some(700) };
+    r.click(cards[0]);
+    let first = r.view.estimate.generation;
+    r.click(cards[1]);
+    let second = r.view.estimate.generation;
+    r.view.estimate.waiting = true;
+    tx.send(News::Contribution(first, Some(estimate))).unwrap();
+    r.woken();
+    assert!(r.view.estimate.waiting && r.view.estimate.value.is_none());
+    tx.send(News::Contribution(second, Some(estimate))).unwrap();
+    r.woken();
+    assert_eq!(r.view.estimate.value, Some(estimate));
+    review.contribution.as_mut().unwrap().rows[7].xp = Some(2222);
+    tx.send(News::Review(id, review.clone())).unwrap();
+    tx.send(News::Contribution(second, Some(estimate))).unwrap();
+    r.woken();
+    assert!(r.view.estimate.value.is_none());
+    assert_eq!(Hit::Contribution(r.view.contribution), cards[1]);
+    assert_eq!(r.live.review.as_ref().unwrap().contribution, review.contribution);
+    r.view.estimate.waiting = true;
+    tx.send(News::Contribution(r.view.estimate.generation, None)).unwrap();
+    r.woken();
+    assert!(r.view.estimate.failed);
+    assert_eq!(r.live.review.as_ref().unwrap().contribution, review.contribution);
+    r.click(Hit::Tab(Tab::Roster));
+    assert!(r.view.contribution.is_none());
 }

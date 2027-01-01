@@ -173,9 +173,9 @@ fn recent_reasons() {
     assert_eq!(r("close", &same), "输了，打到快结束还在五五开。");
     assert_eq!(r("loss", &same), "输了，正常一局。");
     assert_eq!(r("draw", &same), "平局。");
-    // every key has a label, a tone, and a reason
+    // every key has a label, a tone, a reason, and a line of 重点
     for (k, ..) in BATTLE {
-        assert!(!reason(&brief(k)).is_empty(), "{k}");
+        assert!(!reason(&brief(k)).is_empty() && crate::flags::verdict(k, "a").is_some(), "{k}");
     }
     assert_eq!((battle_label("rigged"), battle_tone("rigged")), ("制裁局", Tone::Loss));
     assert_eq!((battle_label("fed_rigged"), battle_tone("fed_rigged")), ("毫无体验", Tone::Loss));
@@ -317,9 +317,8 @@ fn recent_ship_order() {
     assert_eq!(next_sort(Some((By::Win, true)), Some(By::Win)), Some((By::Win, false)));
     assert_eq!(next_sort(Some((By::Win, false)), Some(By::Pr)), Some((By::Pr, true)));
     assert_eq!(next_sort(Some((By::Win, false)), None), None);
-    assert_eq!(ships_note("12-11", Some((By::Damage, true)), false), "12-11 · 按场均伤害从高到低");
-    assert_eq!(ships_note("近 7 天", None, false), "近 7 天 · 打得好、打得多的在前");
-    assert_eq!(ships_note("近 7 天", None, true), "近 7 天");
+    assert_eq!(ships_note("12-11", Some((By::Damage, true))), "12-11 · 按场均伤害从高到低");
+    assert_eq!(ships_note("近 7 天", None), "近 7 天");
 }
 
 #[test]
@@ -473,27 +472,23 @@ fn recent_charts_and_sentences() {
     assert_eq!(daily_axis(&[(100.0, Some(0.95))]), (0.0, 1.0));
     let a = parse(ANSWER).unwrap();
     let day = &a.summary.days["2026-12-11"];
-    let text = |c: &Card| say(c).iter().map(|r| r.0.as_str()).collect::<String>();
-    // two battles: no cell, the wins only listed
-    assert_eq!(text(day), "1 局逆风，拿下 1 局；1 局顺风，输掉 0 局。按分房该赢 1.0 局，实际赢了 2 局。");
-    let runs = say(day);
+    let text = |c: &Card| said_lines(c).join("\n");
+    // two battles: no cell, only how the rooms went; the wins they gave are in the tiles
+    assert_eq!(text(day), "顺风 1 局赢了，逆风 1 局赢了。");
+    let runs = say(day).concat();
     let bold: Vec<&str> = runs.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
-    assert_eq!(bold, ["1", "1", "1", "1.0", "2"]);
+    assert_eq!(bold, ["1", "1"]);
     let mut worse = day.clone();
     worse.rows[1].win = 0;
     worse.rows[0].win = 0;
     worse.lean = Some(Lean { n: 8, cell: Some([6, 2]), expected: 3.0, wins: 0, sd: 1.2, ..Lean::default() });
-    assert_eq!(text(&worse), "1 局逆风，拿下 0 局；1 局顺风，输掉 1 局。从头坐牢到尾，今天还是趁早关游戏。按分房该赢 3.0 局，实际赢了 0 局，少赢了不少。");
+    assert_eq!(text(&worse), "顺风 1 局输了，逆风 1 局输了。从头坐牢到尾，今天还是趁早关游戏。");
     // won more than lost: the same cell brags; five battles or fewer say so
     let mut better = day.clone();
     better.lean = Some(Lean { n: 4, cell: Some([6, 2]), expected: 1.5, wins: 2, sd: 0.9, ..Lean::default() });
-    assert_eq!(text(&better), "1 局逆风，拿下 1 局；1 局顺风，输掉 0 局。牢坐得多了，越狱都能带团了（局数少，仅供参考）。按分房该赢 1.5 局，实际赢了 2 局，跟预期差不多。");
-    better.lean = Some(Lean { wins: 3, ..better.lean.unwrap() });
-    assert!(text(&better).ends_with("实际赢了 3 局，比预期多赢一点。"));
-    better.lean = Some(Lean { wins: 4, ..better.lean.unwrap() });
-    assert!(text(&better).ends_with("实际赢了 4 局，多赢了不少。"));
+    assert_eq!(text(&better), "顺风 1 局赢了，逆风 1 局赢了。牢坐得多了，越狱都能带团了（局数少，仅供参考）。");
     let parts = ["12-11 · 分房波动 ", "52%", " · 整体优劣 ", "−8%"];
-    assert_eq!(lean_line(&place(Some("2026-12-11")), day.lean.as_ref()), parts.iter().enumerate().map(|(i, s)| (s.to_string(), i % 2 == 1)).collect::<Vec<_>>());
+    assert_eq!(lean_line(&place(Some("2026-12-11"), 7), day.lean.as_ref()), parts.iter().enumerate().map(|(i, s)| (s.to_string(), i % 2 == 1)).collect::<Vec<_>>());
     assert_eq!(lean_line("12-11", None), [("12-11".to_string(), false)]);
     let tiny = Lean { net: 0.004, spread: 0.05, expected: 4.25, wins: 6, sd: 1.4, ..Lean::default() };
     assert_eq!(lean_figures(&tiny), ["5%", "0%", "4.2 / 6", "+1.2σ"]);
@@ -502,9 +497,9 @@ fn recent_charts_and_sentences() {
     assert_eq!(no_wo_days(&["2026-12-09", "2026-12-10"]).unwrap(), "12-09、12-10 没记分房优劣。");
     assert_eq!(daily_win_tip("2026-12-11", day), "12-11 周五：2 场，胜率 100.00%，分房波动 52%，整体优劣 −8%。点开看这天");
     assert_eq!(daily_lean_tip("2026-12-11", &day.lean.unwrap()), "12-11 分房波动 52%，整体优劣 −8%（制裁 15.7 / 躺赢 11.5），按分房该赢 1.0 局，实际赢了 2 局");
-    let row = day_row(Some("2026-12-11"), day, &today(&a.now), false);
+    let row = day_row(Some("2026-12-11"), day, &today(&a.now), false, 7);
     assert_eq!((row.name.as_str(), row.count.as_str(), row.tag.as_str(), row.pr.as_str()), ("12-11 周五", "2 场", "今天吃肉", "3 527"));
-    assert_eq!(day_row(Some("2026-12-10"), &a.summary.days["2026-12-10"], "2026-12-11", false).tag, "小打两把");
+    assert_eq!(day_row(Some("2026-12-10"), &a.summary.days["2026-12-10"], "2026-12-11", false, 7).tag, "小打两把");
     assert_eq!(day_counts(day), "2 场 · 2 胜 0 负");
     let b = &day.rows[0];
     let f = clan_facts(b);
@@ -546,8 +541,7 @@ fn review_mt1_1_clan_draw_shows_grey_and_counts_as_draw() {
     };
     assert_eq!(day_counts(&card), "3 场 · 1 胜 1 负 1 平");
     assert!(!lost_more(&card));
-    let text: String = say(&card).into_iter().map(|r| r.0).collect();
-    assert!(text.starts_with("1 局逆风，拿下 0 局；1 局顺风，输掉 0 局。"), "{text}");
+    assert_eq!(said_lines(&card), ["顺风 1 局赢了，逆风 1 局输了。"]);
 }
 
 #[test]
@@ -700,18 +694,123 @@ fn tier_room_labels_badges_reasons_and_daily_cross_roast() {
     assert!(reason(&b).contains("VIII 级进 X 级房") && reason(&b).contains("遭 4 船集火") && reason(&b).contains("不算背锅"));
     b = Brief { room: Some(big_top), rank: 6, dr: Some(1.4), ..brief("feast") };
     assert!(reason(&b).contains("大班长局") && reason(&b).contains("经验惩罚"));
+}
 
-    // Daily cross-roast: heavy bottom-tier + against lean -> double grind
-    let c = Card {
-        total: Group { win: 33.3, ..Default::default() },
-        lean: Some(Lean { cell: Some([4, 1]), ..Default::default() }),
-        rows: vec![
-            Brief { win: 0, wo: Some(0.2), room: Some(big_bottom), ..Default::default() },
-            Brief { win: 0, wo: Some(0.2), room: Some(big_bottom), ..Default::default() },
-            Brief { win: 1, wo: Some(0.2), room: Some(big_top), ..Default::default() },
-        ],
-        ..Default::default()
-    };
-    let line: String = say(&c).into_iter().map(|r| r.0).collect();
-    assert!(line.contains("跨级分房：大壮丁 2/3 局、大班长 1 局。") && line.contains("双重坐牢"), "{line}");
+/// The room put into a verdict's sentence, or before or after it, must not leave any of it in Chinese (2026-12-30).
+#[test]
+fn every_reason_is_worded_whole_in_every_room_and_language() {
+    use crate::lang::{left, set, t, Lang};
+    let to_super = TierRoom { my: 9, top: 11, min: 9, higher: 4 };
+    let small_to_super = TierRoom { my: 10, top: 11, min: 10, higher: 2 };
+    assert_eq!(room_label(to_super), "IX–超战房 · 大壮丁");
+    assert_eq!(room_label(TierRoom { my: 11, top: 11, min: 11, higher: 0 }), "全超战房");
+    let rooms = [None, Some(to_super), Some(small_to_super), Some(TierRoom { my: 8, top: 10, min: 8, higher: 4 }), Some(TierRoom { my: 10, top: 10, min: 8, higher: 0 })];
+    let spared = [None, Some(BlameSpared { by: 4, potential: 720_000.0 }), Some(BlameSpared { by: 4, potential: 0.0 }), Some(BlameSpared { by: 0, potential: 720_000.0 })];
+    let mut texts: std::collections::BTreeSet<String> = rooms.iter().flatten().map(|r| room_label(*r)).collect();
+    texts.insert("全超战房".into());
+    for (v, ..) in BATTLE {
+        for room in rooms {
+            for (mode, rank, team_n) in [("pvp", 1, 12), ("pvp", 5, 12), ("pvp", 12, 12), ("pvp", 3, 3), ("ranked", 6, 6)] {
+                for dr in [None, Some(0.4), Some(1.1), Some(2.0)] {
+                    for (life, alive) in [(100.0, false), (500.0, false), (1200.0, true)] {
+                        for (spared, wo) in spared.into_iter().flat_map(|s| [(s, Some(0.1)), (s, Some(0.9))]) {
+                            texts.insert(reason(&Brief { mode: mode.into(), rank, team_n: Some(team_n), dr, life, alive, spared, wo, room, ..brief(v) }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    for lang in [Lang::En, Lang::Ja, Lang::Tw] {
+        set(lang);
+        bad.extend(texts.iter().filter(|s| left(s) > 0).map(|s| format!("{lang:?} {s} => {}", t(s))));
+    }
+    let tip = "赢了，IX 级进超战房，伤害打到同船平均 2.0 倍、裸经验全队第一，硬生生以下克上。";
+    assert!(texts.contains(tip), "the tip of the report");
+    set(Lang::En);
+    let en = t(tip).into_owned();
+    set(Lang::Zh);
+    assert!(bad.is_empty(), "{} of {} × 3 not worded whole, such as {:#?}", bad.len(), texts.len(), &bad[..bad.len().min(12)]);
+    assert_eq!(en, "Won (TIX in supership room) with 2.0× ship average damage and the team's top Base XP — true giant killer.");
+}
+
+/// A day of battles, each its lean, whether it was won and its tiers.
+fn a_day(from: &str, rows: &[(Option<f64>, u8, Option<TierRoom>)]) -> Card {
+    let rows = rows.iter().map(|&(wo, win, room)| Brief { wo, win, room, ..Default::default() }).collect();
+    Card { from: from.into(), total: Group { win: 50.0, ..Default::default() }, rows, ..Default::default() }
+}
+/// The lines of `say`, their bold parts not told apart.
+fn said_lines(c: &Card) -> Vec<String> {
+    say(c).into_iter().map(|line| line.into_iter().map(|r| r.0).collect()).collect()
+}
+/// `say` of a day, and how each other language words it.
+fn said(c: &Card) -> (String, [String; 3]) {
+    use crate::lang::{set, t, Lang};
+    let lines = said_lines(c);
+    let zh = lines.join("\n");
+    let to = [Lang::En, Lang::Ja, Lang::Tw].map(|lang| {
+        set(lang);
+        let to = lines.iter().map(|l| t(l)).collect::<Vec<_>>().join("\n");
+        set(Lang::Zh);
+        assert!(to != zh && (lang != Lang::En || !to.chars().any(|c| ('\u{3000}'..='\u{ffef}').contains(&c))), "{lang:?}: {to}");
+        to
+    });
+    (zh, to)
+}
+
+#[test]
+fn the_rooms_that_leaned_are_told_by_how_they_went() {
+    let (good, bad) = (|win| (Some(0.7), win, None), |win| (Some(0.3), win, None));
+    for (rows, zh, en) in [
+        (vec![good(1), good(1), good(1), bad(0)], "顺风 3 局全赢，逆风 1 局输了。", "3 favored (all won), 1 uphill (lost)."),
+        (vec![good(1), good(0), good(1), bad(0), bad(0)], "顺风 3 局赢 2 局，逆风 2 局全输。", "3 favored (2 won), 2 uphill (all lost)."),
+        (vec![bad(1), bad(0)], "逆风 2 局赢 1 局。", "2 uphill (1 won)."),
+        (vec![good(0), good(0), bad(1), bad(1)], "顺风 2 局全输，逆风 2 局全赢。", "2 favored (all lost), 2 uphill (all won)."),
+        (vec![good(0), bad(1), (Some(0.5), 1, None)], "顺风 1 局输了，逆风 1 局赢了。", "1 favored (lost), 1 uphill (won)."),
+    ] {
+        let (got, [to, ..]) = said(&a_day("2026-12-24T20:00:00", &rows));
+        assert_eq!((got.as_str(), to.as_str()), (zh, en));
+    }
+    // even rooms only: nothing to say of them
+    assert!(say(&a_day("2026-12-24T20:00:00", &[(Some(0.5), 1, None)])).is_empty());
+}
+
+#[test]
+fn rooms_two_tiers_apart_are_joked_about_in_turn() {
+    let up = TierRoom { my: 8, top: 10, min: 8, higher: 4 };
+    let top = TierRoom { my: 10, top: 10, min: 8, higher: 0 };
+    let even = TierRoom { my: 10, top: 10, min: 10, higher: 0 };
+    let day = |date: usize, rooms: [TierRoom; 3], win: u8| a_day(&format!("2026-12-{:02}T20:00:00", date + 1), &rooms.map(|r| (None, win, Some(r))));
+    for (rooms, start, jokes) in [
+        ([up, even, even], "3 局里 1 局被抓去高级房当壮丁", TIER_COPY[0]),
+        ([up, up, even], "3 局里 2 局被抓去高级房当壮丁", TIER_COPY[1]),
+        ([top, even, even], "3 局里 1 局当班长", TIER_COPY[2]),
+        ([up, top, even], "3 局里 1 局当壮丁、1 局当班长", TIER_COPY[3]),
+    ] {
+        // a week tells each of the seven once
+        let mut week: Vec<String> = (0..7).map(|d| said(&day(d, rooms, 0)).0).collect();
+        let mut all: Vec<String> = jokes.iter().map(|j| format!("{start}，{j}。")).collect();
+        week.sort();
+        all.sort();
+        assert_eq!(week, all);
+    }
+    // the line the day's wins call for takes one turn of eight
+    let cell = Some(Lean { cell: Some([4, 1]), ..Lean::default() });
+    for (rooms, won, win, lean, roast) in [
+        ([up, up, even], 0, 0.0, cell, "双重坐牢"),
+        ([up, up, even], 1, 100.0, None, "硬骨头"),
+        ([top, top, even], 0, 0.0, None, "怪不了 WG"),
+        ([top, top, even], 1, 100.0, None, "降维打击"),
+    ] {
+        let told: Vec<String> = (0..8).map(|d| said(&Card { lean, total: Group { win, ..Default::default() }, ..day(d, rooms, won) }).0).collect();
+        assert_eq!(told.iter().filter(|s| s.contains(roast)).count(), 1, "{told:?}");
+        // the tiers start a line, after the cell's joke when there is one
+        assert!(told.iter().all(|s| s.lines().count() == 1 + usize::from(lean.is_some())), "{told:?}");
+    }
+    // the cell's joke runs on after how the rooms went, their tiers have the second line
+    let both = Card { lean: cell, ..a_day("2026-12-24T20:00:00", &[(Some(0.7), 1, Some(top)), (Some(0.3), 0, Some(even)), (Some(0.3), 0, Some(even))]) };
+    said(&both);
+    let lines = said_lines(&both);
+    assert!(lines.len() == 2 && lines[0].starts_with("顺风 1 局赢了，逆风 2 局全输。") && lines[0].matches('。').count() == 2 && lines[1].starts_with("3 局里 1 局当班长，"), "{lines:?}");
 }

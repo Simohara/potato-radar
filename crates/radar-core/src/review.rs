@@ -184,6 +184,8 @@ pub struct Own {
     pub xp: Option<[f64; 2]>,
     pub hit: Option<[f64; 2]>,
     pub life: Option<[f64; 2]>,
+    /// recent.jsonl has fewer than `USUAL` random battles in the ship before this one: why the other three are missing.
+    pub few: bool,
 }
 
 /// Something worth telling: "burst", "fire", "melt", "zone", "spot", "tank" or "streak". The two from the results
@@ -212,6 +214,8 @@ pub struct Stood {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Review {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engagement: Option<crate::history::fire::Summary>,
     pub result: Option<String>,
     /// The results are in: everyone has been judged by his final damage and experience.
     pub settled: bool,
@@ -229,6 +233,8 @@ pub struct Review {
     pub clan: Option<crate::clan::Review>,
     /// The MVPs and the pennants; `history` adds them from the log's settlement.
     pub awards: Option<crate::awards::Awards>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contribution: Option<crate::research::contribution::panel::Panel>,
 }
 
 /// How the battle ended for everyone.
@@ -309,6 +315,8 @@ pub fn review(i: &Input) -> Review {
         blamed,
         clan: i.clan.cloned(),
         awards: None,
+        engagement: None,
+        contribution: None,
     }
 }
 
@@ -416,6 +424,7 @@ fn own(i: &Input, who: &HashMap<i64, Who>, did: &HashMap<i64, &Did>) -> Option<O
         xp: d.xp.filter(|_| enough).map(|now| [now, mean(&|r| r.xp)]),
         hit: this.filter(|r| enough && r.shots > 0 && shots > 0.0).map(|r| [r.hits as f64 / r.shots as f64, hits / shots]),
         life: this.filter(|_| enough).map(|r| [r.life, mean(&|r| r.life)]),
+        few: !enough,
     })
     .filter(|o| o.damage.is_some())
 }
@@ -930,12 +939,15 @@ mod tests {
         let (b, frames, players) = (battle(), [at_p(1.0, 0.5), settled()], [did(1, 80000.0, None, 1.0)]);
         let own = |rows: &[Row]| review(&Input { battle: &b, frames: &frames, players: &players, end: None, results: None, rows, id: "20261213_215811", ctx: None, clan: None }).own;
         // the damage against the account's own average in the ship; the rest needs three earlier battles in it
-        assert_eq!(own(&[]), Some(Own { damage: Some([80000.0, 50000.0]), xp: None, hit: None, life: None }));
+        assert_eq!(own(&[]), Some(Own { damage: Some([80000.0, 50000.0]), xp: None, hit: None, life: None, few: true }));
         let mut rows = vec![row("20261201_100000", BB, 900.0, 100, 30, 600.0), row("20261202_100000", BB, 1100.0, 100, 20, 900.0), row("20261213_215811", BB, 1000.0, 50, 20, 450.0), row("20261203_100000", CA, 5000.0, 1, 1, 1.0)];
-        assert_eq!(own(&rows).unwrap().xp, None);
+        assert_eq!(own(&rows).map(|o| (o.xp, o.few)), Some((None, true)));
         rows.push(row("20261203_110000", BB, 1000.0, 100, 25, 750.0));
         rows.push(row("20261214_100000", BB, 9000.0, 100, 100, 1.0)); // a later battle is not "usually"
-        assert_eq!(own(&rows), Some(Own { damage: Some([80000.0, 50000.0]), xp: Some([1000.0, 1000.0]), hit: Some([0.4, 0.25]), life: Some([450.0, 750.0]) }));
+        assert_eq!(own(&rows), Some(Own { damage: Some([80000.0, 50000.0]), xp: Some([1000.0, 1000.0]), hit: Some([0.4, 0.25]), life: Some([450.0, 750.0]), few: false }));
+        // enough of them, only this battle's own line is not in yet: missing, but not for want of battles
+        rows.retain(|r| r.id != "20261213_215811");
+        assert_eq!(own(&rows).map(|o| (o.hit, o.life, o.few)), Some((None, None, false)));
         // an average of two battles is none, and without it there is no line
         let mut new = battle();
         new["allies"]["players"][0]["ship_stats"]["battles"] = json!(2);

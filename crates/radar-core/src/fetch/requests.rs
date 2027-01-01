@@ -1,13 +1,14 @@
 //! The single requests a lookup is made of, beyond vortex's own (`progressive::Vortex`).
-use super::parse::{parse_clan_info, parse_recent, parse_vortex_ship_modes, parse_wg_ships};
+use super::parse::{parse_clan_info, parse_recent, parse_vortex_ship_modes, parse_wg_ships, parse_yuyuko_ship_modes};
 use super::{ClanInfo, Combat, Recent, ShipModes};
 use crate::api::{clans_base, vortex_base, Http};
 use crate::game::Region;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 
 pub const YUYUKO_URL: &str = "https://v3-api.wows.shinoaki.com/public/wows/account/day/list/info";
+const YUYUKO_SHIP_URL: &str = "https://v3-api.wows.shinoaki.com/public/wows/account/ship/info";
 
 /// account/list of the public API: the account ids of a comma-separated list of names.
 pub(super) async fn account_list(http: &Http, region: Region, names: &str) -> Result<Value> {
@@ -69,6 +70,14 @@ async fn yuyuko_answer_at(http: &Http, base: &str, region: Region, id: &str) -> 
     // 541: a hidden profile, nothing to show (and to keep: the shared cache stops asking for a day)
     anyhow::ensure!(matches!(v["code"].as_i64(), Some(200 | 405 | 412 | 541)), "近期战绩服务返回 {}", v["code"]);
     Ok(v)
+}
+
+/// One ship's division modes from Yuyuko's lifetime totals; no token needed. An account it does not follow is an error.
+pub(super) async fn yuyuko_ship_modes(http: &Http, region: Region, id: &str, ship_id: &str) -> Result<ShipModes> {
+    let mut url = reqwest::Url::parse(YUYUKO_SHIP_URL)?;
+    url.query_pairs_mut().append_pair("server", region.code()).append_pair("accountId", id).append_pair("shipId", ship_id);
+    let v = http.json(url.as_str(), &[("User-Agent", "potato-radar")], false).await?;
+    parse_yuyuko_ship_modes(&v).with_context(|| format!("单船战绩服务返回 {}", v["code"]))
 }
 
 /// Per-ship division modes from Vortex `/{id}/ships/{ship_id}/` (~6 KB), falling back to `/{id}/ships/` when

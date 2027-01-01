@@ -336,6 +336,20 @@ impl Overlay {
             team.avg_score = battle::avg_score(&team.players);
         }
         ui.win.margin = ui.win.margin.map(|p| self.adjust(p, 0.));
+        // Only the window's copy carries the already signed adjustment.
+        if let Some(seats) = self.server.get().filter(|_| view.mode == "pvp") {
+            let mut shown = serde_json::to_value(&ui)?;
+            for side in ["allies", "enemies"] {
+                for player in shown[side]["players"].as_array_mut().into_iter().flatten() {
+                    if player["is_self"].as_bool() == Some(true) { continue; }
+                    let Some(id) = player["account_id"].as_str().and_then(|s| s.parse::<i64>().ok()) else { continue };
+                    if let Some(&(_, d)) = seats.iter().find(|x| x.0 == id && x.1.is_finite() && x.1 != 0.) {
+                        player["level_bias"] = d.into();
+                    }
+                }
+            }
+            return Ok(shown.to_string());
+        }
         Ok(serde_json::to_string(&ui)?)
     }
 
@@ -469,9 +483,12 @@ impl Overlay {
             return (raw, sunk_changed);
         }
         let prob = self.moved(p, sec, pair.unwrap_or((f64::NAN, f64::NAN)));
-        if !prob.is_finite() || p == prob {
+        let weights = self.server.get().is_some() && sec >= 120. && live["ship_weights"].as_array().is_some_and(|w| !w.is_empty());
+        if !prob.is_finite() || (p == prob && !weights) {
             return (raw, sunk_changed);
         }
+        // Even with a zero sum two individual ships may need opposite adjustments.
+        if weights { line["live"]["level_base"] = p.into(); }
         line["live"]["p"] = prob.into();
         (line.to_string(), sunk_changed)
     }

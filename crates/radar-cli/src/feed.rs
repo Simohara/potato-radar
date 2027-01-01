@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 use crate::damage;
 use radar_core::plan_a::{self, personal, seat};
 use radar_core::seal::{self, ClosingStake, Origin, Stake, Stakes};
+use radar_core::live::probe;
 use radar_core::{arena, battle, expected, fetch, live, win};
 use radar_model_sys::{event, Event};
 use std::collections::HashMap;
@@ -23,6 +24,8 @@ pub(crate) struct LiveFeed {
     /// Who is in a division, by account: empty until the stream's roster is read, then the players are read by their
     /// division win rate (the arena file does not say, so the pre-battle number counts everyone as solo).
     divisions: HashMap<i64, bool>,
+    /// The roster `divisions` was last read from (`Decoder::roster_stamp`).
+    divisions_at: Option<(u64, u64, Option<i64>)>,
     /// What every player should deal in a whole battle (`live::due`), by the expected values on disk when the feed opened.
     expected: expected::ExpectedMap,
     seats: HashMap<i64, live::due::Seat>,
@@ -46,7 +49,14 @@ pub(crate) struct LiveFeed {
     damage: Option<damage::live::Live>,
     opening: crate::opening::Job,
     stake_buf: Vec<u8>,
+    /// What every frame's stake was given, when a test sets it to Some: the speed benchmark's proof that it is unchanged.
+    #[cfg(test)]
+    pub(crate) staked: Option<Vec<StakedFrame>>,
 }
+
+/// (line digest, battle second, stage, bits of the win chance) of a `LoggedFrame`.
+#[cfg(test)]
+pub(crate) type StakedFrame = ([u8; 32], Option<i64>, Option<i64>, Option<u64>);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Plans {
@@ -166,7 +176,7 @@ impl LiveFeed {
         let mut follower = live::Follower::new(dec);
         // a followed temp file has Lesta's numbers; bytes handed over come from `replay::read`, which has renumbered them
         follower.lesta = stream.is_some() && arena.client_version_from_xml.as_deref().is_some_and(live::lesta::is_client);
-        Ok(Self { model, players, divisions: HashMap::new(), expected, seats, who, follower, file, read: 0, buf: Vec::new(), plan, stakes, places, one_sided, research_events: None, frames: 0, joint: None, damage: None, opening: Default::default(), stake_buf: Vec::new() })
+        Ok(Self { model, players, divisions: HashMap::new(), divisions_at: None, expected, seats, who, follower, file, read: 0, buf: Vec::new(), plan, stakes, places, one_sided, research_events: None, frames: 0, joint: None, damage: None, opening: Default::default(), stake_buf: Vec::new(), #[cfg(test)] staked: None })
     }
 
     /// True once the stream's roster packet has populated combatants' account ids (and clan fields).
@@ -219,6 +229,31 @@ impl LiveFeed {
         self.joint.as_mut().zip(answer).is_some_and(|(runner, answer)| runner.show_damage(answer, false))
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
+    pub(crate) fn wait_damage(&mut self) -> bool {
+        let answer = self.damage.as_mut().and_then(damage::live::Live::wait_sync);
+        self.joint.as_mut().zip(answer).is_some_and(|(runner, answer)| runner.show_damage(answer, false))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
+    pub(crate) fn damage_asks_sent(&self) -> u64 {
+        self.damage.as_ref().map_or(0, damage::live::Live::asks_sent)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
+    pub(crate) fn has_damage(&self) -> bool {
+        self.damage.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // perf_bench.rs alone calls it, and the public tree leaves that file out
+    pub(crate) fn joint_d19(&self) -> Option<&radar_joint::live_damage::D19> {
+        self.joint.as_ref().and_then(crate::joint::JointRunner::d19)
+    }
+
     /// Nothing new from the game this time round.
     pub(crate) fn idle_joint(&mut self) -> bool {
         self.joint.as_mut().is_some_and(crate::joint::JointRunner::idle) | self.show_damage()
@@ -243,6 +278,10 @@ impl LiveFeed {
         self.damage = None;
         let Some(runner) = &mut self.joint else { return false };
         runner.drop_damage() | runner.abort(reason)
+    }
+
+    pub(crate) fn save_engagement(&self, logs: &std::path::Path) {
+        if let Some(runner) = &self.joint { runner.save_engagement(logs); }
     }
 
     pub(crate) fn joint_display(&self) -> Option<&crate::joint::JointDisplay> {
@@ -454,11 +493,14 @@ impl LiveFeed {
 
     /// The next bytes of the stream, wherever they come from: the line they give, Idle when they complete no packet.
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Poll> {
-        if self.follower.feed(bytes) == 0 {
+        if probe::time(probe::FOLLOW, || self.follower.feed(bytes)) == 0 {
             return Ok(Poll::Idle);
         }
-        let divisions = self.follower.decoder.in_division();
-        if divisions != self.divisions {
+        // who is in a division is read off the roster alone: asked again only once the roster has changed
+        let stamp = Some(self.follower.decoder.roster_stamp());
+        let divisions = (stamp != self.divisions_at).then(|| self.follower.decoder.in_division());
+        self.divisions_at = stamp;
+        if let Some(divisions) = divisions.filter(|d| *d != self.divisions) {
             self.divisions = divisions;
             win::set_divisions(&mut self.players, &self.divisions);
             self.model.players(&self.players, &self.seats, &self.who)?;
@@ -471,9 +513,9 @@ impl LiveFeed {
             eprintln!("名单读到了，{} 人在队里", self.divisions.values().filter(|d| **d).count());
         }
         self.adapters();
-        let (mut live, events) = self.model.estimate(&self.follower.decoder, &self.follower.snaps)?;
+        let (mut live, events) = probe::time(probe::ESTIMATE, || self.model.estimate(&self.follower.decoder, &self.follower.snaps))?;
         self.tell(&events);
-        live.alerts = self.model.alerts(&self.follower.decoder, &self.follower.snaps, &self.follower.sights, live.stage)?;
+        live.alerts = probe::time(probe::ALERTS, || self.model.alerts(&self.follower.decoder, &self.follower.snaps, &self.follower.sights, live.stage))?;
         if self.places {
             live.places = self.follower.decoder.places();
         }
@@ -487,26 +529,29 @@ impl LiveFeed {
             live.pulls.clear();
             live.divisions.clear();
         }
-        let mut line = serde_json::json!({ "clock": self.follower.clock, "live": live });
-        crate::one_battle::sanitize_live(&mut line);
-        self.stake(&mut line);
+        let mut line = probe::time(probe::LINE, || {
+            let mut line = serde_json::json!({ "clock": self.follower.clock, "live": live });
+            crate::one_battle::sanitize_live(&mut line);
+            line
+        });
+        probe::time(probe::STAKE, || self.stake(&mut line));
         self.frames = self.frames.saturating_add(1);
         Ok(Poll::Line(line))
     }
 
-    /// The line as it is about to be logged goes into the stakes, read back from its text as the log will be.
+    /// The line as it is about to be logged goes into the stakes, as the log will read it back from its text.
     fn stake(&mut self, line: &mut serde_json::Value) {
         let Some(stakes) = &mut self.stakes else { return };
-        self.stake_buf.clear();
-        let rounded = serde_json::to_writer(&mut self.stake_buf, line)
-            .ok()
-            .and_then(|()| serde_json::from_slice::<serde_json::Value>(&self.stake_buf).ok());
-        let Some(rounded) = rounded else {
+        let Some(frame) = seal::logged_frame_ahead(line, &mut self.stake_buf) else {
             eprintln!("埋桩失败，这一局不能上传");
             self.stakes = None;
             return;
         };
-        match stakes.frame(&seal::logged_frame(&rounded)) {
+        #[cfg(test)]
+        if let Some(staked) = &mut self.staked {
+            staked.push((frame.line_digest, frame.battle_second, frame.stage, frame.win_chance.map(f64::to_bits)));
+        }
+        match probe::time(probe::FFI_STAKE, || stakes.frame(&frame)) {
             Ok(Some(Stake(stake))) => line["stake"] = seal::hex(&stake).into(),
             Ok(None) => {}
             Err(_) => {
@@ -524,11 +569,81 @@ impl LiveFeed {
 
 #[cfg(test)]
 mod checkpoints;
+/// True when this build's serde_json reads a float back from its text exactly (`float_roundtrip`): the tests of the
+/// whole workspace turn it on, a build of this crate alone and the shipped programs do not have it. The stakes take
+/// floats as they read back, so what they take can differ between the two.
+#[cfg(test)]
+pub(crate) fn float_roundtrip() -> bool {
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+    (0..200_000).all(|_| {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let f = f64::from_bits(x);
+        !f.is_finite() || serde_json::from_str::<f64>(&serde_json::to_string(&f).unwrap()).ok().map(f64::to_bits) == Some(x)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fetch::RawPlayer;
     use radar_core::{game::Region, ships::Catalog};
+
+    /// `stake` takes a line without writing it and reading it back. What it takes must still be what the log reads
+    /// back, to the bit, where a float's last bit decides: at half a step of a rule, between two single-precision
+    /// numbers, beside a whole number. `cargo test -p radar-cli --lib the_stake_takes` runs this with the app's
+    /// serde_json, which reads floats back a last bit off; the workspace's tests have float_roundtrip on, where it
+    /// still checks everything but that.
+    #[test]
+    fn the_stake_takes_a_line_as_the_log_reads_it_back() {
+        use serde_json::{json, Value};
+        fn around(floats: &mut Vec<f64>, x: f64) {
+            let (mut up, mut down) = (x, x);
+            floats.push(x);
+            for _ in 0..5 {
+                (up, down) = (up.next_up(), down.next_down());
+                floats.extend([up, down]);
+            }
+        }
+        let mut floats = vec![0.0, f64::MAX, f64::MIN_POSITIVE, 5e-324, 1e-281, 1e-280, 1e280, 1.1e280, 3.4028235677973366e38, 7e-46, 0.1 + 0.2];
+        // half a step of every scale `log_pack` has, near and far from zero
+        for scale in [100.0, 10_000.0, 1_000_000.0, 1000.0, 10.0, 1.0, 0.001] {
+            for k in [0u64, 1, 2, 7, 12_345, 999_999, 123_456_789, 87_654_321_012, 7_999_999_999_999_999, 8_999_999_999_999_999] {
+                around(&mut floats, (k as f64 + 0.5) / scale);
+                around(&mut floats, k as f64 / scale);
+            }
+        }
+        // whole numbers and the sizes where the encoding changes
+        for x in [1.0, 3.0, 1e6, 4_503_599_627_370_497.0, 9e14, 9e15, 2f64.powi(53), 1e16, 1e22, 1e23] {
+            around(&mut floats, x);
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for n in 0..6000usize {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            match n % 3 {
+                // the middle between two single-precision numbers
+                0 => {
+                    let single = f32::from_bits((x >> 32) as u32);
+                    around(&mut floats, (single as f64 + single.next_up() as f64) / 2.0);
+                }
+                1 => floats.push(f64::from_bits(x)),
+                // numbers of the sizes a frame has, with all their digits
+                _ => floats.push((x >> 11) as f64 / (1u64 << 53) as f64 * [1.0, 100.0, 60_000.0][n / 3 % 3]),
+            }
+        }
+        let (mut scratch, mut moved) = (Vec::new(), 0);
+        for f in floats.into_iter().filter(|f| f.is_finite()).flat_map(|f| [f, -f]) {
+            let line = json!({"clock": f, "free": f, "rest": {"p": f}, "live": {"p": f, "sec": 7, "stage": 0, "zones": [f, [f]], "other": {"p": f},
+                "ship_weights": [{"hp": f, "dp": f, "per_bar": f}], "own": {"with": f, "target": f}, "players": [{"ratio": f, "due": f}], "places": [{"x": f}]}});
+            let back = serde_json::from_slice::<Value>(&serde_json::to_vec(&line).unwrap()).ok();
+            moved += usize::from(back.as_ref().is_some_and(|b| b["free"].as_f64().map(f64::to_bits) != Some(f.to_bits())));
+            let ahead = seal::logged_frame_ahead(&line, &mut scratch).map(|f| (f.line_digest, f.battle_second, f.stage, f.win_chance.map(f64::to_bits)));
+            let back = back.as_ref().map(seal::logged_frame).map(|f| (f.line_digest, f.battle_second, f.stage, f.win_chance.map(f64::to_bits)));
+            assert!(ahead == back, "{f:e}");
+        }
+        // either this serde_json reads every float back exactly (float_roundtrip), or enough of these came back a last
+        // bit off for the comparison above to have had something to catch
+        assert!(if float_roundtrip() { moved == 0 } else { moved > 100 }, "{moved} floats came back changed");
+    }
 
     /// Compare two runs of the same local WG replay with the cache frozen before either run.
     #[test]

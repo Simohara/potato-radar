@@ -34,8 +34,9 @@ pub(crate) fn display_card(p: &Player) -> Option<Card> {
     card(p).filter(|_| account_games(p).is_some_and(|n| n >= 20.))
 }
 
-pub(crate) fn ordinary_tags_allowed(p: &Player) -> bool {
-    !p.is_self && !p.flags.novice && account_games(p).is_some_and(|n| n >= 300.)
+/// Battles enough on the account to call him strong or weak.
+pub(crate) fn enough_history(p: &Player) -> bool {
+    !p.flags.novice && account_games(p).is_some_and(|n| n >= 300.)
 }
 
 fn minimum_score(n: f64) -> f64 {
@@ -80,7 +81,43 @@ impl<'a> Opening<'a> {
         {
             return None;
         }
-        Some(Self::new(b))
+        let mut list = Self::new(b);
+        if b.mode == "pvp" && !m.stalled {
+            list.include_hidden(m, b);
+        }
+        Some(list)
+    }
+
+    /// A hidden enemy's negative correction hurts us. Use the same even-odds
+    /// basis as the original opening pull, without fabricating a public grade.
+    fn include_hidden(&mut self, m: &Model, b: &'a Battle) {
+        let id = |p: &Player| p.account_id.as_deref().and_then(|s| s.parse::<i64>().ok());
+        let alive = |p: &Player| id(p).is_some_and(|a| !m.did.iter().any(|row| row.account == a && row.sunk.is_some()));
+        let mut hidden: Vec<_> = b.enemies.players.iter().filter(|p| p.status == "hidden" && alive(p)
+            && p.level_shift().is_some_and(|d| d < 0.)).collect();
+        if hidden.is_empty() { return; }
+        let strength = |p: &Player| {
+            let account = id(p)?;
+            let points = m.frame.as_ref().and_then(|f| f.pulls.iter().find(|x| x.account == account)).map(|x| x.points);
+            p.support(points, true)
+        };
+        hidden.sort_by(|a, b| strength(b).unwrap_or_default().total_cmp(&strength(a).unwrap_or_default()));
+        // Only compare with public targets when their original pull is known.
+        // Otherwise keep their score ordering and put estimates in 留意.
+        let mut reserve = Vec::new();
+        for p in hidden {
+            let at = self.hard.iter().position(|q| strength(q).is_some_and(|s| strength(p).is_some_and(|x| x > s)));
+            if let Some(i) = at {
+                self.hard.insert(i,p);
+                self.hard_ranks[i..].rotate_right(1);
+                self.hard_ranks[i] = 0;
+                if self.hard.len() > 3 { reserve.push(self.hard.pop().unwrap()); }
+            } else {
+                reserve.push(p);
+            }
+        }
+        reserve.append(&mut self.watch);
+        self.watch = reserve;
     }
 
     pub(crate) fn new(b: &'a Battle) -> Self {
@@ -177,6 +214,10 @@ impl<'a> Opening<'a> {
     }
 
     pub(crate) fn figure(&self, p: &Player, compact: bool) -> String {
+        if p.status == "hidden" && let Some(points) = p.support(None, true) && (contains(&self.hard, p) || contains(&self.watch, p)) {
+            let label = crate::lang::t("胜率贡献");
+            return if compact { format!("≈{points:+.1}") } else { format!("{label} ≈{points:+.1}") };
+        }
         let hard = self.hard.iter().position(|q| std::ptr::eq(*q, p));
         if hard.is_some() || contains(&self.watch, p) {
             let row = self.row(p);
@@ -190,12 +231,12 @@ impl<'a> Opening<'a> {
                 if let Some(n) = account_games(p)
                     && !self.enemies.is_empty() && n < 100. && score < minimum_score(n) && strong(p)
                 {
-                    return if compact { format!("实力达标·综{points}") } else { format!("历史实力达标 · 综合分 {points}") };
+                    return if compact { format!("实力达标·单船{points}") } else { format!("历史实力达标 · 单船表现 {points}") };
                 }
                 return if compact {
-                    format!("综{points}")
+                    format!("单船{points}")
                 } else {
-                    format!("综合分 {points} · 敌方可评第 {}", self.hard_ranks[index])
+                    format!("单船表现 {points} · 敌方可评第 {}", self.hard_ranks[index])
                 };
             }
             return row.map_or_else(|| "–".into(), |r| r.watch_reason(compact));
@@ -283,7 +324,7 @@ pub(crate) struct Row {
 }
 
 pub(super) fn missing_record(score: i64, compact: bool) -> String {
-    if compact { format!("综{score}") } else { format!("本船暂无记录 · 综合分 {score}") }
+    if compact { format!("单船{score}") } else { format!("本船暂无记录 · 单船表现 {score}") }
 }
 
 impl Row {
@@ -311,24 +352,24 @@ impl Row {
             FewHighRank => "少场靠前",
             NewShip => "新船",
             Reserve => "高分候补",
-            ScoreOnly | ShipRecord => return Some(format!("综{}", self.score)),
+            ScoreOnly | ShipRecord => return Some(format!("单船{}", self.score)),
         };
         Some(match self.reserve {
             Some(display) => format!("{short}·实力{display}"),
-            None => format!("{short}·综{}", self.score),
+            None => format!("{short}·单船{}", self.score),
         })
     }
 
     fn watch_reason(&self, compact: bool) -> String {
         if let Some(display) = self.reserve {
-            return if compact { format!("实力{display}") } else { format!("实力分 {display}") };
+            return if compact { format!("实力{display}") } else { format!("综合实力 {display}") };
         }
         match self.focus {
             Some(Reason::Reroll | Reason::RerollNewShip) => {
                 if compact { "转生".into() } else { "转生 · Ⅴ级以上表现强".into() }
             }
-            Some(Reason::PossibleReroll) if !compact => format!("疑似转生 · 综合与实力双高 · 综合{}", self.score),
-            Some(Reason::FewHighRank) if !compact => format!("少场靠前 · 账号{}场 · 综合{}", self.n, self.score),
+            Some(Reason::PossibleReroll) if !compact => format!("疑似转生 · 单船与综合双高 · 单船{}", self.score),
+            Some(Reason::FewHighRank) if !compact => format!("少场靠前 · 账号{}场 · 单船{}", self.n, self.score),
             _ => self.label().unwrap_or_else(|| "–".into()),
         }
     }

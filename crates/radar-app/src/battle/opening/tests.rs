@@ -50,14 +50,14 @@ fn sample_protection_does_not_erase_input_or_conflate_zero_with_missing() {
         assert!(!grade_history(&p, d));
     }
     assert!(grade_history(&p, Some(20.)));
-    assert!(!ordinary_tags_allowed(&p));
+    assert!(!enough_history(&p));
     p.overall.as_mut().unwrap().battles = 300.;
-    assert!(ordinary_tags_allowed(&p));
+    assert!(enough_history(&p));
     p.flags.novice = true;
-    assert!(!ordinary_tags_allowed(&p));
+    assert!(!enough_history(&p));
     p.flags.novice = false;
     p.is_self = true;
-    assert!(!ordinary_tags_allowed(&p));
+    assert!(enough_history(&p));
     p.is_self = false;
     p.p13.as_mut().unwrap().band = 7;
     assert!(display_card(&p).is_none());
@@ -72,9 +72,9 @@ fn opening_half_points_agree_with_the_roster_without_promoting_a_rounded_score()
     assert_eq!(o.hard.len(), 1);
     let p = o.hard[0];
     assert_eq!(super::super::int(p.score), "1,801");
-    assert_eq!(o.figure(p, true), "综1801");
-    assert_eq!(o.figure(p, false), "综合分 1801 · 敌方可评第 1");
-    assert_eq!(o.row(p).unwrap().label().unwrap(), "老手新船·综1801");
+    assert_eq!(o.figure(p, true), "单船1801");
+    assert_eq!(o.figure(p, false), "单船表现 1801 · 敌方可评第 1");
+    assert_eq!(o.row(p).unwrap().label().unwrap(), "老手新船·单船1801");
     assert!(o.watch.is_empty());
 }
 
@@ -143,8 +143,8 @@ fn stable_ties_refill_and_overflow_do_not_reassign_the_bottom_two() {
     assert_eq!(seats(o.visible(4).1), [1]);
     assert_eq!(seats(&o.watch), [1, 5, 6]);
     assert!(o.soft.is_empty());
-    assert_eq!(o.figure(o.watch[0], true), "少场靠前·综1900");
-    assert_eq!(o.figure(o.watch[1], true), "疑似转生·综1500");
+    assert_eq!(o.figure(o.watch[0], true), "少场靠前·单船1900");
+    assert_eq!(o.figure(o.watch[1], true), "疑似转生·单船1500");
 }
 
 #[test]
@@ -176,14 +176,14 @@ fn opening_highlight_requires_enough_evidence_and_uses_valid_alternatives() {
     s.avg_damage = Some(132000.);
     s.damage_ratio = Some(1.4);
     s.damage_ratio_adj = Some(1.19);
-    assert_eq!(figure(p.clone(), false), "综合分 1827 · 敌方可评第 1");
+    assert_eq!(figure(p.clone(), false), "单船表现 1827 · 敌方可评第 1");
     p.ship_stats.as_mut().unwrap().damage_ratio_adj = Some(1.2);
     assert_eq!(figure(p.clone(), false), "本船 19 场 · 场均 13.2万");
     p.ship.lesta = true;
-    assert_eq!(figure(p.clone(), true), "综1827");
+    assert_eq!(figure(p.clone(), true), "单船1827");
     p.ship.lesta = false;
     p.ship_stats.as_mut().unwrap().battles = 4.;
-    assert_eq!(figure(p.clone(), true), "综1827");
+    assert_eq!(figure(p.clone(), true), "单船1827");
     let s = p.ship_stats.as_mut().unwrap();
     s.battles = 20.;
     s.avg_damage = None;
@@ -193,7 +193,7 @@ fn opening_highlight_requires_enough_evidence_and_uses_valid_alternatives() {
     s.win_rate = Some(f64::NAN);
     s.avg_damage = Some(132000.);
     s.damage_ratio = Some(f64::INFINITY);
-    assert_eq!(figure(p.clone(), true), "综1827");
+    assert_eq!(figure(p.clone(), true), "单船1827");
     p.ship_stats.as_mut().unwrap().damage_ratio = Some(1.2);
     assert_eq!(figure(p, true), "场均 13.2万");
 }
@@ -207,9 +207,9 @@ fn opening_evidence_follows_the_original_order_and_the_actual_gate() {
         sample(10., 1., 1000., 0.3),
     ]);
     let o = Opening::new(&b);
-    assert_eq!(o.figure(o.hard[0], false), "综合分 1827 · 敌方可评第 2");
-    assert_eq!(o.figure(o.hard[1], false), "历史实力达标 · 综合分 1100");
-    assert_eq!(o.figure(o.hard[1], true), "实力达标·综1100");
+    assert_eq!(o.figure(o.hard[0], false), "单船表现 1827 · 敌方可评第 2");
+    assert_eq!(o.figure(o.hard[1], false), "历史实力达标 · 单船表现 1100");
+    assert_eq!(o.figure(o.hard[1], true), "实力达标·单船1100");
 }
 
 #[test]
@@ -234,8 +234,8 @@ fn opening_missing_ship_history_uses_score_without_claiming_a_first_battle() {
         b.mode = mode.into();
         let o = Opening::new(&b);
         let player = o.hard[0];
-        assert_eq!(o.figure(player, false), "综合分 1827 · 敌方可评第 1");
-        assert_eq!(o.figure(player, true), "综1827");
+        assert_eq!(o.figure(player, false), "单船表现 1827 · 敌方可评第 1");
+        assert_eq!(o.figure(player, true), "单船1827");
     }
 }
 
@@ -245,29 +245,29 @@ fn opening_labels_distinguish_confirmed_rerolls_from_small_samples_and_absent_st
         let b = game(vec![p]);
         Opening::new(&b).row(&b.enemies.players[0]).unwrap().label().unwrap()
     };
-    assert_eq!(badge(sample(2001., 0., 1827., 0.6)), "老手新船·综1827");
-    assert_eq!(badge(sample(299., 0., 1510., 0.5)), "新船·综1510");
-    assert_eq!(figure(sample(14., 4., 1543., STRONG_CUT), false), "疑似转生 · 综合与实力双高 · 综合1543");
+    assert_eq!(badge(sample(2001., 0., 1827., 0.6)), "老手新船·单船1827");
+    assert_eq!(badge(sample(299., 0., 1510., 0.5)), "新船·单船1510");
+    assert_eq!(figure(sample(14., 4., 1543., STRONG_CUT), false), "疑似转生 · 单船与综合双高 · 单船1543");
     for n in [21., 299., 300.] {
         let mut p = sample(n, 0., 1750., 0.6);
         p.flags.reroll = true;
-        assert_eq!(badge(p.clone()), "转生新船·综1750");
+        assert_eq!(badge(p.clone()), "转生新船·单船1750");
         p.ship_stats = None;
-        assert_eq!(badge(p), "转生·综1750");
+        assert_eq!(badge(p), "转生·单船1750");
     }
     let mut p = sample(301., 0., 1700., 0.6);
     for b in [-1., 5.1, 302., f64::NAN, f64::INFINITY] {
         p.ship_stats.as_mut().unwrap().battles = b;
-        assert_eq!(figure(p.clone(), true), "综1700");
+        assert_eq!(figure(p.clone(), true), "单船1700");
     }
     p.ship_stats = None;
-    assert_eq!(figure(p, false), "综合分 1700 · 敌方可评第 1");
+    assert_eq!(figure(p, false), "单船表现 1700 · 敌方可评第 1");
     let mut p = sample(301., 20., 1700., 0.6);
     p.ship_stats.as_mut().unwrap().avg_damage = None;
     assert_eq!(figure(p.clone(), true), "胜率 100.0%");
     p.ship.kind = "Destroyer".into();
     p.ship_stats.as_mut().unwrap().win_rate = Some(101.);
-    assert_eq!(figure(p, true), "综1700");
+    assert_eq!(figure(p, true), "单船1700");
 }
 
 fn output(p: Player) -> Damage {
@@ -393,7 +393,7 @@ fn watch_keeps_every_qualified_reserve_once_and_takes_precedence_over_soft() {
     assert_eq!(scores(&o.watch), [1900, 1800, 1700, 1600, 1300, 1000, 900]);
     assert!(o.soft.is_empty());
     assert_eq!(o.figure(o.watch[0], true), "实力1600");
-    assert_eq!(o.figure(o.watch[1], false), "实力分 1601");
+    assert_eq!(o.figure(o.watch[1], false), "综合实力 1601");
     assert_eq!(o.figure(o.watch[2], true), "实力1602");
     assert_eq!(o.figure(o.watch[3], true), "转生");
     assert_eq!(o.figure(o.watch[5], false), "转生 · Ⅴ级以上表现强");

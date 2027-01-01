@@ -13,10 +13,10 @@ pub struct DayRow {
     pub pr: String,
     pub pr_color: u32,
 }
-/// A row of the day list: `day` is `None` for the 7-day total.
-pub fn day_row(day: Option<&str>, c: &Card, today: &str, narrow: bool) -> DayRow {
+/// A row of the day list: `day` is `None` for the selected period.
+pub fn day_row(day: Option<&str>, c: &Card, today: &str, narrow: bool, days: u16) -> DayRow {
     DayRow {
-        name: day.map_or("近 7 天".into(), day_name),
+        name: day.map_or_else(|| place(None, days), day_name),
         count: format!("{} 场", c.total.battles),
         tag: day_tag(&c.verdict, day == Some(today), narrow).to_string(),
         tone: day_tone(&c.verdict),
@@ -121,14 +121,13 @@ pub fn sort_ships(ships: &[ShipRow], sort: Option<(By, bool)>) -> (Vec<&ShipRow>
 }
 pub const FEW_DIVIDER: &str = "不到 3 场，图一乐";
 /// The ship table's subtitle after the place; when sorted, `RESET` follows it as a link.
-pub fn ships_note(place: &str, sort: Option<(By, bool)>, narrow: bool) -> String {
+pub fn ships_note(place: &str, sort: Option<(By, bool)>) -> String {
     match sort {
         Some((by, desc)) => {
             let name = SHIP_HEADS.iter().find(|h| h.0 == Some(by)).map_or("", |h| h.2);
             format!("{place} · 按{name}从{}", if desc { "高到低" } else { "低到高" })
         }
-        None if narrow => place.to_string(),
-        None => format!("{place} · 打得好、打得多的在前"),
+        None => place.to_string(),
     }
 }
 pub const RESET: &str = "恢复默认";
@@ -311,7 +310,7 @@ pub fn newest_first(rows: &[Brief]) -> Vec<&Brief> {
 pub fn midnight(rows: &[&Brief]) -> Option<usize> {
     (1..rows.len()).find(|&i| rows[i - 1].t.as_str() < "06:00" && rows[i].t.as_str() >= "06:00")
 }
-pub const MIDNIGHT: &str = "0 点 · 上面是次日凌晨";
+pub const MIDNIGHT: &str = "0 点";
 
 /// The two tables with a fixed height.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

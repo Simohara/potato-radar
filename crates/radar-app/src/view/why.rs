@@ -36,13 +36,19 @@ pub(crate) fn fades_in(since: f32) -> Option<f32> {
     let step = fade(since);
     (step > 0).then(|| WHY_GLOW.0 - 0.1 * f32::from(step - 1) - since)
 }
-/// A line of the three, and one of the details, with nothing in it wrapped.
-const LINE_H: f32 = 52.0;
-const DETAIL_H: f32 = 30.0;
+/// A line of the three (what happened, and the small print under it), and one of the details, with nothing in it wrapped.
+const LINE_H: f32 = S1 + LH + LH_NOTE + S1;
+const DETAIL_H: f32 = LH + S1;
 /// The lines there is always room for, so that what is under them stays where it is while nothing wraps.
 const LINES: usize = 3;
 /// A change this long ago is not what is going on any more.
 const LAST_S: i32 = 30;
+
+fn recent(m: &Model, s: &Story, w: &Window, replay: bool) -> bool {
+    let live = !replay && m.joint.as_ref().is_some_and(|j| j.battle.is_some() || j.viewer.is_some());
+    let now = if live { m.frame.as_ref().and_then(|f| f.sec).map_or(s.t, |v| v.floor() as i32) } else { s.t };
+    (0..=LAST_S).contains(&now.saturating_sub(w.t))
+}
 
 /// A ship or a zone, as `Hit::Pin` and the server count them.
 pub(crate) fn trackable(key: u8) -> bool {
@@ -362,35 +368,61 @@ fn basis(k: Of) -> &'static str {
     }
 }
 
+/// What 胜率解读 is about, where the battle has it.
+pub(super) fn told(m: &Model) -> Option<&JointDisplay> {
+    m.joint.as_ref().filter(|j| j.active && j.seats.len() == 24)
+}
+
 /// 胜率解读, its switch and 详情 on its heading. Nothing where the battle has none.
 pub(super) fn card(pen: &mut Pen, m: &Model, b: &Battle, v: &View, replay: bool, y: f32) -> f32 {
-    let Some(j) = m.joint.as_ref().filter(|j| j.active && j.seats.len() == 24) else { return y };
+    let Some(j) = told(m) else { return y };
     let on = v.prefs.why;
-    let (left, right) = pen.pane;
+    let ((left, right), (first, last)) = (pen.pane, pen.edges());
     let top = pen.heading(y, "胜率解读", "");
-    let (line, mid) = (y + 14.0 + base(25.5, 17.0), y + 14.0 + 12.75);
-    pen.tip(Rect::new(left, y + 14.0, right - left, 25.5), "why");
-    pen.check(Rect::new(right - 36.0, mid - 10.0, 20.0, 20.0), 2.0, on);
-    pen.hit(Rect::new(right - 46.0, y + 14.0, 46.0, 25.5), Hit::Toggle(Toggle::Why));
+    let line = heading_line(y);
+    pen.tip(Rect::new(left, y + S4, right - left, LH), "why");
+    pen.check(Rect::new(last - 20.0, y + S4 + 2.0, 20.0, 20.0), 2.0, on);
+    pen.hit(Rect::new(last - 30.0, y + S4, right - last + 30.0, LH), Hit::Toggle(Toggle::Why));
     if !on {
         return top;
     }
-    let (open, ink) = (v.why.is_some(), (15.0, 600, if v.hover == Some(Hit::Why) { INK } else { MUTE }));
-    let word = if open { "收起" } else { "详情" };
-    let from = right - 50.0 - pen.width(word, ink);
-    pen.text(word, right - 50.0, line, Align::Right, ink);
-    pen.hit(Rect::new(from, y + 14.0, right - 50.0 - from, 25.5), Hit::Why);
+    let (open, ink) = (v.why.is_some(), (TEXT, 400, if v.hover == Some(Hit::Why) { INK } else { MUTE }));
+    let (word, end) = (if open { "收起" } else { "详情" }, last - 20.0 - S3);
+    let from = end - pen.width(word, ink);
+    pen.text(word, end, line, Align::Right, ink);
+    pen.hit(Rect::new(from, y + S4, end - from, LH), Hit::Why);
+    // once, outside the sliding pages and above even a pinned row or a disconnect
+    let heavy = !replay && m.important().is_some_and(|f| f.urgent || (v.why == Some(WhyTab::Recent) && f.heavy.is_some()));
+    let top = if heavy {
+        let card = pen.card(top);
+        let told = Told {
+            name: t("回港要排队了").into_owned(),
+            what: t("5:01–8:00，两边都可能掉两艘以上。").into_owned(),
+            more: vec![t("头班船就别抢了。").into_owned()], ..Default::default()
+        };
+        let h = two_lines(pen, &told, None, BODY, top, None, v, 1.0, "why_recent");
+        pen.grow(card, h);
+        top + h + S2
+    } else { top };
     let Some(s) = &j.story else {
         // it goes on from the next second on
-        pen.fill(left, top, right - left, LINE_H * LINES as f32, 8.0, WHITE);
-        pen.text("等待战况", left + 16.0, top + 14.0 + base(24.0, 16.0), Align::Left, (16.0, 400, MUTE));
+        pen.fill(left, top, right - left, LINE_H * LINES as f32, RADIUS, WHITE);
+        pen.text("等待战况", first, top + S3 + base(LH, BODY), Align::Left, (BODY, 400, MUTE));
         return top + LINE_H * LINES as f32;
     };
+    // Legacy recordings lack the binding and the live curve. Leave dated replay data alone.
+    let verified;
+    let s = if replay || m.past.is_some() || (j.battle.is_none() && j.viewer.is_none()) {
+        s
+    } else {
+        verified = crate::deficit::checked(m, s);
+        &verified
+    };
     let words = Words { m, b, zh: v.prefs.zh, replay };
-    if let Some(w) = s.window.as_ref().filter(|w| s.t - w.t <= LAST_S) {
+    if let Some(w) = s.window.as_ref().filter(|w| recent(m, s, w, replay)) {
         let net = format!("{} {}", span(w.from, w.t), with("净变化", points(words.shown(w.p[1], w.t) - words.shown(w.p[0], w.from))));
-        let x = left + 2.0 + pen.width("胜率解读", (17.0, 600, INK)) + 12.0;
-        pen.cut(&net, x, line, (from - 12.0 - x).max(0.0), Align::Left, (15.0, 400, MUTE));
+        let x = first + pen.width("胜率解读", (HEAD, 600, INK)) + S2;
+        pen.cut(&net, x, line, (from - S3 - x).max(0.0), Align::Left, (TEXT, 400, MUTE));
     }
     let card = pen.card(top);
     let mut at = top;
@@ -467,11 +499,11 @@ fn under(pen: &mut Pen, words: &Words, j: &JointDisplay, s: &Story, v: &View, to
 
 /// The three lines, whoever is away above them and what else goes on under them. Returns the bottom.
 fn lines(pen: &mut Pen, words: &Words, j: &JointDisplay, s: &Story, v: &View, mut at: f32) -> f32 {
-    let (left, right) = pen.pane;
+    let ((left, right), (first, last)) = (pen.pane, pen.edges());
     // who is away moves the number on screen, not the model's that the rest is about
     if let Some((told, &(t, _, _, p))) = j.curve.last().and_then(|c| Some((words.gone(c.0)?, c))) {
         let own = moved(p, -shift(&j.away, t.into()));
-        at += two_lines(pen, &told, Some((100.0 * (p - own), basis(Of::Now))), at, None, v, 0.0, "why_row");
+        at += two_lines(pen, &told, Some((100.0 * (p - own), basis(Of::Now))), BODY, at, None, v, 0.0, "why_row");
         pen.hairline(left, at, right - left);
     }
     // the one tracked has its line above; what came up beside the others takes its place
@@ -479,21 +511,22 @@ fn lines(pen: &mut Pen, words: &Words, j: &JointDisplay, s: &Story, v: &View, mu
     let from = at;
     for (i, r) in rows.iter().take(LINES).enumerate() {
         let figure = r.part.as_ref().map(|(_, p)| (p.v, basis(p.kind)));
-        let h = two_lines(pen, &words.row(r, s), figure, at, Some(r.key).filter(|k| trackable(*k)), v, glow(v, r.key), "why_row");
+        // the first is what a running battle's page is opened for
+        let h = two_lines(pen, &words.row(r, s), figure, if i == 0 { TITLE } else { BODY }, at, Some(r.key).filter(|k| trackable(*k)), v, glow(v, r.key), "why_row");
         if i > 0 {
             pen.hairline(left, at, right - left);
         }
         at += h;
     }
-    if rows.is_empty() {
-        pen.text("平静", left + 16.0, at + 14.0 + base(24.0, 16.0), Align::Left, (16.0, 400, MUTE));
+    if rows.is_empty() && (words.replay || !words.m.important().is_some_and(|f| f.urgent)) {
+        pen.text("平静", first, at + S3 + base(LH, BODY), Align::Left, (BODY, 400, MUTE));
     }
     at = at.max(from + LINE_H * LINES as f32);
     if rows.len() > LINES {
         pen.hairline(left, at, right - left);
         let all: Vec<_> = rows[LINES..].iter().map(|r| words.row(r, s)).map(|t| sentence(&Told { what: t.brief.clone(), ..t }, "")).collect();
-        let line = at + base(DETAIL_H, 14.0);
-        at += DETAIL_H + run(pen, &with("同时", all.join(" · ")), (left + 16.0, line), (left + 16.0, right - 16.0), 20.0, (14.0, 600, WARN)).1 - line;
+        let line = at + base(DETAIL_H, NOTE);
+        at += DETAIL_H + run(pen, &with("同时", all.join(" · ")), (first, line), (first, last), LH_NOTE, (NOTE, 400, WARN)).1 - line;
     }
     at
 }
@@ -528,35 +561,36 @@ fn run(pen: &mut Pen, text: &str, at: (f32, f32), (left, right): (f32, f32), lh:
     end
 }
 
-/// Whose, what and how over where, when and who; how far it moves the chance at the right. Returns its height.
+/// Whose, what and how over where, when and who; how far it moves the chance at the right. Its name in `size`, and in
+/// `TITLE` the figure too. Returns its height.
 #[allow(clippy::too_many_arguments)]
-fn two_lines(pen: &mut Pen, told: &Told, figure: Option<(f64, &'static str)>, y: f32, key: Option<u8>, v: &View, glow: f32, tip: &'static str) -> f32 {
+fn two_lines(pen: &mut Pen, told: &Told, figure: Option<(f64, &'static str)>, size: f32, y: f32, key: Option<u8>, v: &View, glow: f32, tip: &'static str) -> f32 {
     let mut r = Rect::new(pen.pane.0, y, pen.pane.1 - pen.pane.0, LINE_H);
     let under = pen.items.len();
     if glow > 0.0 {
-        pen.fill(r.x, r.y, r.w, r.h, 8.0, blend(WHITE, Color::hex(0xfdf0d5, 1.0), glow));
+        pen.fill(r.x, r.y, r.w, r.h, RADIUS, blend(WHITE, Color::hex(0xfdf0d5, 1.0), glow));
     } else if key.is_some() && v.hover == key.map(Hit::Pin) {
-        pen.fill(r.x, r.y, r.w, r.h, 8.0, HOVER);
+        pen.fill(r.x, r.y, r.w, r.h, RADIUS, HOVER);
     }
     let filled = pen.items.len() > under;
-    let (one, two) = (r.y + 6.0 + base(24.0, 18.0), r.y + 30.0 + base(17.0, 13.0));
-    let (left, mut end) = (r.x + 16.0, r.right() - 16.0);
+    let (one, two) = (r.y + S1 + base(LH, size), r.y + S1 + LH + base(LH_NOTE, NOTE));
+    let (left, mut end) = pen.edges();
     if let Some((points_, word)) = figure {
-        let (text, ink) = (points(points_), (20.0, 600, side(points_)));
+        let (text, ink) = (points(points_), (size, if size > HEAD { 600 } else { 400 }, side(points_)));
         pen.put(&text, end, one, Align::Right, ink);
-        pen.text(word, end, two, Align::Right, (13.0, 400, MUTE));
-        end -= pen.wide(&text, ink).max(pen.width(word, (13.0, 400, MUTE))) + 14.0;
+        pen.text(word, end, two, Align::Right, (NOTE, 400, MUTE));
+        end -= pen.wide(&text, ink).max(pen.width(word, (NOTE, 400, MUTE))) + S3;
     }
     let small = told.more.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
-    let mut x = whose(pen, told, left, one, 18.0);
-    x += pen.cut(&told.name, x, one, end - x, Align::Left, (18.0, 600, INK)) + 10.0;
-    let more = run(pen, &told.what, (x, one), (left, end), 24.0, (17.0, 400, INK)).1 - one;
-    r.h += run(pen, &small, (left, two + more), (left, end), 17.0, (13.0, 400, MUTE)).1 - two;
+    let mut x = whose(pen, told, left, one);
+    x += pen.cut(&told.name, x, one, end - x, Align::Left, (size, 600, INK)) + S2;
+    let more = run(pen, &told.what, (x, one), (left, end), LH, (BODY, 400, INK)).1 - one;
+    r.h += run(pen, &small, (left, two + more), (left, end), LH_NOTE, (NOTE, 400, MUTE)).1 - two;
     if filled {
         pen.grow(under, r.h);
     }
     if key.is_some() && key == v.pin {
-        pen.fill(r.x, r.y + 8.0, 3.0, r.h - 16.0, 1.5, INK);
+        pen.fill(r.x, r.y + S2, 3.0, r.h - 2.0 * S2, 1.5, INK);
     }
     if let Some(key) = key {
         pen.hit(r, Hit::Pin(key));
@@ -566,11 +600,11 @@ fn two_lines(pen: &mut Pen, told: &Told, figure: Option<(f64, &'static str)>, y:
 }
 
 /// 我方 or 敌方 in its colour; where what follows starts.
-fn whose(pen: &mut Pen, told: &Told, x: f32, line: f32, size: f32) -> f32 {
+fn whose(pen: &mut Pen, told: &Told, x: f32, line: f32) -> f32 {
     let Some(ours) = told.ours else { return x };
-    let (word, ink) = (if ours { "我方" } else { "敌方" }, (size - 2.0, 600, if ours { US } else { THEM }));
+    let (word, ink) = (if ours { "我方" } else { "敌方" }, (TEXT, 400, if ours { US } else { THEM }));
     pen.text(word, x, line, Align::Left, ink);
-    x + pen.width(word.trim_end(), ink) + 8.0
+    x + pen.width(word.trim_end(), ink) + S2
 }
 
 /// All of it on one line, for the tip: nothing in it is cut.
@@ -606,45 +640,42 @@ fn pinned(pen: &mut Pen, words: &Words, s: &Story, key: u8, v: &View, y: f32) ->
     }
     told.more.insert(0, t("追踪中").into_owned());
     // what the last change says of it, or else what is still felt of it
-    let changed = s.window.iter().filter(|w| s.t - w.t <= LAST_S).flat_map(|w| w.main.iter().chain(&w.parts)).find(|p| p.i == key);
+    let changed = s.window.iter().filter(|w| recent(words.m, s, w, words.replay)).flat_map(|w| {
+        let net = words.shown(w.p[1], w.t) - words.shown(w.p[0], w.from);
+        w.main.iter().filter(move |p| net * p.v > 0.0).chain(&w.parts)
+    }).find(|p| p.i == key);
     let felt = s.stand.iter().flat_map(|s| &s.past).find(|p| p.i == key);
     told.more.extend(changed.and_then(early));
     let figure = changed.or(felt).map(|p| (p.v, basis(p.kind)));
-    two_lines(pen, &told, figure, y, Some(key), v, glow(v, key), "why_pin")
+    two_lines(pen, &told, figure, BODY, y, Some(key), v, glow(v, key), "why_pin")
 }
 
-/// The names of the pages, a bar under the one on show: it slides over from the one before. Returns the bottom.
+/// The names of the pages, a bar under the one on show. Returns the bottom.
 fn tabs(pen: &mut Pen, tab: WhyTab, v: &View, replay: bool, y: f32) -> f32 {
-    let mut x = pen.pane.0 + 16.0;
-    let (mut was, mut now) = (None, (0.0, 0.0));
+    let mut x = pen.edges().0;
+    let mut now = (0.0, 0.0);
     for (to, name, tip) in WhyTab::ALL.into_iter().filter(|t| !(replay && t.0.deep())) {
-        let ink = choice(15.0, tab == to, v.hover == Some(Hit::WhyTab(to)));
+        let ink = choice(TEXT, tab == to, v.hover == Some(Hit::WhyTab(to)));
         let w = pen.width(name, ink);
-        pen.text(name, x, y + 8.0 + base(22.0, 15.0), Align::Left, ink);
+        pen.text(name, x, y + S2 + base(LH, TEXT), Align::Left, ink);
         if tab == to {
             now = (x, w);
-        } else if v.fx.why_from.0 == Some(to) {
-            was = Some((x, w));
         }
-        let r = Rect::new(x - 6.0, y + 4.0, w + 12.0, 30.0);
+        let r = Rect::new(x - S2, y + S1, w + 2.0 * S2, LH + S2);
         pen.hit(r, Hit::WhyTab(to));
         pen.tip(r, tip);
-        x += w + 18.0;
+        x += w + S4;
     }
-    if let Some((x, w)) = was.filter(|_| v.why.is_some() && v.fx.why_turn < anim::INDICATOR_D) {
-        let t = anim::ease_at(&anim::INDICATOR, v.fx.why_turn, anim::INDICATOR_D);
-        now = (x + (now.0 - x) * t, (w + (now.1 - w) * t).max(0.0));
-    }
-    pen.fill(now.0, y + 32.0, now.1, 2.0, 0.0, INK);
-    y + 40.0
+    pen.fill(now.0, y + S2 + LH, now.1, 2.0, 0.0, INK);
+    y + S2 + LH + S2
 }
 
 /// What the page `tab` says, under the names. Returns the bottom.
 fn details(pen: &mut Pen, words: &Words, s: &Story, tab: WhyTab, v: &View, mut y: f32) -> f32 {
-    let (left, right) = (pen.pane.0, pen.pane.1);
+    let edges = pen.edges();
     let head = |pen: &mut Pen, text: &str, y: f32| {
-        let line = y + base(22.0, 13.0);
-        y + 24.0 + run(pen, text, (left + 16.0, line), (left + 16.0, right - 16.0), 18.0, (13.0, 400, MUTE)).1 - line
+        let line = y + base(LH_NOTE, NOTE);
+        y + LH_NOTE + S1 + run(pen, text, (edges.0, line), edges, LH_NOTE, (NOTE, 400, MUTE)).1 - line
     };
     // the deep pages come with the server's next working out
     let origin = s.origin.as_ref();
@@ -659,7 +690,7 @@ fn details(pen: &mut Pen, words: &Words, s: &Story, tab: WhyTab, v: &View, mut y
         WhyTab::Stands => match &s.stand {
             None => y = head(pen, &t("计算中"), y),
             Some(s) => {
-                y = head(pen, &format!("{} · {}", with("截至", clock(s.t)), with("50 加上这些等于", format!("{:.1}%", words.shown(s.p, s.t)))), y);
+                y = head(pen, &format!("{} · {:.1}%", with("截至", clock(s.t)), words.shown(s.p, s.t)), y);
                 for i in 0..10u8 {
                     let mut told = words.amount(i, Some(s));
                     told.more = vec![];
@@ -689,7 +720,9 @@ fn details(pen: &mut Pen, words: &Words, s: &Story, tab: WhyTab, v: &View, mut y
         },
         WhyTab::Past => {
             let past = origin.map(|o| &o.stand).or(s.stand.as_ref());
-            y = head(pen, &t(if past.is_some_and(|p| p.past.is_empty()) { "暂无" } else { "过去的事还在影响多少。逐条单独算，不能相加" }), y);
+            if past.is_none_or(|p| p.past.is_empty()) {
+                y = head(pen, &t(if past.is_some() { "暂无" } else { "计算中" }), y);
+            }
             let mut felt: Vec<_> = past.iter().flat_map(|p| &p.past).collect();
             felt.sort_by(|a, b| b.v.abs().total_cmp(&a.v.abs()));
             for p in felt.into_iter().take(12) {
@@ -697,7 +730,9 @@ fn details(pen: &mut Pen, words: &Words, s: &Story, tab: WhyTab, v: &View, mut y
             }
         }
         WhyTab::Recent => {
-            y = head(pen, &t(if s.recent.is_empty() { "暂无" } else { "近 5 分钟的重要提醒，新的在上" }), y);
+            if s.recent.is_empty() && (words.replay || !words.m.important().is_some_and(|f| f.heavy.is_some())) {
+                y = head(pen, &t("暂无"), y);
+            }
             for f in &s.recent {
                 y = one_line(pen, &words.fact(f), &clock(f.alert), MUTE, Some(f.key), v, y);
             }
@@ -710,7 +745,7 @@ fn details(pen: &mut Pen, words: &Words, s: &Story, tab: WhyTab, v: &View, mut y
             }
         },
     }
-    y + 10.0
+    y + S3
 }
 
 /// 综合局势 of 当前 by ship, zone and front, the largest first. With the line-ups and the small ones it is all of it.
@@ -752,7 +787,7 @@ fn last(pen: &mut Pen, words: &Words, w: &Window, mut y: f32) -> f32 {
     let rest = Told { name: t("其余小项").into_owned(), ..Told::default() };
     y = one_line(pen, &rest, &points(rest_val), side(rest_val), None, &none, y);
     let all = Told { name: t("合计").into_owned(), ..Told::default() };
-    pen.hairline(pen.pane.0 + 16.0, y, pen.pane.1 - pen.pane.0 - 32.0);
+    pen.hairline(pen.pane.0, y, pen.pane.1 - pen.pane.0);
     one_line(pen, &all, &points(net), side(net), None, &none, y)
 }
 
@@ -780,18 +815,19 @@ fn one_line(pen: &mut Pen, told: &Told, figure: &str, color: Color, key: Option<
     if hovered {
         pen.fill(r.x + 6.0, r.y, r.w - 12.0, r.h, 5.0, HOVER);
     }
-    let (line, fig) = (y + base(DETAIL_H, 15.0), (16.0, 600, color));
-    pen.put(figure, r.right() - 16.0, line, Align::Right, fig);
-    let end = r.right() - 16.0 - pen.wide(figure, fig) - 12.0;
-    let left = r.x + if told.sub { 36.0 } else { 16.0 };
-    let x = whose(pen, told, left, line, 16.0);
+    let (line, fig) = (y + base(DETAIL_H, BODY), (BODY, 400, color));
+    let (first, last) = pen.edges();
+    pen.put(figure, last, line, Align::Right, fig);
+    let end = last - pen.wide(figure, fig) - S3;
+    let left = first + if told.sub { S4 } else { 0.0 };
+    let x = whose(pen, told, left, line);
     let small = told.more.iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
-    let mut at = (x + pen.cut(&told.name, x, line, end - x, Align::Left, (15.0, 600, INK)) + 8.0, line);
+    let mut at = (x + pen.cut(&told.name, x, line, end - x, Align::Left, (BODY, 600, INK)) + S2, line);
     if !told.what.is_empty() {
-        at = run(pen, &told.what, at, (left, end), 20.0, (15.0, 400, INK));
-        at.0 += 10.0;
+        at = run(pen, &told.what, at, (left, end), LH_NOTE, (TEXT, 400, INK));
+        at.0 += S2;
     }
-    r.h += run(pen, &small, at, (left, end), 20.0, (13.0, 400, MUTE)).1 - line;
+    r.h += run(pen, &small, at, (left, end), LH_NOTE, (NOTE, 400, MUTE)).1 - line;
     if hovered {
         pen.grow(under, r.h);
     }

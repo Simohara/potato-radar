@@ -27,6 +27,10 @@ struct Channel {
 pub(super) struct Channels(BTreeMap<&'static str, Channel>);
 
 impl Channels {
+    pub(super) fn usable(&self, name: &str) -> bool {
+        self.0.get(name).is_some_and(|c| c.supported == Some(true) && !c.truncated && c.errors == 0 && c.stopped.is_none())
+    }
+
     pub(super) fn infer(defs: &Defs) -> Self {
         let mut channels = Self::default();
         let entity = |class| defs.entities.iter().find(|e| e.name == class);

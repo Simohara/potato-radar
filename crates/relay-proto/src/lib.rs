@@ -142,6 +142,10 @@ pub struct Lookup {
     /// Answer as NDJSON: a `Received` line at once, then the `Answer` line. Off (a client from before): one JSON.
     #[serde(default)]
     pub stream: bool,
+    /// Other regions whose verification tasks this client takes too (with `help`), each looked up on that region's
+    /// vortex, and whose players it pulls (`Answer::pulls_of`). Empty (a client from before): `region`'s only. Which
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
 }
 
 /// The first line of a streamed lookup: the server has the list and is looking.
@@ -221,6 +225,14 @@ pub struct RecordingSeat {
 pub type ShipModeTotals = HashMap<u64, Vec<(u32, u8, u64, u64, u64)>>;
 pub const MODE_SHIPS_PER_ACCOUNT: usize = 64;
 
+/// Players of `region`, not the lookup's, to fetch in full there and upload with `ticket`, which is theirs alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pulls {
+    pub region: String,
+    pub ticket: String,
+    pub ids: Vec<u64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Answer {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -242,6 +254,9 @@ pub struct Answer {
     /// Up to `Lookup::most_pulls` players of nobody's battle to fetch in full and upload with `ticket`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulls: Vec<u64>,
+    /// The same of another region, one of `Lookup::also`, for a client that has none of its own region's to pull.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulls_of: Option<Pulls>,
     /// For the ids of `Lookup::recent` the cache has two snapshots of.
     #[serde(default)]
     pub recent: Vec<Recents>,
@@ -679,6 +694,18 @@ mod tests {
         let r: Registered = serde_json::from_str(r#"{"bias":[0,3,-7,100]}"#).unwrap();
         assert_eq!(r.each(4), Some(vec![0.0, 0.12, -0.28, 0.28]));
         assert_eq!(r.each(24), None, "not whose they are");
+    }
+
+    /// A lookup that offers no other region is what a client from before sent, and one from before reads as offering
+    /// none: either side may be the older.
+    #[test]
+    fn a_lookup_that_takes_no_other_regions_tasks_is_as_before() {
+        let mut q = Lookup { accounts: vec![7], region: "asia".into(), help: true, ..Default::default() };
+        let before = serde_json::to_value(&q).unwrap();
+        assert!(before.get("also").is_none());
+        assert!(serde_json::from_value::<Lookup>(before).unwrap().also.is_empty());
+        q.also = vec!["cn".into()];
+        assert_eq!(serde_json::to_value(&q).unwrap()["also"], serde_json::json!(["cn"]));
     }
 
     #[test]

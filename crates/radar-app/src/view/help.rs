@@ -31,6 +31,10 @@ pub(crate) fn privacy_url(lang: Lang) -> &'static str {
         Lang::Ja => "https://potatoradar.pages.dev/ja/privacy",
     }
 }
+/// The website's home page per UI language, which the privacy page sits under.
+pub(crate) fn site_url(lang: Lang) -> &'static str {
+    privacy_url(lang).trim_end_matches("privacy")
+}
 
 /// The software's statement, in Chinese and in English whatever the window's language.
 pub(super) const STATEMENT: [(&str, &str); 2] = [
@@ -148,18 +152,23 @@ pub(super) fn cat_of(faq_idx: usize) -> usize {
     CATS.iter().position(|c| c.items.contains(&faq_idx)).unwrap_or(0)
 }
 
-const ROW: f32 = 48.0;
-const LINE_H: f32 = 24.0;
-const ANSWER: Ink = (15.0, 400, INK);
-const STRONG: Ink = (15.0, 600, INK);
-const SUBHEADING_INK: Ink = (14.5, 600, INK);
-const SUBHEADING_H: f32 = 22.0;
-const CALLOUT_INK: Ink = (14.5, 500, INK);
-const CALLOUT_H: f32 = 22.0;
-const TABLE_LINE_H: f32 = 20.0;
-const TABLE_PAD_X: f32 = 10.0;
-const TABLE_PAD_Y: f32 = 6.0;
-const INPUT_H: f32 = 112.0;
+const LINE_H: f32 = LH;
+const ANSWER: Ink = (TEXT, 400, INK);
+const STRONG: Ink = (TEXT, 600, INK);
+const SUBHEADING_INK: Ink = (TEXT, 600, INK);
+const SUBHEADING_H: f32 = LH;
+const CALLOUT_INK: Ink = (TEXT, 400, INK);
+const CALLOUT_H: f32 = LH;
+const TABLE_LINE_H: f32 = LH_NOTE;
+const TABLE_PAD_X: f32 = S3;
+const TABLE_PAD_Y: f32 = S2;
+/// Over and under an answer in its card.
+const ANSWER_TOP: f32 = S2;
+const ANSWER_END: f32 = S4;
+/// Four lines, and one for how many characters they have.
+const INPUT_H: f32 = S2 + 4.0 * LH + S6;
+/// The answers of a card or window.
+const BUTTON: f32 = 36.0;
 const SEG_TRACK: Color = Color::hex(0xe2e5e8, 1.0);
 const SEG_LABEL_OFF: Color = Color::hex(0x565c62, 1.0);
 const SPONSOR_BADGE_BG: Color = Color::hex(0xe6f4ea, 1.0);
@@ -167,7 +176,7 @@ const AFDIAN_BG: Color = Color::hex(0x793db6, 1.0);
 const AFDIAN_HOVER: Color = Color::hex(0x633099, 1.0);
 const BMC_BG: Color = Color::hex(0xffdd00, 1.0);
 const BMC_HOVER: Color = Color::hex(0xf2cf00, 1.0);
-const SPONSOR_COPY: Ink = (14.5, 400, EVEN);
+const SPONSOR_COPY: Ink = (TEXT, 400, EVEN);
 
 /// 反馈 waits for the window about the author's server, which the Store version names otherwise.
 fn consent(v: &View) -> &'static str {
@@ -178,18 +187,18 @@ fn consent(v: &View) -> &'static str {
 pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     pen.section("feedback");
     let (left, right) = (pen.pane.0, pen.pane.1);
-    let top_row = y + 10.0;
+    let top_row = y + S3;
     let switch_w = if v.store {
-        let title_ink = (20.0, 600, INK);
-        pen.text("帮助", left, top_row + base(32.0, title_ink.0), Align::Left, title_ink);
-        pen.width("帮助", title_ink)
+        let title_ink = (TITLE, 600, INK);
+        pen.text("帮助", left + INSET, top_row + base(32.0, title_ink.0), Align::Left, title_ink);
+        INSET + pen.width("帮助", title_ink)
     } else {
         let tabs = [(Hit::HelpTab(HelpTab::Help), "帮助"), (Hit::HelpTab(HelpTab::Sponsor), "赞赏")];
-        switch(pen, v, left, top_row, tabs, usize::from(v.help_tab == HelpTab::Sponsor), v.fx.help_tab)
+        switch(pen, v, left, top_row, tabs, usize::from(v.help_tab == HelpTab::Sponsor))
     };
 
     if !v.store && v.help_tab == HelpTab::Sponsor {
-        let top = top_row + 32.0 + 12.0;
+        let top = top_row + 32.0 + S3;
         let s = anim::ease_at(&anim::PAGE_SLIDE, v.fx.help_tab, anim::PAGE_SLIDE_D);
         let a = anim::ease_at(&anim::PAGE_FADE, v.fx.help_tab, anim::PAGE_FADE_D);
         let mut bottom = top;
@@ -199,12 +208,14 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         return bottom;
     }
 
-    let avail = (right - left).max(0.0);
+    // the words of the two links stand on the text edges, their boxes `S2` past them
+    let (first, last) = (left + S2, right - S2);
+    let avail = (last - first).max(0.0);
     let fb = d.feedback;
     let is_open = fb.is_some_and(|f| f.open);
     let entry_label = if is_open { "收起反馈" } else { "反馈 ›" };
     let entry_ink = (
-        15.0,
+        TEXT,
         600,
         if !v.prefs.share_asked {
             DEAD
@@ -215,53 +226,53 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         },
     );
     let ew = pen.width(entry_label, entry_ink);
-    let btn_w = (ew + 16.0).min(avail);
+    let btn_w = (ew + 2.0 * S2).min(avail);
     let rep_info = (!d.replies.is_empty()).then(|| {
         let rep_label = "作者回信 ›";
-        let rep_ink = (15.0, 600, if v.hover == Some(Hit::FeedbackReplies) { INK } else { LINK });
+        let rep_ink = (TEXT, 600, if v.hover == Some(Hit::FeedbackReplies) { INK } else { LINK });
         let rw = pen.width(rep_label, rep_ink);
         let dot_w = if v.replies_unread > 0 { 10.0 } else { 0.0 };
-        let rep_w = (rw + dot_w + 16.0).min(avail);
+        let rep_w = (rw + dot_w + 2.0 * S2).min(avail);
         (rep_label, rep_ink, rw, dot_w, rep_w)
     });
 
-    const ROW_GAP: f32 = 12.0;
-    const BTN_GAP: f32 = 10.0;
-    const BTN_H: f32 = 30.0;
+    const ROW_GAP: f32 = S3;
+    const BTN_GAP: f32 = S2;
+    const BTN_H: f32 = 32.0;
     let actions_w = rep_info.map_or(btn_w, |(_, _, _, _, rep_w)| rep_w + BTN_GAP + btn_w);
-    let (rep_rect, btn_rect, header_bottom) = if switch_w + ROW_GAP + actions_w <= avail {
-        let btn = Rect::new(right - btn_w, top_row + 1.0, btn_w, BTN_H);
-        let rep = rep_info.map(|(_, _, _, _, rep_w)| Rect::new(btn.x - BTN_GAP - rep_w, top_row + 1.0, rep_w, BTN_H));
-        (rep, btn, top_row + 32.0)
+    let (rep_rect, btn_rect, header_bottom) = if switch_w + ROW_GAP + actions_w <= last - left {
+        let btn = Rect::new(last - btn_w, top_row, btn_w, BTN_H);
+        let rep = rep_info.map(|(_, _, _, _, rep_w)| Rect::new(btn.x - BTN_GAP - rep_w, top_row, rep_w, BTN_H));
+        (rep, btn, top_row + BTN_H)
     } else {
-        let row2_y = top_row + 32.0 + 8.0;
+        let row2_y = top_row + 32.0 + S2;
         match rep_info {
             Some((_, _, _, _, rep_w)) if rep_w + BTN_GAP + btn_w <= avail => {
-                let rep = Rect::new(left, row2_y, rep_w, BTN_H);
+                let rep = Rect::new(first, row2_y, rep_w, BTN_H);
                 let btn = Rect::new(rep.right() + BTN_GAP, row2_y, btn_w, BTN_H);
                 (Some(rep), btn, row2_y + BTN_H)
             }
             Some((_, _, _, _, rep_w)) => {
-                let rep = Rect::new(left, row2_y, rep_w, BTN_H);
-                let row3_y = row2_y + BTN_H + 6.0;
-                let btn = Rect::new(left, row3_y, btn_w, BTN_H);
+                let rep = Rect::new(first, row2_y, rep_w, BTN_H);
+                let row3_y = row2_y + BTN_H + S1;
+                let btn = Rect::new(first, row3_y, btn_w, BTN_H);
                 (Some(rep), btn, row3_y + BTN_H)
             }
             None => {
-                let btn = Rect::new(left, row2_y, btn_w, BTN_H);
+                let btn = Rect::new(first, row2_y, btn_w, BTN_H);
                 (None, btn, row2_y + BTN_H)
             }
         }
     };
 
-    let btn_line = btn_rect.y + base(BTN_H, 15.0);
+    let btn_line = btn_rect.y + base(BTN_H, TEXT);
     if v.prefs.share_asked && (v.hover == Some(Hit::Feedback) || is_open) {
         pen.fill(btn_rect.x, btn_rect.y, btn_rect.w, btn_rect.h, 6.0, HOVER);
     }
-    if ew + 16.0 > avail {
-        pen.ell(entry_label, btn_rect.x + 8.0, btn_line, (btn_rect.w - 16.0).max(0.0), Align::Left, entry_ink);
+    if ew + 2.0 * S2 > avail {
+        pen.ell(entry_label, btn_rect.x + S2, btn_line, (btn_rect.w - 2.0 * S2).max(0.0), Align::Left, entry_ink);
     } else {
-        pen.text(entry_label, btn_rect.right() - 8.0, btn_line, Align::Right, entry_ink);
+        pen.text(entry_label, btn_rect.right() - S2, btn_line, Align::Right, entry_ink);
     }
     if v.prefs.share_asked {
         pen.hit(btn_rect, Hit::Feedback);
@@ -270,23 +281,23 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         pen.tip(btn_rect, consent(v));
     }
     if let (Some((rep_label, rep_ink, rw, dot_w, _)), Some(rep_rect)) = (rep_info, rep_rect) {
-        let rep_line = rep_rect.y + base(BTN_H, 15.0);
+        let rep_line = rep_rect.y + base(BTN_H, TEXT);
         if v.hover == Some(Hit::FeedbackReplies) {
             pen.fill(rep_rect.x, rep_rect.y, rep_rect.w, rep_rect.h, 6.0, HOVER);
         }
         if v.replies_unread > 0 {
-            pen.fill(rep_rect.x + 8.0, rep_rect.y + 12.0, 6.0, 6.0, 3.0, Color::hex(0xf4be37, 1.0));
+            pen.fill(rep_rect.x + S2, rep_rect.y + (BTN_H - 6.0) / 2.0, 6.0, 6.0, 3.0, Color::hex(0xf4be37, 1.0));
         }
-        if rw + dot_w + 16.0 > avail {
-            pen.ell(rep_label, rep_rect.x + 8.0 + dot_w, rep_line, (rep_rect.w - dot_w - 16.0).max(0.0), Align::Left, rep_ink);
+        if rw + dot_w + 2.0 * S2 > avail {
+            pen.ell(rep_label, rep_rect.x + S2 + dot_w, rep_line, (rep_rect.w - dot_w - 2.0 * S2).max(0.0), Align::Left, rep_ink);
         } else {
-            pen.text(rep_label, rep_rect.right() - 8.0, rep_line, Align::Right, rep_ink);
+            pen.text(rep_label, rep_rect.right() - S2, rep_line, Align::Right, rep_ink);
         }
         pen.hit(rep_rect, Hit::FeedbackReplies);
         pen.tip(rep_rect, "help_feedback_replies");
     }
 
-    let mut bottom = header_bottom + 12.0;
+    let mut bottom = header_bottom + S3;
     let s_tab = anim::ease_at(&anim::PAGE_SLIDE, v.fx.help_tab, anim::PAGE_SLIDE_D);
     let a_tab = anim::ease_at(&anim::PAGE_FADE, v.fx.help_tab, anim::PAGE_FADE_D);
     pen.with_group(12.0 * v.fx.help_tab_dir * (1.0 - s_tab), 0.0, 1.0, (0.0, 0.0), a_tab, |pen| {
@@ -295,7 +306,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             let t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.feedback_open, anim::DRAWER_OPEN_D);
             let a = anim::ease_at(&anim::PAGE_FADE, v.fx.feedback_open, anim::PAGE_FADE_D);
             if t >= 0.999 && a >= 0.999 {
-                top = feedback_card(pen, f, v, top) + 12.0;
+                top = feedback_card(pen, f, v, top) + S4;
             } else {
                 let first_item = pen.items.len();
                 let first_hit = pen.hits.len();
@@ -317,7 +328,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
                 pen.item(Kind::PopGroup);
                 pen.item(Kind::PopClip);
                 pen.next();
-                top = top + clip_h + 12.0;
+                top = top + clip_h + S4;
             }
         }
 
@@ -325,13 +336,13 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         let faq = faq_for(v.prefs.lang);
         let cats = cats_for(v.prefs.lang);
         let active_cat = if cats.is_empty() { 0 } else { v.help_cat.min(cats.len() - 1) };
-        let top = category_bar(pen, v, cats, active_cat, left, right, top) + 10.0;
+        let top = category_bar(pen, v, cats, active_cat, left, right, top) + S3;
         let active_items: &[usize] = cats.get(active_cat).map_or(&[], |c| c.items.as_slice());
-        let room = right - left - 32.0;
+        let room = right - left - 2.0 * INSET;
         let opened = v.help.filter(|i| active_items.contains(i)).and_then(|i| faq.get(i).map(|qa| (i, cached_answer(pen, i, v.prefs.lang, v.store, qa, room))));
         let ans_t = anim::ease_at(&anim::DRAWER_OPEN, v.fx.help_open, anim::DRAWER_OPEN_D);
         let ans_a = anim::ease_at(&anim::PAGE_FADE, v.fx.help_open, anim::PAGE_FADE_D);
-        let extra = opened.as_ref().map_or(0.0, |(_, layout)| (layout.height + 10.0) * ans_t);
+        let extra = opened.as_ref().map_or(0.0, |(_, layout)| (ANSWER_TOP + layout.height + ANSWER_END) * ans_t);
         let s_cat = anim::ease_at(&anim::PAGE_SLIDE, v.fx.help_cat, anim::PAGE_SLIDE_D);
         let a_cat = anim::ease_at(&anim::PAGE_FADE, v.fx.help_cat, anim::PAGE_FADE_D);
         pen.with_group(10.0 * v.fx.help_cat_dir * (1.0 - s_cat), 0.0, 1.0, (0.0, 0.0), a_cat, |pen| {
@@ -339,7 +350,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
             let has_vis = pen.clip.h > 0.0;
             let card_h = ROW * active_items.len() as f32 + extra;
             if has_vis && top + card_h >= vis_top && top <= vis_bot {
-                pen.fill(left, top, right - left, card_h, 8.0, WHITE);
+                pen.fill(left, top, right - left, card_h, RADIUS, WHITE);
             }
             let mut y = top;
             for (pos, &i) in active_items.iter().enumerate() {
@@ -347,22 +358,22 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
                 let (hit, open) = (Hit::Help(i), v.help == Some(i));
                 if has_vis && y + ROW >= vis_top && y <= vis_bot {
                     if pos > 0 {
-                        pen.hairline(left + 16.0, y, right - left - 32.0);
+                        pen.hairline(left, y, right - left);
                     }
                     let r = Rect::new(left, y, right - left, ROW);
                     if v.hover == Some(hit) || open {
-                        pen.fill(r.x, r.y, r.w, r.h, 8.0, HOVER);
+                        pen.fill(r.x, r.y, r.w, r.h, RADIUS, HOVER);
                     }
                     pen.hit(r, hit);
-                    let line = y + 12.0 + base(24.0, 16.0);
-                    pen.text(if open { "−" } else { "+" }, right - 16.0, line, Align::Right, (16.0, 500, MUTE));
-                    pen.cut(&qa.said(&qa.q, v.store), left + 16.0, line, room - 24.0, Align::Left, (16.0, 600, INK));
+                    let line = y + base(ROW, BODY);
+                    pen.text(if open { "−" } else { "+" }, right - INSET, line, Align::Right, (BODY, 400, MUTE));
+                    pen.cut(&qa.said(&qa.q, v.store), left + INSET, line, room - S6, Align::Left, (BODY, 600, INK));
                 }
                 y += ROW;
                 if let Some((_, layout)) = opened.as_ref().filter(|(at, _)| *at == i) {
-                    let clip_h = ((layout.height + 10.0) * ans_t).max(0.0);
+                    let clip_h = ((ANSWER_TOP + layout.height + ANSWER_END) * ans_t).max(0.0);
                     if ans_t >= 0.999 && ans_a >= 0.999 {
-                        y = draw_answer(pen, layout, left + 16.0, y) + 10.0;
+                        y = draw_answer(pen, layout, left + INSET, y + ANSWER_TOP) + ANSWER_END;
                     } else {
                         if has_vis && clip_h > 0.0 && y + clip_h >= vis_top && y <= vis_bot {
                             let whole = pen.clip;
@@ -370,7 +381,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
                             pen.item(Kind::PushClip { rect: area, radius: 0.0 });
                             pen.clip = parts::within(area, whole);
                             pen.with_group(0.0, 6.0 * (1.0 - ans_t), 1.0, (0.0, 0.0), ans_a, |pen| {
-                                draw_answer(pen, layout, left + 16.0, y);
+                                draw_answer(pen, layout, left + INSET, y + ANSWER_TOP);
                             });
                             pen.item(Kind::PopClip);
                             pen.clip = whole;
@@ -379,7 +390,7 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
                     }
                 }
             }
-            bottom = y + 8.0;
+            bottom = y + S2;
         });
     });
     bottom
@@ -389,14 +400,14 @@ fn category_bar(pen: &mut Pen, v: &View, cats: &[HelpCategory], active_cat: usiz
     if cats.is_empty() {
         return top;
     }
-    let (pill_h, pad_x, gap_x, gap_y) = (30.0, 12.0, 8.0, 8.0);
+    let (pill_h, pad_x, gap_x, gap_y) = (S1 + LH_NOTE + S1, S3, S2, S2);
     let mut cx = left;
     let mut cy = top;
     let mut rects = Vec::with_capacity(cats.len());
     for (c, cat) in cats.iter().enumerate() {
         let on = c == active_cat;
         let hover = v.hover == Some(Hit::HelpCat(c));
-        let ink = (14.0, if on { 600 } else { 500 }, if on { WHITE } else if hover { INK } else { SEG_LABEL_OFF });
+        let ink = (NOTE, if on { 600 } else { 400 }, if on { WHITE } else if hover { INK } else { SEG_LABEL_OFF });
         let pill_w = (pen.wide(&cat.name, ink) + 2.0 * pad_x).min((right - left).max(16.0));
         if cx > left && cx + pill_w > right + 0.5 {
             cx = left;
@@ -409,26 +420,17 @@ fn category_bar(pen: &mut Pen, v: &View, cats: &[HelpCategory], active_cat: usiz
     if pen.clip.h <= 0.0 || bar_bottom < pen.clip.y || top > pen.clip.bottom() {
         return bar_bottom;
     }
-    let to = rects[active_cat].0;
-    let from = rects.get(v.fx.help_cat_from).map(|x| x.0).filter(|f| (f.y - to.y).abs() < 1.0).unwrap_or(to);
-    let t = anim::ease_at(&anim::INDICATOR, v.fx.help_cat, anim::INDICATOR_D);
-    let gliding = v.fx.help_cat < anim::INDICATOR_D && (from.y - to.y).abs() < 1.0;
-    for (c, (r, _, on, hover)) in rects.iter().enumerate() {
-        if !(*on && !gliding) {
+    for (r, _, on, hover) in &rects {
+        if !*on {
             pen.fill(r.x, r.y, r.w, r.h, 6.0, if *hover { HOVER } else { WHITE });
             pen.item(Kind::Border { rect: *r, radius: 6.0, color: RULE, width: 1.0 });
             pen.next();
         }
-        let _ = c;
     }
-    if gliding {
-        let pill = Rect::new(from.x + (to.x - from.x) * t, to.y, from.w + (to.w - from.w) * t, to.h);
-        pen.fill(pill.x, pill.y, pill.w, pill.h, 6.0, INK);
-    } else {
-        pen.fill(to.x, to.y, to.w, to.h, 6.0, INK);
-    }
+    let to = rects[active_cat].0;
+    pen.fill(to.x, to.y, to.w, to.h, 6.0, INK);
     for (c, ((r, ink, _, _), cat)) in rects.into_iter().zip(cats.iter()).enumerate() {
-        pen.put(&cat.name, r.x + r.w / 2.0, r.y + base(pill_h, 14.0), Align::Center, ink);
+        pen.put(&cat.name, r.x + r.w / 2.0, r.y + base(pill_h, ink.0), Align::Center, ink);
         pen.hit(r, Hit::HelpCat(c));
     }
     cy + pill_h
@@ -509,10 +511,10 @@ pub(super) fn layout_answer(pen: &Pen, text: &str, room: f32) -> AnswerLayout {
             blocks.push(AnswerBlock::Subheading { lines: wrap(rest, room.max(16.0), &|s| pen.wide(s, SUBHEADING_INK)) });
             idx += 1;
         } else if let Some(rest) = line.strip_prefix("- ") {
-            blocks.push(AnswerBlock::Bullet { lines: wrap(rest, (room - 16.0).max(16.0), &|s| pen.wide(s, ANSWER)) });
+            blocks.push(AnswerBlock::Bullet { lines: wrap(rest, (room - S4).max(16.0), &|s| pen.wide(s, ANSWER)) });
             idx += 1;
         } else if line.starts_with("> ") {
-            let wrap_w = (room - 24.0).max(16.0);
+            let wrap_w = (room - 2.0 * S3).max(16.0);
             let mut lines = Vec::new();
             while idx < raw_lines.len() {
                 if let Some(rest) = raw_lines[idx].strip_prefix("> ") {
@@ -522,7 +524,7 @@ pub(super) fn layout_answer(pen: &Pen, text: &str, room: f32) -> AnswerLayout {
                     break;
                 }
             }
-            let height = lines.len().max(1) as f32 * CALLOUT_H + 16.0;
+            let height = lines.len().max(1) as f32 * CALLOUT_H + 2.0 * S2;
             blocks.push(AnswerBlock::Callout { lines, height });
         } else if line.trim_start().starts_with('|') {
             let start = idx;
@@ -597,11 +599,11 @@ fn draw_answer_inner(pen: &mut Pen, layout: &AnswerLayout, x: f32, y: f32, cull:
             }
             AnswerBlock::Bullet { lines } => {
                 if cur_y + LINE_H >= vis_top && cur_y <= vis_bot {
-                    pen.put("•", x + 4.0, cur_y + base(LINE_H, ANSWER.0), Align::Left, ANSWER);
+                    pen.put("•", x, cur_y + base(LINE_H, ANSWER.0), Align::Left, ANSWER);
                 }
                 for l in lines {
                     if cur_y + LINE_H >= vis_top && cur_y <= vis_bot {
-                        pen.put(l, x + 16.0, cur_y + base(LINE_H, ANSWER.0), Align::Left, ANSWER);
+                        pen.put(l, x + S4, cur_y + base(LINE_H, ANSWER.0), Align::Left, ANSWER);
                     }
                     cur_y += LINE_H;
                 }
@@ -609,10 +611,10 @@ fn draw_answer_inner(pen: &mut Pen, layout: &AnswerLayout, x: f32, y: f32, cull:
             AnswerBlock::Callout { lines, height } => {
                 pen.fill(x, cur_y, layout.room, *height, 6.0, GROUND);
                 pen.fill(x, cur_y, 3.0, *height, 1.5, EVEN);
-                let mut ty = cur_y + 8.0;
+                let mut ty = cur_y + S2;
                 for l in lines {
                     if ty + CALLOUT_H >= vis_top && ty <= vis_bot {
-                        pen.put(l, x + 14.0, ty + base(CALLOUT_H, CALLOUT_INK.0), Align::Left, CALLOUT_INK);
+                        pen.put(l, x + S3, ty + base(CALLOUT_H, CALLOUT_INK.0), Align::Left, CALLOUT_INK);
                     }
                     ty += CALLOUT_H;
                 }
@@ -630,11 +632,11 @@ fn draw_answer_inner(pen: &mut Pen, layout: &AnswerLayout, x: f32, y: f32, cull:
 fn block_gap(prev: Option<&AnswerBlock>, cur: &AnswerBlock) -> f32 {
     let Some(prev) = prev else { return 0.0 };
     let base_gap = match (prev, cur) {
-        (AnswerBlock::Bullet { .. }, AnswerBlock::Bullet { .. }) => 4.0,
-        (AnswerBlock::Subheading { .. }, _) => 4.0,
-        _ => 8.0,
+        (AnswerBlock::Bullet { .. }, AnswerBlock::Bullet { .. }) => S1,
+        (AnswerBlock::Subheading { .. }, _) => S1,
+        _ => S2,
     };
-    let sub_top = if matches!(cur, AnswerBlock::Subheading { .. }) { 4.0 } else { 0.0 };
+    let sub_top = if matches!(cur, AnswerBlock::Subheading { .. }) { S2 } else { 0.0 };
     base_gap + sub_top
 }
 
@@ -649,9 +651,9 @@ fn block_height(block: &AnswerBlock) -> f32 {
 
 fn table_cell_ink(row: usize, col: usize) -> Ink {
     if row == 0 || col == 0 {
-        (13.5, 600, INK)
+        (NOTE, 600, INK)
     } else {
-        (13.5, 400, INK)
+        (NOTE, 400, INK)
     }
 }
 
@@ -834,9 +836,9 @@ fn draw_table_inner(pen: &mut Pen, t: &TableLayout, x: f32, y: f32, cull: bool) 
 fn feedback_card(pen: &mut Pen, f: FeedbackView<'_>, v: &View, top: f32) -> f32 {
     let (left, right) = (pen.pane.0, pen.pane.1);
     let card_at = pen.card(top);
-    let inner_x = left + 16.0;
-    let inner_w = right - left - 32.0;
-    let mut cur = top + 16.0;
+    let inner_x = left + INSET;
+    let inner_w = right - left - 2.0 * INSET;
+    let mut cur = top + S4;
 
     // Multi-line input box
     let sending = matches!(f.status, FeedbackStatus::Sending);
@@ -853,49 +855,50 @@ fn feedback_card(pen: &mut Pen, f: FeedbackView<'_>, v: &View, top: f32) -> f32 
         pen.hit(box_rect, Hit::FeedbackInput);
     }
 
-    let text_ink = (14.5, 400, INK);
-    let ph_ink = (14.5, 400, MUTE);
+    let text_ink = (TEXT, 400, INK);
+    let ph_ink = (TEXT, 400, MUTE);
+    let text_w = inner_w - 2.0 * S3;
     let normalized = f.draft.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
     let chars = trimmed.chars().count();
     let lines_count = trimmed.lines().count();
 
-    pen.item(Kind::PushClip { rect: Rect::new(box_rect.x + 8.0, box_rect.y + 6.0, box_rect.w - 16.0, box_rect.h - 24.0), radius: 0.0 });
+    pen.item(Kind::PushClip { rect: Rect::new(box_rect.x + S2, box_rect.y + S1, box_rect.w - 2.0 * S2, box_rect.h - S1 - S6), radius: 0.0 });
     if f.draft.is_empty() {
         let ph = t("输入建议、吐槽或遇到的问题（最多 500 字，Ctrl+Enter 发送）");
-        let wrapped = wrap(&ph, inner_w - 20.0, &|s| pen.wide(s, ph_ink));
+        let wrapped = wrap(&ph, text_w, &|s| pen.wide(s, ph_ink));
         for (i, line_str) in wrapped.iter().take(4).enumerate() {
-            pen.put(line_str, box_rect.x + 10.0, box_rect.y + 8.0 + i as f32 * 20.0 + base(20.0, 14.5), Align::Left, ph_ink);
+            pen.put(line_str, box_rect.x + S3, box_rect.y + S2 + i as f32 * LH + base(LH, TEXT), Align::Left, ph_ink);
         }
     } else {
-        let mut draw_y = box_rect.y + 8.0;
+        let mut draw_y = box_rect.y + S2;
         for para in normalized.split('\n') {
             if para.is_empty() {
-                draw_y += 20.0;
+                draw_y += LH;
                 continue;
             }
-            for line_str in wrap(para, inner_w - 20.0, &|s| pen.wide(s, text_ink)) {
-                if draw_y + 20.0 <= box_rect.bottom() - 16.0 {
-                    pen.put(&line_str, box_rect.x + 10.0, draw_y + base(20.0, 14.5), Align::Left, text_ink);
+            for line_str in wrap(para, text_w, &|s| pen.wide(s, text_ink)) {
+                if draw_y + LH <= box_rect.bottom() - S6 {
+                    pen.put(&line_str, box_rect.x + S3, draw_y + base(LH, TEXT), Align::Left, text_ink);
                 }
-                draw_y += 20.0;
+                draw_y += LH;
             }
         }
     }
     pen.item(Kind::PopClip);
 
     let count_col = if chars > 500 || lines_count > 30 { THEM } else { MUTE };
-    pen.put(&format!("{chars}/500"), box_rect.right() - 8.0, box_rect.bottom() - 18.0 + base(16.0, 12.0), Align::Right, (12.0, 500, count_col));
-    cur += INPUT_H + 10.0;
+    pen.put(&format!("{chars}/500"), box_rect.right() - S3, box_rect.bottom() - S6 + base(LH_NOTE, NOTE), Align::Right, (NOTE, 400, count_col));
+    cur += INPUT_H + S2;
 
     // Muted attachment + daily quota line
     let attach = t("会附上：程序日志、设置、版本和系统信息、游戏账号名和区服");
     let quota = fmt("今天还能发 {} 条", &[&f.remaining.to_string()]);
     let note_text = format!("{attach} · {quota}");
-    let note_ink = (13.0, 400, MUTE);
+    let note_ink = (NOTE, 400, MUTE);
     for l in wrap(&note_text, inner_w, &|s| pen.wide(s, note_ink)) {
-        pen.put(&l, inner_x, cur + base(19.0, 13.0), Align::Left, note_ink);
-        cur += 19.0;
+        pen.put(&l, inner_x, cur + base(LH_NOTE, NOTE), Align::Left, note_ink);
+        cur += LH_NOTE;
     }
 
     // Status message in place (if any)
@@ -907,25 +910,25 @@ fn feedback_card(pen: &mut Pen, f: FeedbackView<'_>, v: &View, top: f32) -> f32 
         FeedbackStatus::Failed(reason) => Some((fmt("没发出去：{}，文字已保留，稍后再试", &[&t(reason)]), THEM, false)),
     };
     if let Some((msg, col, spin)) = status_line {
-        cur += 6.0;
-        let msg_ink = (14.0, 500, col);
+        cur += S2;
+        let msg_ink = (TEXT, 400, col);
         let msg_x = inner_x + if spin { 20.0 } else { 0.0 };
         let lines = wrap(&msg, inner_w - if spin { 20.0 } else { 0.0 }, &|s| pen.wide(s, msg_ink));
         if spin {
-            pen.spin(inner_x, cur + base(20.0, 14.0));
+            pen.spin(inner_x, cur + base(LH, TEXT));
         }
         for l in lines {
-            pen.put(&l, msg_x, cur + base(20.0, 14.0), Align::Left, msg_ink);
-            cur += 20.0;
+            pen.put(&l, msg_x, cur + base(LH, TEXT), Align::Left, msg_ink);
+            cur += LH;
         }
     }
 
     // Action buttons at bottom right: 取消 and 发送
-    cur += 12.0;
+    cur += S3;
     let can_send = v.prefs.share_asked && !sending && f.remaining > 0 && !trimmed.is_empty() && chars <= 500 && lines_count <= 30;
-    let send_ink = (14.5, 600, if can_send { WHITE } else { MUTE });
-    let send_w = (pen.width("发送", send_ink) + 32.0).max(76.0);
-    let send_rect = Rect::new(right - 16.0 - send_w, cur, send_w, 34.0);
+    let send_ink = (TEXT, 600, if can_send { WHITE } else { MUTE });
+    let send_w = (pen.width("发送", send_ink) + 2.0 * S4).max(76.0);
+    let send_rect = Rect::new(right - INSET - send_w, cur, send_w, BUTTON);
     let send_bg = if !can_send {
         Color::hex(0xd4d8dd, 1.0)
     } else if v.hover == Some(Hit::FeedbackSend) {
@@ -935,29 +938,31 @@ fn feedback_card(pen: &mut Pen, f: FeedbackView<'_>, v: &View, top: f32) -> f32 
     };
     pen.item(Kind::Fill { rect: send_rect, radius: 6.0, color: send_bg });
     pen.next();
-    pen.text("发送", send_rect.x + send_rect.w / 2.0, cur + 6.0 + base(22.0, 14.5), Align::Center, send_ink);
+    pen.text("发送", send_rect.x + send_rect.w / 2.0, cur + base(BUTTON, TEXT), Align::Center, send_ink);
     if can_send {
         pen.hit(send_rect, Hit::FeedbackSend);
     } else if !v.prefs.share_asked {
         pen.tip(send_rect, consent(v));
     }
 
-    let cancel_ink = choice(14.5, false, v.hover == Some(Hit::FeedbackCancel));
-    let cancel_w = pen.width("取消", cancel_ink) + 20.0;
-    let cancel_rect = Rect::new(send_rect.x - 10.0 - cancel_w, cur, cancel_w, 34.0);
+    let cancel_ink = choice(TEXT, false, v.hover == Some(Hit::FeedbackCancel));
+    let cancel_w = pen.width("取消", cancel_ink) + 2.0 * S3;
+    let cancel_rect = Rect::new(send_rect.x - S2 - cancel_w, cur, cancel_w, BUTTON);
     if v.hover == Some(Hit::FeedbackCancel) {
         pen.fill(cancel_rect.x, cancel_rect.y, cancel_rect.w, cancel_rect.h, 6.0, HOVER);
     }
-    pen.text("取消", cancel_rect.x + cancel_rect.w / 2.0, cur + 6.0 + base(22.0, 14.5), Align::Center, cancel_ink);
+    pen.text("取消", cancel_rect.x + cancel_rect.w / 2.0, cur + base(BUTTON, TEXT), Align::Center, cancel_ink);
     pen.hit(cancel_rect, Hit::FeedbackCancel);
 
-    let bottom = cur + 34.0 + 16.0;
+    let bottom = cur + BUTTON + S4;
     pen.grow(card_at, bottom - top);
     bottom
 }
 
 const REPLY_MODAL_W: f32 = 600.0;
-const REPLY_MODAL_PAD: f32 = 24.0;
+const REPLY_MODAL_PAD: f32 = S6;
+/// All of the window but its list: the title over it, 关闭 under it.
+const REPLY_CHROME: f32 = REPLY_MODAL_PAD + LH + S3 + S4 + BUTTON + REPLY_MODAL_PAD;
 const GOLD_BADGE_BG: Color = Color::hex(0xfdf3d1, 1.0);
 const GOLD_BADGE_FG: Color = Color::hex(0x8c5a00, 1.0);
 const REV_BADGE_BG: Color = Color::hex(0xe8f0fb, 1.0);
@@ -971,9 +976,13 @@ fn format_reply_time(raw: &str) -> String {
     }
 }
 
-const REPLY_ID_INK: Ink = (13.5, 600, INK);
-const REPLY_TIME_INK: Ink = (12.5, 400, MUTE);
-const REPLY_HDR_TIME_GAP: f32 = 10.0;
+const REPLY_ID_INK: Ink = (BODY, 600, INK);
+const REPLY_TIME_INK: Ink = (NOTE, 400, MUTE);
+const REPLY_HDR_TIME_GAP: f32 = S3;
+/// A badge's words, its height, and from one row of badges to the next.
+const REPLY_BADGE: (f32, u16) = (NOTE, 600);
+const REPLY_BADGE_H: f32 = LH_NOTE;
+const REPLY_BADGE_STEP: f32 = LH_NOTE + S1;
 
 struct ReplyBadge {
     label: &'static str,
@@ -985,7 +994,7 @@ struct ReplyBadge {
 }
 
 struct ReplyHeader {
-    /// Total height including the 8px gap before the quote box or reply body.
+    /// Total height including the gap before the quote box or reply body.
     height: f32,
     id_room: f32,
     id_fits: bool,
@@ -1013,82 +1022,83 @@ fn layout_reply_header(pen: &Pen, it: &AuthorReplyView, at: &str, room: f32) -> 
     let mut raw: [Option<(&'static str, Color, Color, f32)>; 2] = [None, None];
     let mut n_badges = 0usize;
     if is_new {
-        let w = (pen.width("新", (11.5, 600, GOLD_BADGE_FG)) + 10.0).min(room);
+        let w = (pen.width("新", (REPLY_BADGE.0, REPLY_BADGE.1, GOLD_BADGE_FG)) + S3).min(room);
         raw[n_badges] = Some(("新", GOLD_BADGE_BG, GOLD_BADGE_FG, w));
         n_badges += 1;
     }
     if revised {
-        let w = (pen.width("已修订", (11.5, 600, REV_BADGE_FG)) + 10.0).min(room);
+        let w = (pen.width("已修订", (REPLY_BADGE.0, REPLY_BADGE.1, REV_BADGE_FG)) + S3).min(room);
         raw[n_badges] = Some(("已修订", REV_BADGE_BG, REV_BADGE_FG, w));
         n_badges += 1;
     }
 
-    let badges_w: f32 = raw.iter().flatten().map(|b| b.3).sum::<f32>() + if n_badges > 1 { 6.0 } else { 0.0 };
-    let left_w = if n_badges > 0 { id_w + 8.0 + badges_w } else { id_w };
+    let badges_w: f32 = raw.iter().flatten().map(|b| b.3).sum::<f32>() + if n_badges > 1 { S1 } else { 0.0 };
+    let left_w = if n_badges > 0 { id_w + S2 + badges_w } else { id_w };
     let id_fits = id_w <= room;
 
     if left_w <= room {
         let mut badges: [Option<ReplyBadge>; 2] = [None, None];
-        let mut bx = id_w + 8.0;
+        let mut bx = id_w + S2;
+        // its words on the line of the id
+        let dy = base(LH, BODY) - base(REPLY_BADGE_H, REPLY_BADGE.0);
         for (slot, b) in badges.iter_mut().zip(raw.into_iter().flatten()) {
-            *slot = Some(ReplyBadge { label: b.0, bg: b.1, fg: b.2, dx: bx, dy: 3.0, w: b.3 });
-            bx += b.3 + 6.0;
+            *slot = Some(ReplyBadge { label: b.0, bg: b.1, fg: b.2, dx: bx, dy, w: b.3 });
+            bx += b.3 + S1;
         }
         if left_w + REPLY_HDR_TIME_GAP + at_w <= room {
             return ReplyHeader {
-                height: 24.0 + 8.0,
+                height: LH + S2,
                 id_room: room,
                 id_fits,
                 badges,
-                time_base: base(24.0, 13.5),
+                time_base: base(LH, BODY),
                 time_right: true,
                 time_fits: true,
             };
         }
-        let time_dy = 26.0;
         return ReplyHeader {
-            height: time_dy + 18.0 + 8.0,
+            height: LH + LH_NOTE + S2,
             id_room: room,
             id_fits,
             badges,
-            time_base: time_dy + base(18.0, 12.5),
+            time_base: LH + base(LH_NOTE, NOTE),
             time_right: false,
             time_fits: at_w <= room,
         };
     }
 
-    let mut cur_y = 26.0;
+    let mut cur_y = LH + S1;
     let mut badges: [Option<ReplyBadge>; 2] = [None, None];
     let mut bx = 0.0_f32;
     for (slot, b) in badges.iter_mut().zip(raw.into_iter().flatten()) {
         if bx > 0.0 && bx + b.3 > room {
             bx = 0.0;
-            cur_y += 22.0;
+            cur_y += REPLY_BADGE_STEP;
         }
         *slot = Some(ReplyBadge { label: b.0, bg: b.1, fg: b.2, dx: bx, dy: cur_y, w: b.3 });
-        bx += b.3 + 6.0;
+        bx += b.3 + S1;
     }
-    let used_on_row = if bx > 0.0 { bx - 6.0 } else { 0.0 };
+    let used_on_row = if bx > 0.0 { bx - S1 } else { 0.0 };
     if used_on_row > 0.0 && used_on_row + REPLY_HDR_TIME_GAP + at_w <= room {
         ReplyHeader {
-            height: cur_y + 18.0 + 8.0,
+            height: cur_y + LH_NOTE + S2,
             id_room: room,
             id_fits,
             badges,
-            time_base: cur_y + base(18.0, 12.5),
+            time_base: cur_y + base(LH_NOTE, NOTE),
             time_right: true,
             time_fits: true,
         }
     } else {
         if used_on_row > 0.0 {
-            cur_y += 22.0;
+            cur_y += REPLY_BADGE_STEP;
         }
         ReplyHeader {
-            height: cur_y + 18.0 + 8.0,
+            height: cur_y + LH_NOTE + S2,
             id_room: room,
             id_fits,
             badges,
-            time_base: cur_y + base(18.0, 12.5),
+            time_base: cur_y + base(LH_NOTE, NOTE),
             time_right: false,
             time_fits: at_w <= room,
         }
@@ -1097,7 +1107,7 @@ fn layout_reply_header(pen: &Pen, it: &AuthorReplyView, at: &str, room: f32) -> 
 
 fn draw_reply_header(pen: &mut Pen, item: &LaidReply, x: f32, y: f32, line_w: f32) {
     let hdr = &item.header;
-    let id_line = y + base(24.0, 13.5);
+    let id_line = y + base(LH, BODY);
     if hdr.id_fits {
         pen.put(&item.id, x, id_line, Align::Left, REPLY_ID_INK);
     } else {
@@ -1106,13 +1116,14 @@ fn draw_reply_header(pen: &mut Pen, item: &LaidReply, x: f32, y: f32, line_w: f3
     for b in hdr.badges.iter().flatten() {
         let bx = x + b.dx;
         let by = y + b.dy;
-        let badge_ink = (11.5, 600, b.fg);
-        pen.fill(bx, by, b.w, 18.0, 4.0, b.bg);
-        let text_room = (b.w - 10.0).max(0.0);
+        let badge_ink = (REPLY_BADGE.0, REPLY_BADGE.1, b.fg);
+        pen.fill(bx, by, b.w, REPLY_BADGE_H, 4.0, b.bg);
+        let text_room = (b.w - S3).max(0.0);
+        let line = by + base(REPLY_BADGE_H, badge_ink.0);
         if pen.width(b.label, badge_ink) > text_room + 0.01 {
-            pen.ell(b.label, bx + 5.0, by + base(18.0, 11.5), text_room, Align::Left, badge_ink);
+            pen.ell(b.label, bx + S3 / 2.0, line, text_room, Align::Left, badge_ink);
         } else {
-            pen.text(b.label, bx + b.w / 2.0, by + base(18.0, 11.5), Align::Center, badge_ink);
+            pen.text(b.label, bx + b.w / 2.0, line, Align::Center, badge_ink);
         }
     }
     let time_line = y + hdr.time_base;
@@ -1125,18 +1136,21 @@ fn draw_reply_header(pen: &mut Pen, item: &LaidReply, x: f32, y: f32, line_w: f3
     }
 }
 
-const ORIG_BODY_TOP: f32 = 25.0;
-const ORIG_LINE_H: f32 = 20.0;
-const ORIG_PAD_BOTTOM: f32 = 9.0;
+/// 你的反馈 over what was written, then its lines.
+const ORIG_BODY_TOP: f32 = S2 + LH_NOTE;
+const ORIG_INK: Ink = (TEXT, 400, MUTE);
+const ORIG_LINE_H: f32 = LH;
+const ORIG_PAD_BOTTOM: f32 = S2;
+/// From one reply to the next, the hairline between them halfway.
+const REPLY_GAP: f32 = 2.0 * S3;
 
 fn layout_replies(pen: &Pen, items: &[AuthorReplyView], room: f32) -> (Vec<LaidReply>, f32) {
     let mut laid = Vec::with_capacity(items.len());
     let mut total = 0.0;
-    let body_ink = (13.5, 400, MUTE);
-    let orig_wrap_w = (room - 24.0).max(16.0);
+    let orig_wrap_w = (room - 2.0 * S3).max(16.0);
     for (idx, it) in items.iter().enumerate() {
         if idx > 0 {
-            total += 21.0; // gap + hairline + gap
+            total += REPLY_GAP;
         }
         let at = format_reply_time(&it.replied_at_utc);
         let header = layout_reply_header(pen, it, &at, room);
@@ -1147,19 +1161,19 @@ fn layout_replies(pen: &Pen, items: &[AuthorReplyView], room: f32) -> (Vec<LaidR
                 if para.is_empty() {
                     lines.push(String::new());
                 } else {
-                    lines.extend(wrap(para, orig_wrap_w, &|p| pen.wide(p, body_ink)));
+                    lines.extend(wrap(para, orig_wrap_w, &|p| pen.wide(p, ORIG_INK)));
                 }
             }
             let h = ORIG_BODY_TOP + lines.len().max(1) as f32 * ORIG_LINE_H + ORIG_PAD_BOTTOM;
             (lines, h)
         });
         let body = layout_answer(pen, &it.text, room);
-        let h = header.height + orig.as_ref().map_or(0.0, |o| o.1 + 10.0) + body.height;
+        let h = header.height + orig.as_ref().map_or(0.0, |o| o.1 + S3) + body.height;
         total += h;
         laid.push(LaidReply { id: it.id.clone(), at, header, orig, body });
     }
     if items.is_empty() {
-        total = 48.0;
+        total = ROW;
     }
     (laid, total)
 }
@@ -1177,7 +1191,7 @@ pub(super) fn replies_window(pen: &mut Pen, d: &Lists, v: &View) {
     let card_w = REPLY_MODAL_W.min((w - 16.0).max(320.0));
     let inner = card_w - 2.0 * REPLY_MODAL_PAD;
     let narrow = (inner - BAR - 6.0).max(16.0);
-    let chrome = REPLY_MODAL_PAD + 30.0 + 14.0 + 16.0 + 36.0 + REPLY_MODAL_PAD;
+    let chrome = REPLY_CHROME;
     let room = (h - 16.0 - chrome).max(0.0);
     let (mut laid, mut content) = layout_replies(pen, d.replies, inner);
     if content - room >= 0.5 {
@@ -1191,8 +1205,8 @@ pub(super) fn replies_window(pen: &mut Pen, d: &Lists, v: &View) {
     let (x, right) = (left + REPLY_MODAL_PAD, left + card_w - REPLY_MODAL_PAD);
     pen.with_group(0.0, 10.0 * (1.0 - card_s), 0.96 + 0.04 * card_s, (left + card_w / 2.0, top + card_h / 2.0), card_a, |pen| {
         pen.fill(left, top, card_w, card_h, 12.0, WHITE);
-        pen.text("作者回信", x, top + REPLY_MODAL_PAD + base(30.0, 20.0), Align::Left, (20.0, 600, INK));
-        let area = Rect::new(x, top + REPLY_MODAL_PAD + 30.0 + 14.0, inner, shown);
+        pen.text("作者回信", x, top + REPLY_MODAL_PAD + base(LH, TITLE), Align::Left, (TITLE, 600, INK));
+        let area = Rect::new(x, top + REPLY_MODAL_PAD + LH + S3, inner, shown);
         let mut scroll = v.log;
         pen.log = Bar::new(area, content, &mut scroll);
         let line_w = if pen.log.is_some() { narrow } else { inner };
@@ -1201,27 +1215,27 @@ pub(super) fn replies_window(pen: &mut Pen, d: &Lists, v: &View) {
         pen.clip = parts::within(area, whole);
         let mut y = area.y - scroll.offset();
         if laid.is_empty() {
-            pen.text("暂时还没有作者回信", x, y + base(48.0, 14.5), Align::Left, (14.5, 400, MUTE));
+            pen.text("暂时还没有作者回信", x, y + base(ROW, TEXT), Align::Left, (TEXT, 400, MUTE));
         } else {
             for (idx, item) in laid.iter().enumerate() {
                 if idx > 0 {
-                    pen.hairline(x, y + 10.0, line_w);
-                    y += 21.0;
+                    pen.hairline(x, y + REPLY_GAP / 2.0, line_w);
+                    y += REPLY_GAP;
                 }
                 draw_reply_header(pen, item, x, y, line_w);
                 y += item.header.height;
                 if let Some((lines, oh)) = &item.orig {
                     pen.fill(x, y, line_w, *oh, 6.0, GROUND);
                     pen.fill(x, y, 3.0, *oh, 1.5, RULE);
-                    pen.text("你的反馈", x + 12.0, y + 7.0 + base(16.0, 12.0), Align::Left, (12.0, 600, MUTE));
+                    pen.text("你的反馈", x + S3, y + S2 + base(LH_NOTE, NOTE), Align::Left, (NOTE, 400, MUTE));
                     let mut oy = y + ORIG_BODY_TOP;
                     for l in lines {
                         if !l.is_empty() {
-                            pen.put(l, x + 12.0, oy + base(ORIG_LINE_H, 13.5), Align::Left, (13.5, 400, MUTE));
+                            pen.put(l, x + S3, oy + base(ORIG_LINE_H, ORIG_INK.0), Align::Left, ORIG_INK);
                         }
                         oy += ORIG_LINE_H;
                     }
-                    y += *oh + 10.0;
+                    y += *oh + S3;
                 }
                 // Author replies modal stays unculled so its outer scroll clip governs visibility without breaking full-card layout tests.
                 draw_answer_inner(pen, &item.body, x, y, false);
@@ -1233,41 +1247,36 @@ pub(super) fn replies_window(pen: &mut Pen, d: &Lists, v: &View) {
         if let Some(bar) = pen.log {
             pen.bar(&bar, &scroll, Hit::LogBar, parts::THUMB);
         }
-        let (row, ink) = (area.bottom() + 16.0, (15.0, 600, WHITE));
-        let wide = pen.width("关闭", ink) + 36.0;
-        let rect = Rect::new(right - wide, row, wide, 36.0);
+        let (row, ink) = (area.bottom() + S4, (TEXT, 600, WHITE));
+        let wide = pen.width("关闭", ink) + 2.0 * S4;
+        let rect = Rect::new(right - wide, row, wide, BUTTON);
         pen.item(Kind::Fill { rect, radius: 6.0, color: if v.hover == Some(Hit::FeedbackRepliesClose) { EVEN } else { INK } });
         pen.next();
-        pen.text("关闭", right - wide / 2.0, row + 7.0 + base(22.0, 15.0), Align::Center, ink);
+        pen.text("关闭", right - wide / 2.0, row + base(BUTTON, ink.0), Align::Center, ink);
         pen.hit(rect, Hit::FeedbackRepliesClose);
     });
 }
 
-/// Two pages under one tab, the one on show in the pill, which got there `since` seconds ago; 32 high.
-/// Returns the track width.
-pub(super) fn switch(pen: &mut Pen, v: &View, x: f32, top: f32, items: [(Hit, &str); 2], active_idx: usize, since: f32) -> f32 {
-    let (pad_x, track_pad, gap, seg_h, track_h) = (14.0, 3.0, 2.0, 26.0, 32.0);
-    let widths: Vec<f32> = items.iter().map(|(_, label)| 2.0 * pad_x + pen.width(label, (14.0, 600, INK))).collect();
+/// Two pages under one tab, the one on show in the pill (`feel` glides it there); 32 high. Returns the track width.
+pub(super) fn switch(pen: &mut Pen, v: &View, x: f32, top: f32, items: [(Hit, &str); 2], active_idx: usize) -> f32 {
+    let (pad_x, track_pad, gap, seg_h, track_h) = (S3, 3.0, 2.0, 26.0, 32.0);
+    let widths: Vec<f32> = items.iter().map(|(_, label)| 2.0 * pad_x + pen.width(label, (TEXT, 600, INK))).collect();
     let total = 2.0 * track_pad + widths.iter().sum::<f32>() + gap;
-    pen.fill(x, top, total, track_h, 8.0, SEG_TRACK);
+    pen.fill(x, top, total, track_h, RADIUS, SEG_TRACK);
     let mut rects = Vec::with_capacity(2);
     let mut sx = x + track_pad;
     for &seg_w in &widths {
         rects.push(Rect::new(sx, top + track_pad, seg_w, seg_h));
         sx += seg_w + gap;
     }
-    let from_idx = 1 - active_idx;
-    let to = rects[active_idx];
-    let from = rects[from_idx];
-    let t = anim::ease_at(&anim::INDICATOR, since, anim::INDICATOR_D);
-    let pill = Rect::new(from.x + (to.x - from.x) * t, to.y, from.w + (to.w - from.w) * t, to.h);
+    let pill = rects[active_idx];
     pen.fill(pill.x, pill.y, pill.w, pill.h, 6.0, WHITE);
     pen.item(Kind::Border { rect: pill, radius: 6.0, color: RULE, width: 1.0 });
     for (i, ((hit, label), r)) in items.into_iter().zip(rects).enumerate() {
         let on = i == active_idx;
         let hover = v.hover == Some(hit);
-        let ink = (14.0, if on { 600 } else { 500 }, if on || hover { INK } else { SEG_LABEL_OFF });
-        pen.text(label, r.x + r.w / 2.0, r.y + base(seg_h, 14.0), Align::Center, ink);
+        let ink = (TEXT, if on { 600 } else { 400 }, if on || hover { INK } else { SEG_LABEL_OFF });
+        pen.text(label, r.x + r.w / 2.0, r.y + base(seg_h, ink.0), Align::Center, ink);
         pen.hit(r, hit);
     }
     total
@@ -1277,60 +1286,45 @@ fn sponsor_card(pen: &mut Pen, v: &View, top: f32) -> f32 {
     pen.section("sponsor");
     let (left, right) = (pen.pane.0, pen.pane.1);
     let card_at = pen.card(top);
-    let wide = right - left - 48.0 >= 560.0;
+    let wide = right - left >= 608.0;
     let zh = v.prefs.lang == Lang::Zh;
+    let (inner_x, inner_w) = (left + INSET, right - left - 2.0 * INSET);
+    let body_top = top + S4;
 
     let bottom = if !zh {
+        let mut cur = draw_sponsor_heading(pen, inner_x, body_top, inner_w);
+        cur = draw_sponsor_copy(pen, inner_x, cur, inner_w) + S4;
+        pen.hairline(left, cur, right - left);
+        cur += S4;
         if wide {
-            let inner_x = left + 24.0;
-            let inner_w = right - left - 48.0;
-            let body_top = top + 24.0;
-            let mut cur = draw_sponsor_heading(pen, inner_x, body_top, inner_w);
-            cur = draw_sponsor_copy(pen, inner_x, cur, inner_w, 23.5);
-            cur += 16.0;
-            pen.hairline(inner_x, cur, inner_w);
-            cur += 16.0;
-            let gap = 24.0;
+            let gap = S6;
             let col_w = (inner_w - gap * 2.0 - 1.0) / 2.0;
             let left_bottom = draw_afdian_section(pen, v, inner_x, cur, col_w);
             let col2_x = inner_x + col_w + gap + 1.0 + gap;
             let right_bottom = draw_bmc_section(pen, v, col2_x, cur, col_w);
             let row_h = (left_bottom - cur).max(right_bottom - cur);
             pen.fill(inner_x + col_w + gap, cur, 1.0, row_h, 0.0, LINE);
-            cur + row_h + 24.0
+            cur + row_h + S4
         } else {
-            let inner_x = left + 20.0;
-            let inner_w = right - left - 40.0;
-            let mut cur = draw_sponsor_heading(pen, inner_x, top + 20.0, inner_w);
-            cur = draw_sponsor_copy(pen, inner_x, cur, inner_w, 22.5);
-            cur += 12.0;
-            pen.hairline(inner_x, cur, inner_w);
-            cur += 14.0;
-            cur = draw_afdian_section(pen, v, inner_x, cur, inner_w);
-            cur += 14.0;
-            pen.hairline(inner_x, cur, inner_w);
-            cur += 14.0;
-            cur = draw_bmc_section(pen, v, inner_x, cur, inner_w);
-            cur + 20.0
+            cur = draw_afdian_section(pen, v, inner_x, cur, inner_w) + S4;
+            pen.hairline(left, cur, right - left);
+            draw_bmc_section(pen, v, inner_x, cur + S4, inner_w) + S4
         }
     } else if wide {
-        let inner_x = left + 24.0;
-        let inner_w = right - left - 48.0;
-        let body_top = top + 24.0;
-        let (qr_col_w, gap) = (216.0, 24.0);
+        let (qr_col_w, gap) = (216.0, S6);
         let left_w = inner_w - qr_col_w - gap * 2.0 - 1.0;
 
         let mut cur = draw_sponsor_heading(pen, inner_x, body_top, left_w);
-        cur = draw_sponsor_copy(pen, inner_x, cur, left_w, 23.5);
-        cur += 16.0;
+        cur = draw_sponsor_copy(pen, inner_x, cur, left_w) + S4;
+        // under the words only: the code beside them is a column of its own
         pen.hairline(inner_x, cur, left_w);
-        cur += 16.0;
+        cur += S4;
         let left_bottom = draw_afdian_section(pen, v, inner_x, cur, left_w);
 
         let qr_size = 172.0;
-        let cap_ink = (12.5, 400, MUTE);
+        let cap_ink = (NOTE, 400, MUTE);
         let cap_lines = wrap(&t("微信扫一扫，金额随意"), qr_col_w, &|s| pen.wide(s, cap_ink));
-        let qr_block_h = qr_size + 10.0 + 21.0 + 3.0 + cap_lines.len().max(1) as f32 * 18.0;
+        let qr_block_h = qr_size + S2 + LH + cap_lines.len().max(1) as f32 * LH_NOTE;
         let content_h = (left_bottom - body_top).max(qr_block_h);
 
         pen.fill(inner_x + left_w + gap, body_top, 1.0, content_h, 0.0, LINE);
@@ -1339,179 +1333,176 @@ fn sponsor_card(pen: &mut Pen, v: &View, top: f32) -> f32 {
         let qr_cx = qr_col_x + qr_col_w / 2.0;
         let mut qy = body_top + (content_h - qr_block_h) / 2.0;
         pen.item(Kind::Image { image: Picture::WechatTip, rect: Rect::new(qr_cx - qr_size / 2.0, qy, qr_size, qr_size), opacity: 1.0 });
-        qy += qr_size + 10.0;
+        qy += qr_size + S2;
 
-        let lbl_ink = (15.0, 600, INK);
-        let lbl_w = pen.width("微信赞赏", lbl_ink);
-        let row_w = 6.0 + 7.0 + lbl_w;
-        let row_x = qr_cx - row_w / 2.0;
-        pen.fill(row_x, qy + (21.0 - 6.0) / 2.0, 6.0, 6.0, 3.0, US);
-        pen.text("微信赞赏", row_x + 13.0, qy + base(21.0, lbl_ink.0), Align::Left, lbl_ink);
-        qy += 21.0 + 3.0;
+        let row_w = WECHAT_DOT + pen.width("微信赞赏", (BODY, 600, INK));
+        draw_wechat_name(pen, qr_cx - row_w / 2.0, qy);
+        qy += LH;
 
         for line_str in cap_lines {
-            pen.put(&line_str, qr_cx, qy + base(18.0, cap_ink.0), Align::Center, cap_ink);
-            qy += 18.0;
+            pen.put(&line_str, qr_cx, qy + base(LH_NOTE, cap_ink.0), Align::Center, cap_ink);
+            qy += LH_NOTE;
         }
-        body_top + content_h + 24.0
+        body_top + content_h + S4
     } else {
-        let inner_x = left + 20.0;
-        let inner_w = right - left - 40.0;
-        let mut cur = draw_sponsor_heading(pen, inner_x, top + 20.0, inner_w);
-        cur = draw_sponsor_copy(pen, inner_x, cur, inner_w, 22.5);
-        cur += 12.0;
-        pen.hairline(inner_x, cur, inner_w);
-        cur += 14.0;
-        cur = draw_afdian_section(pen, v, inner_x, cur, inner_w);
-        cur += 14.0;
-        pen.hairline(inner_x, cur, inner_w);
-        cur += 14.0;
+        let mut cur = draw_sponsor_heading(pen, inner_x, body_top, inner_w);
+        cur = draw_sponsor_copy(pen, inner_x, cur, inner_w) + S4;
+        pen.hairline(left, cur, right - left);
+        cur = draw_afdian_section(pen, v, inner_x, cur + S4, inner_w) + S4;
+        pen.hairline(left, cur, right - left);
+        cur += S4;
 
         let qr_size = 124.0;
-        let cap_ink = (13.0, 400, MUTE);
+        let cap_ink = (NOTE, 400, MUTE);
         if inner_w >= 260.0 {
             pen.item(Kind::Image { image: Picture::WechatTip, rect: Rect::new(inner_x, cur, qr_size, qr_size), opacity: 1.0 });
-            let tx = inner_x + qr_size + 16.0;
+            let tx = inner_x + qr_size + S4;
             let tw = (inner_x + inner_w - tx).max(60.0);
             let cap_lines = wrap(&t("微信扫一扫，金额随意"), tw, &|s| pen.wide(s, cap_ink));
-            let text_h = 21.0 + 5.0 + cap_lines.len().max(1) as f32 * 19.0;
+            let text_h = LH + cap_lines.len().max(1) as f32 * LH_NOTE;
             let mut ty = cur + (qr_size - text_h) / 2.0;
-            pen.fill(tx, ty + (21.0 - 6.0) / 2.0, 6.0, 6.0, 3.0, US);
-            pen.text("微信赞赏", tx + 13.0, ty + base(21.0, 15.0), Align::Left, (15.0, 600, INK));
-            ty += 21.0 + 5.0;
+            draw_wechat_name(pen, tx, ty);
+            ty += LH;
             for line_str in cap_lines {
-                pen.put(&line_str, tx, ty + base(19.0, cap_ink.0), Align::Left, cap_ink);
-                ty += 19.0;
+                pen.put(&line_str, tx, ty + base(LH_NOTE, cap_ink.0), Align::Left, cap_ink);
+                ty += LH_NOTE;
             }
-            cur + qr_size + 20.0
+            cur + qr_size + S4
         } else {
             let cx = inner_x + inner_w / 2.0;
             pen.item(Kind::Image { image: Picture::WechatTip, rect: Rect::new(cx - qr_size / 2.0, cur, qr_size, qr_size), opacity: 1.0 });
-            cur += qr_size + 10.0;
-            let lbl_ink = (15.0, 600, INK);
-            let row_w = 6.0 + 7.0 + pen.width("微信赞赏", lbl_ink);
-            let row_x = cx - row_w / 2.0;
-            pen.fill(row_x, cur + (21.0 - 6.0) / 2.0, 6.0, 6.0, 3.0, US);
-            pen.text("微信赞赏", row_x + 13.0, cur + base(21.0, lbl_ink.0), Align::Left, lbl_ink);
-            cur += 21.0 + 3.0;
+            cur += qr_size + S2;
+            let row_w = WECHAT_DOT + pen.width("微信赞赏", (BODY, 600, INK));
+            draw_wechat_name(pen, cx - row_w / 2.0, cur);
+            cur += LH;
             for line_str in wrap(&t("微信扫一扫，金额随意"), inner_w, &|s| pen.wide(s, cap_ink)) {
-                pen.put(&line_str, cx, cur + base(19.0, cap_ink.0), Align::Center, cap_ink);
-                cur += 19.0;
+                pen.put(&line_str, cx, cur + base(LH_NOTE, cap_ink.0), Align::Center, cap_ink);
+                cur += LH_NOTE;
             }
-            cur + 20.0
+            cur + S4
         }
     };
 
     pen.grow(card_at, bottom - top);
-    bottom + 8.0
+    bottom + S2
+}
+
+/// The green dot before 微信赞赏, with its gap.
+const WECHAT_DOT: f32 = 6.0 + S2;
+fn draw_wechat_name(pen: &mut Pen, x: f32, y: f32) {
+    pen.fill(x, y + (LH - 6.0) / 2.0, 6.0, 6.0, 3.0, US);
+    pen.text("微信赞赏", x + WECHAT_DOT, y + base(LH, BODY), Align::Left, (BODY, 600, INK));
 }
 
 fn draw_sponsor_heading(pen: &mut Pen, x: f32, y: f32, w: f32) -> f32 {
-    let title_ink = (18.0, 700, INK);
-    let badge_ink = (12.0, 600, US);
-    pen.text("支持海猴通鉴", x, y + base(26.0, title_ink.0), Align::Left, title_ink);
+    let title_ink = (TITLE, 600, INK);
+    let badge_ink = (NOTE, 600, US);
+    let line = y + base(LH, TITLE);
+    pen.text("支持海猴通鉴", x, line, Align::Left, title_ink);
     let title_w = pen.width("支持海猴通鉴", title_ink);
-    let pill_w = (pen.width("免费 · 无广告 · 永无付费墙", badge_ink) + 16.0).min(w);
-    let (px, py) = if title_w + 10.0 + pill_w <= w { (x + title_w + 10.0, y + 2.0) } else { (x, y + 26.0 + 6.0) };
-    pen.fill(px, py, pill_w, 22.0, 4.0, SPONSOR_BADGE_BG);
-    pen.ell("免费 · 无广告 · 永无付费墙", px + 8.0, py + base(22.0, badge_ink.0), (pill_w - 16.0).max(0.0), Align::Left, badge_ink);
-    py + 22.0 + 12.0
+    let pill_w = (pen.width("免费 · 无广告 · 永无付费墙", badge_ink) + 2.0 * S2).min(w);
+    // beside the title its words stand on the title's line
+    let beside = title_w + S2 + pill_w <= w;
+    let (px, py) = if beside { (x + title_w + S2, line - base(LH_NOTE, NOTE)) } else { (x, y + LH + S2) };
+    pen.fill(px, py, pill_w, LH_NOTE, 4.0, SPONSOR_BADGE_BG);
+    pen.ell("免费 · 无广告 · 永无付费墙", px + S2, py + base(LH_NOTE, NOTE), (pill_w - 2.0 * S2).max(0.0), Align::Left, badge_ink);
+    if beside { y + LH + S3 } else { py + LH_NOTE + S3 }
 }
 
-fn draw_sponsor_copy(pen: &mut Pen, x: f32, mut y: f32, w: f32, line_h: f32) -> f32 {
+fn draw_sponsor_copy(pen: &mut Pen, x: f32, mut y: f32, w: f32) -> f32 {
     let paras = [
         "海猴通鉴最初只是我业余时间写给自己打随机战用的小工具。它一直免费、无广告，以后也不会设任何付费门槛，所有功能大家放心使用。",
         "不过缓存服务器和 AI 订阅每月都有固定开销。如果它曾帮你避过坑、看过局，方便的话可以请我喝杯咖啡，顺便给服务器续口命。赞赏全凭自愿，玩得开心最重要，祝各位舰长把把顺风！",
     ];
     for (i, para) in paras.iter().enumerate() {
         for line_str in wrap(&t(para), w, &|s| pen.wide(s, SPONSOR_COPY)) {
-            pen.put(&line_str, x, y + base(line_h, SPONSOR_COPY.0), Align::Left, SPONSOR_COPY);
-            y += line_h;
+            pen.put(&line_str, x, y + base(LH, SPONSOR_COPY.0), Align::Left, SPONSOR_COPY);
+            y += LH;
         }
         if i == 0 {
-            y += 8.0;
+            y += S2;
         }
     }
     y
 }
 
 fn draw_afdian_section(pen: &mut Pen, v: &View, x: f32, mut y: f32, w: f32) -> f32 {
-    let title_ink = (15.0, 600, INK);
-    let note_ink = (13.0, 400, MUTE);
-    pen.text("爱发电", x, y + base(21.0, title_ink.0), Align::Left, title_ink);
+    let title_ink = (BODY, 600, INK);
+    let note_ink = (NOTE, 400, MUTE);
+    pen.text("爱发电", x, y + base(LH, BODY), Align::Left, title_ink);
     let title_w = pen.width("爱发电", title_ink);
     let note_w = pen.width("支持微信 / 支付宝 · 单次或按月", note_ink);
-    if title_w + 10.0 + note_w <= w {
-        pen.text("支持微信 / 支付宝 · 单次或按月", x + title_w + 10.0, y + base(21.0, note_ink.0), Align::Left, note_ink);
-        y += 21.0;
+    if title_w + S2 + note_w <= w {
+        pen.text("支持微信 / 支付宝 · 单次或按月", x + title_w + S2, y + base(LH, BODY), Align::Left, note_ink);
+        y += LH;
     } else {
-        y += 21.0 + 4.0;
+        y += LH;
         for line_str in wrap(&t("支持微信 / 支付宝 · 单次或按月"), w, &|s| pen.wide(s, note_ink)) {
-            pen.put(&line_str, x, y + base(19.0, note_ink.0), Align::Left, note_ink);
-            y += 19.0;
+            pen.put(&line_str, x, y + base(LH_NOTE, note_ink.0), Align::Left, note_ink);
+            y += LH_NOTE;
         }
     }
-    y += 12.0;
+    y += S3;
 
-    let btn_ink = (14.0, 600, WHITE);
-    let btn_w = (pen.width("前往爱发电 ›", btn_ink) + 32.0).max(128.0).min(w);
-    let btn_rect = Rect::new(x, y, btn_w, 36.0);
+    let btn_ink = (TEXT, 600, WHITE);
+    let btn_w = (pen.width("前往爱发电 ›", btn_ink) + 2.0 * S4).max(128.0).min(w);
+    let btn_rect = Rect::new(x, y, btn_w, BUTTON);
     let bg = if v.hover == Some(Hit::SponsorAfdian) { AFDIAN_HOVER } else { AFDIAN_BG };
     pen.item(Kind::Fill { rect: btn_rect, radius: 6.0, color: bg });
     pen.next();
-    pen.text("前往爱发电 ›", btn_rect.x + btn_rect.w / 2.0, y + base(36.0, btn_ink.0), Align::Center, btn_ink);
+    pen.text("前往爱发电 ›", btn_rect.x + btn_rect.w / 2.0, y + base(BUTTON, TEXT), Align::Center, btn_ink);
     pen.hit(btn_rect, Hit::SponsorAfdian);
     pen.tip(btn_rect, "sponsor_afdian");
 
-    let url_ink = (13.0, 400, NOLOG);
+    let url_ink = (NOTE, 400, NOLOG);
     let url_w = pen.wide("ifdian.net/a/Tsurumi2778", url_ink);
-    if btn_w + 14.0 + url_w <= w {
-        pen.put("ifdian.net/a/Tsurumi2778", x + btn_w + 14.0, y + base(36.0, url_ink.0), Align::Left, url_ink);
-        y + 36.0
+    if btn_w + S3 + url_w <= w {
+        pen.put("ifdian.net/a/Tsurumi2778", x + btn_w + S3, y + base(BUTTON, TEXT), Align::Left, url_ink);
+        y + BUTTON
     } else {
-        y += 36.0 + 8.0;
-        pen.put("ifdian.net/a/Tsurumi2778", x, y + base(18.0, url_ink.0), Align::Left, url_ink);
-        y + 18.0
+        y += BUTTON + S2;
+        pen.put("ifdian.net/a/Tsurumi2778", x, y + base(LH_NOTE, url_ink.0), Align::Left, url_ink);
+        y + LH_NOTE
     }
 }
 
 fn draw_bmc_section(pen: &mut Pen, v: &View, x: f32, mut y: f32, w: f32) -> f32 {
-    let title_ink = (15.0, 600, INK);
-    let note_ink = (13.0, 400, MUTE);
-    pen.put("Buy Me a Coffee", x, y + base(21.0, title_ink.0), Align::Left, title_ink);
+    let title_ink = (BODY, 600, INK);
+    let note_ink = (NOTE, 400, MUTE);
+    pen.put("Buy Me a Coffee", x, y + base(LH, BODY), Align::Left, title_ink);
     let title_w = pen.wide("Buy Me a Coffee", title_ink);
     let note_w = pen.width("支持国际卡 / Apple Pay / Google Pay", note_ink);
-    if title_w + 10.0 + note_w <= w {
-        pen.text("支持国际卡 / Apple Pay / Google Pay", x + title_w + 10.0, y + base(21.0, note_ink.0), Align::Left, note_ink);
-        y += 21.0;
+    if title_w + S2 + note_w <= w {
+        pen.text("支持国际卡 / Apple Pay / Google Pay", x + title_w + S2, y + base(LH, BODY), Align::Left, note_ink);
+        y += LH;
     } else {
-        y += 21.0 + 4.0;
+        y += LH;
         for line_str in wrap(&t("支持国际卡 / Apple Pay / Google Pay"), w, &|s| pen.wide(s, note_ink)) {
-            pen.put(&line_str, x, y + base(19.0, note_ink.0), Align::Left, note_ink);
-            y += 19.0;
+            pen.put(&line_str, x, y + base(LH_NOTE, note_ink.0), Align::Left, note_ink);
+            y += LH_NOTE;
         }
     }
-    y += 12.0;
+    y += S3;
 
-    let btn_ink = (14.0, 600, INK);
-    let btn_w = (pen.wide("Buy Me a Coffee ›", btn_ink) + 32.0).max(128.0).min(w);
-    let btn_rect = Rect::new(x, y, btn_w, 36.0);
+    let btn_ink = (TEXT, 600, INK);
+    let btn_w = (pen.wide("Buy Me a Coffee ›", btn_ink) + 2.0 * S4).max(128.0).min(w);
+    let btn_rect = Rect::new(x, y, btn_w, BUTTON);
     let bg = if v.hover == Some(Hit::SponsorBmc) { BMC_HOVER } else { BMC_BG };
     pen.item(Kind::Fill { rect: btn_rect, radius: 6.0, color: bg });
     pen.next();
-    pen.put("Buy Me a Coffee ›", btn_rect.x + btn_rect.w / 2.0, y + base(36.0, btn_ink.0), Align::Center, btn_ink);
+    pen.put("Buy Me a Coffee ›", btn_rect.x + btn_rect.w / 2.0, y + base(BUTTON, TEXT), Align::Center, btn_ink);
     pen.hit(btn_rect, Hit::SponsorBmc);
     pen.tip(btn_rect, "sponsor_bmc");
 
-    let url_ink = (13.0, 400, NOLOG);
+    let url_ink = (NOTE, 400, NOLOG);
     let url_w = pen.wide("buymeacoffee.com/Simohara", url_ink);
-    if btn_w + 14.0 + url_w <= w {
-        pen.put("buymeacoffee.com/Simohara", x + btn_w + 14.0, y + base(36.0, url_ink.0), Align::Left, url_ink);
-        y + 36.0
+    if btn_w + S3 + url_w <= w {
+        pen.put("buymeacoffee.com/Simohara", x + btn_w + S3, y + base(BUTTON, TEXT), Align::Left, url_ink);
+        y + BUTTON
     } else {
-        y += 36.0 + 8.0;
-        pen.put("buymeacoffee.com/Simohara", x, y + base(18.0, url_ink.0), Align::Left, url_ink);
-        y + 18.0
+        y += BUTTON + S2;
+        pen.put("buymeacoffee.com/Simohara", x, y + base(LH_NOTE, url_ink.0), Align::Left, url_ink);
+        y + LH_NOTE
     }
 }
 
@@ -1553,11 +1544,11 @@ Intro paragraph.
 | :---: | --- |
 | Val 1 | Val 2 |";
         let layout = layout_answer(&pen, md, 480.0);
-        // Intro (24) + gap(8+4=12) + Subheading(22) + gap(4) + Bullet1(24) + gap(4) + Bullet2(24)
-        // + gap(8) + Callout(2*22+16=60) + gap(8) + Table(2*(20+12)=64) = 254
-        assert_eq!(layout.height, 254.0);
+        // Intro (24) + gap(8+8=16) + Subheading(24) + gap(4) + Bullet1(24) + gap(4) + Bullet2(24)
+        // + gap(8) + Callout(2*24+16=64) + gap(8) + Table(2*(20+16)=72) = 272
+        assert_eq!(layout.height, 272.0);
         let end_y = draw_answer(&mut pen, &layout, 16.0, 100.0);
-        assert_eq!(end_y, 354.0);
+        assert_eq!(end_y, 372.0);
     }
 
     #[test]
@@ -1702,7 +1693,7 @@ Intro paragraph.
     struct WideMeasure;
     impl TextMeasure for WideMeasure {
         fn width(&self, text: &str, _: Face, size: f32, _: u16) -> f32 {
-            text.chars().map(|c| if c >= '\u{2e80}' { size * 1.05 } else { size * 0.62 }).sum()
+            text.chars().map(|c| if c >= '\u{2e80}' { size * 1.05 } else if c.is_ascii_digit() { size * 0.65 } else { size * 0.62 }).sum()
         }
     }
 
@@ -1821,13 +1812,12 @@ Intro paragraph.
                 Kind::Text { text, size, weight, color, .. } => {
                     assert!(!text.contains('\n') && !text.contains('\r'), "{ctx}: drawn text contains newline: {text:?}");
                     let r = text_bounds(&card_items[i], measure).unwrap().1;
-                    if (*size - 13.5).abs() < 1e-3 && *weight == 600 && *color == INK {
+                    if (*size, *weight, *color) == REPLY_ID_INK {
                         id_rects.push(r);
-                    } else if (*size - 12.5).abs() < 1e-3 && *color == MUTE {
-                        time_rects.push(r);
-                    } else if (*size - 12.0).abs() < 1e-3 && *weight == 600 && *color == MUTE {
-                        orig_label_rects.push(r);
-                    } else if (*size - 13.5).abs() < 1e-3 && *weight == 400 && *color == MUTE {
+                    } else if (*size, *weight, *color) == REPLY_TIME_INK {
+                        // the label over the quote is written as the time is
+                        if text.as_str() == t("你的反馈").as_ref() { orig_label_rects.push(r) } else { time_rects.push(r) }
+                    } else if (*size, *weight, *color) == ORIG_INK {
                         orig_text_rects.push(r);
                     } else if (*size - 15.0).abs() < 1e-3 && *color == INK {
                         body_rects.push(r);
@@ -1988,7 +1978,7 @@ Intro paragraph.
                                             .items
                                             .iter()
                                             .filter_map(|it| match &it.kind {
-                                                Kind::Text { size, .. } if (*size - 14.0).abs() < 1e-3 => text_bounds(it, measure),
+                                                Kind::Text { size, .. } if *size == TEXT => text_bounds(it, measure),
                                                 _ => None,
                                             })
                                             .find(|(txt, _)| *txt == want.as_ref())
@@ -2359,7 +2349,7 @@ Intro paragraph.
                         .items
                         .iter()
                         .find_map(|it| match &it.kind {
-                            Kind::Text { size, weight, color, .. } if (*size - 13.5).abs() < 1e-3 && *weight == 600 && *color == INK => {
+                            Kind::Text { size, weight, color, .. } if (*size, *weight, *color) == REPLY_ID_INK => {
                                 Some(text_bounds(it, measure).unwrap().1)
                             }
                             _ => None,
@@ -2369,7 +2359,7 @@ Intro paragraph.
                         .items
                         .iter()
                         .find_map(|it| match &it.kind {
-                            Kind::Text { size, color, .. } if (*size - 12.5).abs() < 1e-3 && *color == MUTE => {
+                            Kind::Text { size, weight, color, .. } if (*size, *weight, *color) == REPLY_TIME_INK => {
                                 Some(text_bounds(it, measure).unwrap().1)
                             }
                             _ => None,
@@ -2523,7 +2513,7 @@ Intro paragraph.
                             .iter()
                             .filter_map(|it| match &it.kind {
                                 Kind::Text { text, y, size, weight, color, .. }
-                                    if (*size - 13.5).abs() < 1e-3 && *weight == 400 && *color == MUTE =>
+                                    if (*size, *weight, *color) == ORIG_INK =>
                                 {
                                     let line_top = *y + 0.3806 * *size - base(ORIG_LINE_H, *size);
                                     Some((text.as_str(), line_top, text_bounds(it, measure).unwrap().1))
@@ -2546,7 +2536,7 @@ Intro paragraph.
                                 "{card_ctx}: quote line {r:?} exceeds horizontal padding of {orig_box:?}"
                             );
                         }
-                        // Line 0 -> blank line -> line 2: vertical step must be 2 * ORIG_LINE_H (40px).
+                        // Line 0 -> blank line -> line 2: vertical step must be 2 * ORIG_LINE_H.
                         assert!(
                             ((orig_lines_drawn[1].1 - orig_lines_drawn[0].1) - 2.0 * ORIG_LINE_H).abs() < 1e-3,
                             "{card_ctx}: blank line vertical gap lost: {} -> {}",
@@ -2584,7 +2574,7 @@ Intro paragraph.
 
     #[test]
     fn replies_modal_scrollbar_threshold_matches_bar_width() {
-        let chrome = REPLY_MODAL_PAD + 30.0 + 14.0 + 16.0 + 36.0 + REPLY_MODAL_PAD;
+        let chrome = REPLY_CHROME;
         let measures: [(&dyn TextMeasure, &str); 2] = [(&Flat, "Flat"), (&WideMeasure, "WideMeasure")];
 
         for (measure, mname) in measures {
@@ -2666,7 +2656,7 @@ Intro paragraph.
                     let (drawn_id, id_rect) = inside_clip
                         .iter()
                         .find_map(|it| match &it.kind {
-                            Kind::Text { size, weight, color, .. } if (*size - 13.5).abs() < 1e-3 && *weight == 600 && *color == INK => {
+                            Kind::Text { size, weight, color, .. } if (*size, *weight, *color) == REPLY_ID_INK => {
                                 text_bounds(it, measure)
                             }
                             _ => None,

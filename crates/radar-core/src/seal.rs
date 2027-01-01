@@ -27,10 +27,23 @@ pub fn logged_frame(line: &Value) -> LoggedFrame {
     LoggedFrame { line_digest: digest(line), battle_second: live["sec"].as_i64(), stage: live["stage"].as_i64(), win_chance: live["p"].as_f64() }
 }
 
+/// `logged_frame` of a line that is not written yet: of what it will be read back as from its text, floats a last bit
+/// `scratch` is room for the bytes that are digested, kept from one frame to the next.
+pub fn logged_frame_ahead(line: &Value, scratch: &mut Vec<u8>) -> Option<LoggedFrame> {
+    scratch.clear();
+    crate::log_pack::canonical_reread(line, scratch)?;
+    let live = &line["live"];
+    let win_chance = match &live["p"] {
+        Value::Number(p) if p.is_f64() => Some(crate::log_pack::reread(p.as_f64()?)?),
+        p => p.as_f64(),
+    };
+    Some(LoggedFrame { line_digest: Sha256::digest(&*scratch).into(), battle_second: live["sec"].as_i64(), stage: live["stage"].as_i64(), win_chance })
+}
+
 /// What a stake takes of a logged line: the same before the log is packed and after (`log_pack::canonical`).
 pub fn digest(line: &Value) -> [u8; 32] {
     let mut bytes = Vec::new();
-    crate::log_pack::canonical(line, &mut String::new(), &mut bytes);
+    crate::log_pack::canonical(line, &mut bytes);
     Sha256::digest(&bytes).into()
 }
 

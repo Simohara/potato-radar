@@ -3,6 +3,207 @@
 # 下面缩进两格写 tw / en / ja 三种译文。冒号前是粗体；**加粗**，==标类别色==。
 # 「  - 」开一个子项，译文缩进四格；「  img 名字.png」配图（放 assets/news，哈希由 notes 填上），
 # 「  img-tw / img-en / img-ja 名字.png」是那种语言自己的图，繁中没有就用简中的，英日没有就不显示。图名不跨版本重用。
+## 0.1.20 2026-12-31
+注意 **新年快乐**　旧岁同舟迎巨浪，新年并肩赴重洋。祝各位舰长新年快乐！
+  tw **新年快樂**　舊歲同舟迎巨浪，新年並肩赴重洋。祝各位艦長新年快樂！
+  en **Happy New Year** — Last year we braved the rising tide. This year we sail on, side by side. Happy New Year, Captains!
+  ja **明けましておめでとうございます**　艦長の皆さま、本年もよろしくお願いいたします。
+  img newyear.png 9b88b3be83fcf66c3c6868af5753d1d9bfffefb80b0ef9cadaec50079cf68b1d
+  img-tw newyear-tw.png e114c6e58a5fdaa54c2447f3467182b3f24386a027f7770d28487905b8d97e18
+  img-en newyear-en.png d6a18ae74765a526db87fd70ed8c36a7bbec96b91ace4970dff816fbe91d1330
+  img-ja newyear-ja.png 322b95ae337816125b116242dc950711fba82fb8b47562a7d050f258c9ff1611
+新功能 **自适应队伍界面**　缩窄窗口，战绩从外侧逐列收起。点开玩家仍能查详情。在「阵容 → 界面设置」把常看的列拖到中线旁，就能优先保留。
+  tw **自適應隊伍介面**　縮窄視窗時，戰績從外側逐欄收起。點選玩家可查詳情。在「陣容 → 介面設定」把常看的欄位拖到中線旁，就能優先保留。
+  en **Adaptive roster** — Stats fold away from the outside in. Click a player for details. In Roster → Display settings, drag favorite columns toward the center to keep them visible longer.
+  ja **幅に合わせて変わる編成画面**　窓を狭めると外側から列がたたまれます。詳細はプレイヤーをクリック。「編成 → 表示設定」でよく見る列を中央へ寄せると最後まで残ります。
+  img roster-020.png 8406c24458e5422503794c1d99e200880b0c600c6c8c11f7178934a1b55081d1
+  img-tw roster-020-tw.png 2a72cd5a5f1125b7717d9efa8179288e6b1c1bce76c4f42073183a8a861c4b30
+  img-en roster-020-en.png 18c7ed42b582c133100796b19e8ccff3b11e75778fffd04b7956fda2463f9b35
+  img-ja roster-020-ja.png 49d3359089e5b155ff88da4d6520cdb98d850eca2acb7f1f38c7d95862d59dfb
+新功能 **三种行数，八套预设**　全部双行、关键人双行或全部单行任选。新增海猴式、同排优先、三列大字、实战、极简和单行。点一次预设，三个阶段一起换。
+  tw **三種行數，八套預設**　可選全部雙行、關鍵人雙行或全部單行。新增海猴式、同排優先、三列大字、實戰、極簡和單行。選一次即可套用到三個階段。
+  en **Three row layouts, eight presets** — Show one or two lines for all, or expand key players only. A single preset applies to all three battle phases.
+  ja **行表示は 3 種類、プリセットは 8 種類**　全員 1 行、全員 2 行、重要な人だけ 2 行から選べます。プリセットは戦闘の 3 段階に一括で反映されます。
+新功能 **分阶段排版**　开打前、开打后、结算后可分别排最多 8 列。拖动换位，点 A 色带切换染色，可选名牌内容。未另设结算布局时，有裸经验就用它替换场次列。
+  tw **分階段排版**　開打前、開打後、結算後可各排最多 8 欄。拖曳換位，點 A 色帶切換上色。未另設結算版面時，基礎經驗會取代場次欄。
+  en **Layouts by battle phase** — Arrange up to eight columns per phase. Drag to move, click the A color bar to toggle colors and choose nameplate details. Results normally replace battle counts with base XP when available.
+  ja **段階別のレイアウト**　戦闘前・戦闘中・結果に各 8 列まで配置できます。ドラッグで移動し、A の色帯で色分けを切り替えます。結果では通常、戦闘数の代わりに基本経験値を表示します。
+新功能 **两队同步排序**　点阵容列头，依次切换降序、升序、游戏原顺序。箭头标明方向。
+  tw **兩隊同步排序**　點欄名依次切換降冪、升冪、遊戲原順序。箭頭標示方向。
+  en **Sort both teams** — Click a heading for descending order, again for ascending, then once more for game order.
+  ja **両チームを並べ替え**　列見出しを押すたびに降順、昇順、ゲーム内の順に戻ります。
+新功能 **自选评分依据**　随机战可选综合实力、单船表现或账号表现。没设置过界面时默认综合实力，已有设置保留。均分和排序随之变化，胜率预测不变。
+  tw **自選評分依據**　隨機戰可選綜合實力、單艦表現或帳號表現。未設定過介面時預設綜合實力，保留既有設定。影響均分和排序，勝率預測不變。
+  en **Rating basis** — Random Battles offer Overall, Ship Rating and Acct Rating. Overall is the default for new layouts. Saved choices stay. Win predictions stay the same.
+  ja **評価対象**　ランダム戦では総合評価・単艦評価・通算評価を選べます。未設定時は総合評価で、既存の設定は維持します。平均と並び順に反映され、勝率予測は変わりません。
+新功能 **两种车队排法**　放在一起时，双方车队标题对齐。分开或排序时，同车用同色编号标记，车队分量列在表头下方。
+  tw **兩種組隊排法**　集中時雙方分隊標題對齊。分開或排序時以同色編號標示同隊，分隊分量列在欄名下方。
+  en **Division display** — Group divisions to align their headings. When split or sorted, matching badges link division mates and a strip shows their impact.
+  ja **分隊の表示**　まとめると左右の分隊見出しが揃います。分割時や並べ替え時は同色の番号で分隊を示し、上部に影響度を表示します。
+新功能 **赛后贡献与经验拆解**　点赛后 MVP、阵容的伤害或裸经验，查看自己、队友和对手的贡献及逐舰明细。WG 随机战有完整资料和可核对录像时，实得经验旁另列非官方推算，可对照去掉侦察贡献后的估值。
+  tw **賽後貢獻與經驗拆解**　點 MVP、傷害或基礎經驗可看自己、隊友和對手的逐艦明細。WG 隨機戰資料與錄影齊全時，實得經驗旁另列非官方推算及扣除偵察貢獻的估值。
+  en **Contributions and XP** — Click an MVP, damage or base XP for any player's breakdown by target. With complete WG Random Battle data and a matching replay, compare earned XP with unofficial estimates with and without spotting.
+  ja **貢献と経験値の内訳**　MVP、ダメージ、基本経験値から敵味方の目標艦別の貢献を確認できます。WG ランダム戦の記録とリプレイが揃うと、獲得値とは別に観測分を含む場合と除く場合の非公式推定値を表示します。
+  img xp-020.png 72e05d0af55a274ca60c98106eaf72af06c6196a6a5890833bda7080f701ec52
+  img-tw xp-020-tw.png 505921ec32aa9ec86e3af08f2733a3b950f4f9713e82144a02e6a04653a24b4b
+  img-en xp-020-en.png d44227eae8250d195b88c00b46b5724edf27168befa268804c81ab9436c5087b
+  img-ja xp-020-ja.png ba44d8e046d314a047cc754c15066391cf6e25b2665faf7d62d415254c61d17a
+新功能 **本场交火**　随机战赛后，在本人表现卡下回看输出集中和掉血较多的交火。对照时段、伤害和血量变化，看看哪次交换占优。记录不全时会注明。
+  tw **本場交火**　隨機戰結束後，在個人表現下查看火力集中和失血較多的交戰時段、傷害及血量變化。記錄不全會註明。
+  en **Your engagements** — After a Random Battle, see when you dealt or lost the most damage, how your HP changed and which trades went your way. Gaps are flagged.
+  ja **今回の交戦**　ランダム戦後、個人成績の下に大きなダメージを与えた場面や HP を失った場面を表示します。時刻や交換の有利不利、記録の中断も確認できます。
+  img engagement-020.png 228fcda3aa2a7036daf2b192246f009e69724064b6f7642634b4167e3ad13d80
+  img-tw engagement-020-tw.png 387f807b953bef30ffde8622b50cf80284195ecf1cadbe7827381e9cceb51101
+  img-en engagement-020-en.png 93ca23109a2bdaf5c84a66e132f8257e857e7c0d896aa52c53f9dac354ffaa6c
+  img-ja engagement-020-ja.png 62481a7b2279469b7368607d1fc2016451b9ae318e2ffed2ff7c417fe621c043
+新功能 **双基地抢家倒计时**　两边抢家时对比预计占完时间，单边占领也有倒计时。进度停滞或被打断时撤回，重新稳定后再判断。抢家、重损和优势回落提醒适用于已验证的 WG 15.11 版 12 对 12 随机战。
+  tw **雙基地搶家倒數**　雙方佔領時比較預計完成時間，單邊也有倒數。中斷後等進度穩定再判斷。這三項即時提醒適用於已驗證的 WG 15.11 版 12 對 12 隨機戰。
+  en **Base race** — See which side may finish first or a countdown for one base. Timers clear on a reset and resume once stable. Base race, five-minute and slipping lead alerts cover tested WG 15.11 builds in 12v12 Random Battles.
+  ja **陣地占領の残り時間**　両陣営の完了予測を比較し、片側だけでも残り時間を表示します。中断後は進行が安定すると再判定します。3 種の通知は確認済み WG 15.11 の 12 対 12 ランダム戦で有効です。
+  img race-020.png 44eb2f93bd9d114e51011acbb3767f5830e056359204b315b0a6ab492f831153
+  img-tw race-020-tw.png 0863c6f15455865194184d7758ba2ae04c43547ddad4ad1360c69a10213303c5
+  img-en race-020-en.png d6a02e3d8cbaed663e4f056341979ae0e49dcece3b99f13e368695dfad66c616
+  img-ja race-020-ja.png 5368e861d6ec1850d4315337044e0178a4a229527505bd88fad67539413e4849
+新功能 **第五分钟重损提醒**　开启胜率解读后，若预计第 5 至 8 分钟双方都可能损失至少两艘船，重点页和小窗会优先提醒。
+  tw **第五分鐘重損提醒**　開啟勝率解讀後，若預計第 5 至 8 分鐘雙方都可能損失至少兩艘船，重點頁和小視窗會優先提醒。
+  en **Five-minute warning** — With win analysis on, Focus and Mini give priority to a warning if both sides could lose at least two ships each between minutes five and eight.
+  ja **5 分時点の警告**　勝率解説がオンのとき、5～8 分に双方が 2 隻以上失う恐れがあれば重点画面と簡易表示で優先して知らせます。
+新功能 **领先优势回落**　一方明显领先后优势开始回落时，「局势易变」旁会短暂提示哪一方在失去优势。
+  tw **領先優勢回落**　一方明顯領先後優勢開始縮小時，「局勢易變」旁會短暫提示哪一方正在失去優勢。
+  en **Slipping lead** — A brief note next to volatility identifies which side is losing a strong lead.
+  ja **優勢の変化**　大きなリードが縮まると、形勢変動の表示にどちらの優勢が崩れたかを短く添えます。
+新功能 **战绩自选天数**　点「近 7 天」可选今天、7、14、30、90 天，也能输入 1–365 天。最多 14 天按日看，15–90 天按周，更长按自然月。
+  tw **戰績自選天數**　點「近 7 天」選常用時段或輸入 1–365 天。14 天內按日，15–90 天按週，更長按月。
+  en **Stats period** — Click Last 7 days for presets or enter 1–365 days. View up to 14 days by day, 15–90 by week and longer periods by month.
+  ja **戦績の期間**　直近 7 日から期間を選ぶか、1～365 日を入力。14 日までは日別、15～90 日は週別、それ以上は月別です。
+新功能 **周、月分房趋势**　对照实际胜率、分房波动、逆风「制裁」与顺风「躺赢」。悬停圆点看预期和实际胜场。军团战或没有分房记录时只显示胜率。
+  tw **每週、每月分房趨勢**　可對照勝率和分房起伏。游標停在圓點上看預期及實際勝場。軍團戰或沒有分房記錄時只顯示勝率。
+  en **Weekly and monthly trends** — Compare win rate and matchmaking swings. Hover a point for expected and actual wins. Clan Battles and periods without matchmaking data show win rate only.
+  ja **週・月別の傾向**　勝率とマッチングの波を比較し、点にカーソルを合わせると予想と実際の勝数を確認できます。クラン戦や該当データがない場合は勝率のみです。
+新功能 **单船历史**　在「单船数据」里点船名，查看当前账号和模式下的全部本船对局。切换单排、双排、三排，对比胜率和场均伤害。
+  tw **單艦歷史**　點船名看目前帳號和模式下的全部該艦對局，依單排、雙排、三排比較勝率與場均傷害。
+  en **Ship history** — Click a ship in Stats for its full history in this account and mode. Compare win rate and average damage solo and in divisions of two or three.
+  ja **艦別の履歴**　艦名を押すと現在のアカウントとモードの全履歴を表示。ソロ・2 人・3 人別に勝率と平均ダメージを比較できます。
+新功能 **从拐点复盘**　在可复盘的赛后记录里点带 ▶ 的拐点，从事发前 15 秒开始看。开局不足 15 秒就从头看，返回时保留原位置。
+  tw **從轉折點復盤**　可復盤的對局點 ▶ 就從轉折前 15 秒播放，不足時從頭開始。返回時保留原位置。
+  en **Replay a turning point** — Click ▶ to start up to 15 seconds before a turning point in an available replay. Returning restores your place.
+  ja **転機から再生**　再生できる戦闘では ▶ で転機の最大 15 秒前から確認できます。戻ると元の位置に戻ります。
+新功能 **赛后个人判词**　32 种评价共 96 句，四种语言都有。同一局判词不变，悬停可看依据。
+  tw **賽後個人評語**　32 種評價共 96 句，支援四種語言。同一局評語固定，游標停留可看依據。
+  en **Personal verdicts** — 96 lines across 32 ratings in four languages. The same battle keeps its verdict. Hover for details.
+  ja **個人評価の一言**　32 種類に計 96 通りの一言を 4 言語で用意。同じ戦闘では変わりません。カーソルを合わせると根拠が分かります。
+新功能 **深色配色**　快捷设置新增石墨黑、雾黑。原配色改名深海蓝，升级保留原选择，小窗配色不变。
+  tw **深色配色**　快捷設定新增石墨黑、霧黑。原配色改名深海藍，保留原選擇，小視窗配色不變。
+  en **Dark palettes** — Quick settings adds Graphite and Fog. Deep Sea is the original palette. Your preference and Mini colors stay the same.
+  ja **ダーク配色**　クイック設定に黒鉛とミストを追加。従来の深海ブルーの設定と簡易表示の配色は維持されます。
+新功能 **界面缩放**　快捷设置新增 150% 和 200%，方便在高分屏上看清文字和数字。
+  tw **介面縮放**　快捷設定新增 150% 和 200%，方便在高解析度螢幕閱讀。
+  en **Interface scale** — Quick settings adds 150% and 200% for high-resolution displays.
+  ja **表示倍率**　高解像度向けにクイック設定に 150% と 200% を追加しました。
+新功能 **硬件加速开关**　「全部设置 → 实验」可切换硬件加速，默认开启。两窗同时生效，无需重启，初始化失败时自动切回软件渲染。
+  tw **硬體加速開關**　「全部設定 → 實驗」預設開啟，兩窗同步生效，無須重啟。初始化失敗時自動切回軟體繪製。
+  en **Hardware acceleration** — On by default under All settings → Experimental. Both windows switch without a restart. Software rendering takes over if needed.
+  ja **ハードウェア支援**　「すべての設定 → 実験機能」で既定はオン。再起動せず両方の窓に反映し、初期化失敗時はソフトウェア描画に戻ります。
+改进 **沉没风险预警**　仅限亚服 12 对 12 随机战。优化驱逐舰未来两分钟的沉没风险判断。符合条件的实况对局中，大窗和小窗各自选船。
+  tw **沉沒風險預警**　僅限亞服 12 對 12 隨機戰。改善驅逐艦未來兩分鐘的沉沒風險判斷。符合條件時大小視窗各自選船。
+  en **Sinking risk** — Asia 12v12 Random Battles only. Improved two-minute risk alerts for destroyers. The two windows select ships independently in eligible live battles.
+  ja **沈没リスク**　アジアの 12 対 12 ランダム戦限定。駆逐艦のリスク判定を改善し、条件を満たす戦闘では各画面が個別に今後 2 分の警戒対象を選びます。
+  img sinking-020.png 84d182380051af8a8f91b71d84228d66f8de2f90b3951144c8f51878c68ed294
+  img-tw sinking-020-tw.png 75350ea288e3258d255fba944b01d58e51305080626a26050b9f58513c3878c4
+  img-en sinking-020-en.png 33ed552d2861173a78a5ebb429ef69442027b00df643dd030979f16f197b13a4
+  img-ja sinking-020-ja.png 75563c1735a08f9094465a80f3094bacd8b9a93a448a2ee0c213b162ec2a4c3c
+改进 **低胜率原因**　分别核对「当前」的主要劣势与「刚才」的胜率变化。两类解读超过 40 秒和 30 秒后分别收起，避免显示过时原因。
+  tw **低勝率原因**　分別核對「目前」的劣勢和「剛才」的變化，超過 40 秒和 30 秒後各自收起。
+  en **Low win chance** — Current disadvantages and recent changes are checked separately. Explanations expire after 40 and 30 seconds respectively.
+  ja **勝率低下の理由**　現在の不利と直前の変動を別々に確認し、前者は 40 秒、後者は 30 秒を過ぎると消えます。
+改进 **玩家详情**　各组点标题展开，可逐项勾选。「硬茬」「留意」的理由移入详情，移除当前交火、应得经验和开局替补差三格。历史和回放也能查本船单排、双排、三排。
+  tw **玩家詳情**　點標題展開，項目可自選。移入關注理由，移除當前交火、應得經驗及開局替補差。歷史和回放也能查本艦單排、雙排、三排。
+  en **Player details** — Expand groups and choose fields. Reasons for flags moved here. Current engagement, expected XP and opening replacement gap are gone. History and replays include solo and division stats.
+  ja **プレイヤー詳細**　見出しで展開し項目を選択。注目の理由を移し、現在の交戦・期待経験値・開戦時の交代差を省きました。履歴と再生でもソロ・分隊別の戦績を確認できます。
+改进 **快捷设置**　常用选项和待处理事项放在首页。「全部设置」分八类，开启功能后再显示相关选项。
+  tw **快捷設定**　首頁放常用選項與待辦。「全部設定」分八類，啟用功能後顯示相關選項。
+  en **Quick settings** — Common controls and pending actions come first. All settings has eight categories and shows related options as you enable features.
+  ja **クイック設定**　よく使う項目と要対応の項目を先頭へ。全設定は 8 分類で、機能をオンにすると関連項目が現れます。
+改进 **字体与数字**　小号数字换用 Inter，场均列加宽。单列数字大小统一，伤害和裸经验只给文字上色。中文自动下载 MiSans，未下载时沿用微软雅黑。
+  tw **字型與數字**　小數字改用 Inter，場均欄加寬，單欄數字大小統一。傷害和基礎經驗只為文字上色。中文下載 MiSans 後自動套用。
+  en **Text and numbers** — Smaller figures use Inter. Average damage gets more space. Single values use a consistent size. Damage and base XP color only the text. Chinese switches to MiSans once downloaded.
+  ja **文字と数字**　小さい数字を Inter に変更。平均ダメージ欄を広げ、単独の数値の大きさを統一。ダメージと基本経験値は文字のみ色分けし、中国語は取得後に MiSans へ切り替えます。
+改进 **界面动效**　切换页签、拖列和排序时能看到位置变化。升级后「界面设置」按钮会闪光，点过即停。
+  tw **介面動態效果**　切換頁籤、拖曳和排序時可看見位置變化。「介面設定」按鈕在更新後閃光，點過即停。
+  en **Motion** — Tabs, columns and rows slide into place. Display settings glows after the update until you open it.
+  ja **画面の動き**　タブや列、並べ替えた行が滑らかに移動します。更新後に光る「表示設定」は一度押すと止まります。
+改进 **小窗锁定提醒**　开战头一分钟没锁时，锁头会变红并跳动。小窗移除关闭按钮，点大窗顶栏「小窗」收起。
+  tw **小視窗鎖定**　開戰首分鐘未鎖定時鎖頭會變紅跳動。關閉鈕已移除，從主視窗頂列收起小視窗。
+  en **Mini lock** — An unlocked padlock pulses red in the opening minute. Close Mini from the main window’s top bar. Its own close button is gone.
+  ja **簡易表示のロック**　最初の 1 分間は未ロックの鍵が赤く動きます。閉じるボタンを廃止し、メイン画面上部から閉じる形にしました。
+改进 **赛后总评与个人表现**　简繁中文恢复战局总评。个人卡片另列最多三项表现，如裸经验名次、侦察伤害、击沉等，平局也有。
+  tw **賽後總評與個人表現**　簡繁中文恢復戰局總評。另列最多三項個人表現，平局也有。
+  en **Post-battle highlights** — Chinese battle verdicts are back. See up to three highlights such as base XP rank, spotting or kills, even in draws.
+  ja **戦闘結果の見どころ**　中国語の総評が復活。引き分けでも基本経験値順位や観測、撃沈など最大 3 項目を表示します。
+改进 **赛后提示**　精简 MVP 提示。本机同船随机战不足 3 场时，对比栏会说明原因，悬停可看如何导入录像。
+  tw **賽後提示**　精簡 MVP 提示。同艦隨機戰記錄不足 3 場時，游標停在對比欄可看錄影匯入方式。
+  en **Post-battle tips** — Shorter MVP tips. With fewer than three local Random Battles in a ship, hover over comparisons for replay import help.
+  ja **結果のヒント**　MVP の説明を簡潔に。同じ艦のランダム戦記録が 3 戦未満なら、比較欄でリプレイ取込方法を確認できます。
+改进 **每日分房小结**　先列顺风、逆风的局数和胜负，再给评价。跨级房判词单列，按日期轮换。
+  tw **每日分房小結**　先列順逆風的場次和勝負，再給評價。跨級房評語另列，按日期輪換。
+  en **Daily matchmaking** — Favorable and difficult battles show results before the verdict. Tier comments rotate by date on a separate line.
+  ja **毎日のマッチング**　有利・不利別の戦数と勝敗を先に表示。Tier 差のコメントは別の行で日替わりです。
+改进 **实况计算**　优化版实测，处理速度约为 0.1.19 的 3.4 倍。
+  tw **實況計算**　優化版實測，處理速度約為 0.1.19 的 3.4 倍。
+  en **Live processing** — The optimized build ran at about 3.4× the speed of 0.1.19 in tests.
+  ja **リアルタイム処理**　最適化版のテストでは 0.1.19 の約 3.4 倍の速度でした。
+改进 **录像回放**　优化版实测，回放准备速度约为 0.1.19 的 5.7 倍。
+  tw **錄影回放**　優化版實測，回放準備速度約為 0.1.19 的 5.7 倍。
+  en **Replay preparation** — The optimized build prepared replays at about 5.7× the speed of 0.1.19 in tests.
+  ja **リプレイの準備**　最適化版のテストでは 0.1.19 の約 5.7 倍の速度でした。
+改进 **近期战绩**　减少反复读取同一局记录的次数，降低刷新战绩时的 CPU 和内存开销。
+  tw **近期戰績**　減少重複讀取同一場對戰的次數，降低更新戰績時的 CPU 與記憶體用量。
+  en **Recent refresh** — Fewer repeated reads of battle records reduce CPU and memory use when refreshing Recent.
+  ja **最近の戦績**　同じ戦闘記録の読み込みを減らし、戦績更新時の CPU とメモリの使用量を抑えました。
+改进 **官网入口**　点「设置 → 全部设置 → 更新与反馈」中的官网链接，用默认浏览器打开当前界面语言对应的官网首页。
+  tw **官網連結**　點選「設定 → 全部設定 → 更新與回報」中的官網連結，即可用預設瀏覽器開啟對應介面語言的官網首頁。
+  en **Website link** — The website link in All settings opens the official home page for your interface language in your default browser.
+  ja **公式サイト**　「設定 → すべての設定 → 更新と要望」のリンクから、表示言語に対応した公式サイトを既定のブラウザーで開けます。
+改进 **测试船对局**　本人驾驶测试船时，不再发送开局登记和随机战结算摘要。
+  tw **測試艦艇**　本人駕駛測試艦艇時，不再傳送開戰登記與隨機戰結算摘要。
+  en **Test ships** — When you play a test ship, the app skips battle registration and the Random Battle results summary.
+  ja **テスト艦艇**　自分がテスト艦艇を使用している場合は、戦闘開始の登録とランダム戦の結果概要を送信しません。
+修复 **已结算对局**　修复重启或重连时旧对局被重新写入的问题。结算时遇到文件被占用会稍后重试，减少战果遗漏。
+  tw **已結算的對戰**　修正重新啟動或重新連線時改寫已結算紀錄的問題。結算時遇到檔案被占用會稍後重試，減少戰果遺漏。
+  en **Settled battles** — Restarting or reconnecting no longer rewrites a settled battle. The app retries if a file is temporarily in use.
+  ja **結果確定後の記録**　再起動や再接続で結果が確定した記録が書き換わる問題を修正しました。ファイルが使用中の場合は後で再試行します。
+修复 **多视角录像**　同一局存在多份录像时，修复了可能把其他玩家的胜负或个人数据算到本人名下的问题。
+  tw **多視角重播**　修正同一場對戰有多份重播檔時，可能將其他玩家的勝負或個人數據算到自己名下的問題。
+  en **Multiple recordings** — When several recordings cover the same battle, another player's outcome or personal figures no longer replace yours.
+  ja **複数視点のリプレイ**　同じ戦闘のリプレイが複数ある場合に、ほかのプレイヤーの勝敗や個人成績が自分のものとして扱われる問題を修正しました。
+修复 **备份合并**　导入前先校验待写入的文件，减少因备份损坏而只导入一部分的情况。不同账号在同一秒开始的对局不再混合。
+  tw **合併備份**　匯入前先檢查要寫入的檔案，減少備份損壞時只匯入部分資料的情況。不同帳號在同一秒開戰的紀錄不再混在一起。
+  en **Backup merging** — Files are checked before import to reduce partial imports from damaged backups. Battles started by different accounts in the same second are kept separate.
+  ja **バックアップの統合**　書き込み前にファイルを検査し、破損したバックアップの一部だけが取り込まれる事態を減らしました。別のアカウントで同じ秒に始まった戦闘も区別します。
+修复 **重复对局记录**　备份中一局有两份日志时，不再跳过整局。本机已有该局日志时，备份中损坏的重复副本也不会影响其他对局导入。
+  tw **重複對戰紀錄**　備份中同一場對戰有兩份紀錄時，不再跳過整場。本機已有該場紀錄時，備份中損壞的重複檔案也不會影響其他對戰匯入。
+  en **Duplicate logs** — Two logs of the same battle in a backup no longer cause the entire battle to be skipped. If a local copy exists, a damaged duplicate in the backup no longer blocks other imports.
+  ja **重複する記録**　バックアップに同じ戦闘のログが 2 件あっても、その戦闘をスキップしません。手元に同じログがあれば、バックアップ側の重複分が破損していてもほかの戦闘を取り込めます。
+修复 **战绩刷新**　避免较旧的共享战绩覆盖本机较新的结果，减少连续对局时场次等数据倒退的情况。
+  tw **戰績更新**　避免較舊的共用戰績覆蓋本機較新的結果，減少連續對戰時場次等數據倒退的情況。
+  en **Stat refresh** — Older shared stats no longer replace more recent local results, reducing cases where battle counts go backwards.
+  ja **戦績の更新**　古い共有データで手元の新しい戦績が上書きされ、連戦中に戦闘数が減って見える問題を修正しました。
+修复 **跨区代查**　紧急代查战绩时，按本局所在区服判断冷却时间。切换区服后，不会再被其他区服的冷却挡住。
+  tw **跨區代查**　緊急代查戰績時，依本局所在伺服器區域判斷冷卻時間。切換區域後不再受其他區域的冷卻影響。
+  en **Regional stat lookups** — Urgent requests now check the cooldown for the current battle’s region only. A cooldown in another region no longer blocks the request.
+  ja **地域別の戦績照会**　戦績の緊急照会では現在の戦闘の地域だけを確認します。他の地域の待ち時間で照会が止まる問題を修正しました。
+修复 **深色界面可读性**　提高石墨黑和雾黑下「分量」等阵容文字的对比度。
+  tw **深色介面可讀性**　提高石墨黑和霧黑下「分量」等陣容文字的對比度。
+  en **Dark theme contrast** — Improved the contrast of roster text, including division impact figures, in Graphite and Fog.
+  ja **ダークモードの視認性**　「黒鉛」と「ミスト」で分隊の影響度など編成画面の文字のコントラストを高めました。
+修复 **跨级房说明**　修复繁中、英文和日文界面中夹杂简体中文的问题。简中界面将「★ 房」改称「超战房」。
+  tw **跨階分房說明**　修正繁中、英文與日文介面中夾雜簡體中文的問題。簡中介面將「★ 房」改稱「超戰房」。
+  en **Tier spread text** — Fixed Chinese text left in tier explanations in the English, Japanese and Traditional Chinese interfaces. Simplified Chinese now uses a clearer label for battles with superships.
+  ja **Tier 差の説明**　日本語、英語、繁体字の画面に簡体字の文が残っていた箇所を修正しました。簡体字版では超艦艇戦の呼び方も変更しました。
+改进 **从 0.1.19 升级**　沿用个人修正记录，已学对局无需重学。感谢 Acce1erator-1215 的贡献。
+  tw **從 0.1.19 更新**　沿用個人修正，已學對局無須重學。感謝 Acce1erator-1215 的貢獻。
+  en **Upgrading from 0.1.19** — Your personal adjustments carry over without relearning past battles. Thanks to Acce1erator-1215 for contributing.
+  ja **0.1.19 からの更新**　個人補正を引き継ぎ、過去の戦闘の再学習は不要です。Acce1erator-1215 さんのご協力に感謝します。
 ## 0.1.19 2026-12-28
 新功能 **深色模式**：点顶栏的月亮切到深色，点太阳切回浅色，下次打开保留选择。小窗仍用原来的半透明配色（感谢 Tsurumi2778）
   tw **深色模式**：點頂列的月亮切換為深色，點太陽切回淺色，下次開啟時保留選擇。小視窗仍使用原本的半透明配色（感謝 Tsurumi2778）

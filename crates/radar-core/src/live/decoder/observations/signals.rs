@@ -110,6 +110,11 @@ impl Trace {
     /// The channel a method call belongs to while these channels are recorded. `own`: it is the player's own ship's.
     pub(in super::super) fn signal_of(&self, entity: &str, method: &str, own: bool) -> Option<&'static str> {
         self.reads_wg().then_some(())?;
+        Self::signal_named(entity, method, own)
+    }
+
+    /// `signal_of` by the names alone.
+    pub(in super::super) fn signal_named(entity: &str, method: &str, own: bool) -> Option<&'static str> {
         Some(match (entity, method) {
             ("Vehicle", "setConsumables") => "stock",
             ("Avatar", "updateMinimapVisionInfo") => "minimap",

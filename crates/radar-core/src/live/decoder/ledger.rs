@@ -3,6 +3,7 @@
 //!
 //! It reads each packet after the decoder has played it, by hooks of its own, so what it cannot read never stops the
 //! battle: it is counted in `Tap::missing` under its name, and never becomes a zero.
+use super::super::ids::IdMap;
 use super::{pickle, Cur, Decoder, Obj, Value};
 use crate::live::value::decode;
 use std::collections::{BTreeMap, HashMap};
@@ -18,16 +19,20 @@ pub use radar_model_sys::live_damage::{Entry, Event, Shot};
 pub struct Tap {
     seq: u64,
     fresh: Vec<Entry>,
-    kind_of: HashMap<(i64, i64), Shot>,
-    place_due: HashMap<i64, f64>,
+    kind_of: IdMap<(i64, i64), Shot>,
+    place_due: IdMap<i64, f64>,
     /// Ship -> (when the next place is due, on the map).
-    map: HashMap<i64, (f64, bool)>,
+    map: IdMap<i64, (f64, bool)>,
     /// (bot, player id) -> ship: later rosters leave the ship out.
     seats: HashMap<(bool, i64), i64>,
-    own: HashMap<(i64, i64), (i64, f64)>,
-    keys: HashMap<usize, (Option<i64>, Option<String>, f64, f64)>,
+    own: IdMap<(i64, i64), (i64, f64)>,
+    keys: IdMap<usize, (Option<i64>, Option<String>, f64, f64)>,
+    /// Per entity of the definitions, once one of its methods has been called: the hook of each method.
+    hooks: Vec<Option<Vec<Option<&'static str>>>>,
     stage: Option<(Option<i64>, Option<i64>)>,
     logic: Option<i64>,
+    /// `logic` has been read since the last packet that could change the battle logic.
+    logic_read: bool,
     /// Replay clock at battle second 0, once the battle runs.
     pub start: Option<f64>,
     /// The user's own ship.
@@ -103,10 +108,16 @@ impl Tap {
     /// One packet the decoder has just played; `ok` = it could.
     pub(super) fn packet(&mut self, d: &Decoder, kind: u32, data: &[u8], ok: bool) {
         self.seq += 1;
+        let id = |at: usize| data.get(at..at + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as i64);
+        // What can change the battle logic: a packet that creates it or sets a property of it (played or not), or one
+        // of the user's own two, which name their entity themselves. Reading it again after any other finds what the
+        // last reading found, and notes nothing.
+        if self.logic.is_none() || matches!(kind, 0x0 | 0x1) || (matches!(kind, 0x5 | 0x7 | 0x23) && id(0) == self.logic) {
+            self.logic_read = false;
+        }
         if !ok {
             return self.miss("packet");
         }
-        let id = |at: usize| data.get(at..at + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as i64);
         match kind {
             0x3 | 0x5 => {
                 let Some(id) = id(0) else { return };
@@ -129,7 +140,7 @@ impl Tap {
             }
             0x8 => {
                 if let (Some(id), Some(index)) = (id(0), id(4)) {
-                    self.method(d, id, index as usize, data.get(12..).unwrap_or_default());
+                    self.method(d, id, index as usize, data);
                 }
             }
             0xa => {
@@ -151,8 +162,9 @@ impl Tap {
             let ship = d.me.and_then(|me| d.entities.get(&me)).and_then(|e| e.get(&d.defs, "ownShipId")).and_then(Value::int);
             self.me = ship.filter(|s| *s != 0);
         }
-        if matches!(kind, 0x3 | 0x5 | 0x7 | 0x23) {
+        if matches!(kind, 0x3 | 0x5 | 0x7 | 0x23) && !self.logic_read {
             self.logic(d);
+            self.logic_read = self.logic.is_some();
         }
     }
 
@@ -273,14 +285,37 @@ impl Tap {
         }
     }
 
-    fn method(&mut self, d: &Decoder, id: i64, index: usize, data: &[u8]) {
-        let Some(def) = d.entities.get(&id).map(|e| &d.defs.entities[e.def]) else { return };
-        let Some(m) = def.methods.get(index) else { return };
-        let Some((_, name)) = HOOKS.iter().find(|(e, n)| *e == def.name && *n == m.name) else { return };
-        let mut c = Cur { b: data };
-        let args = m.args.iter().map(|(_, ty)| decode(&d.defs.types, *ty, &mut c, m.header)).collect::<anyhow::Result<Vec<_>>>();
+    /// The hook of a method, by the place of its entity in the definitions and its own among the entity's methods.
+    fn hook(&mut self, d: &Decoder, def: usize, index: usize) -> Option<&'static str> {
+        if self.hooks.len() <= def {
+            self.hooks.resize(def + 1, None);
+        }
+        let of = |e: &super::super::defs::EntityDef| -> Vec<_> {
+            e.methods.iter().map(|m| HOOKS.iter().find(|(entity, name)| *entity == e.name && *name == m.name).map(|h| h.1)).collect()
+        };
+        self.hooks[def].get_or_insert_with(|| of(&d.defs.entities[def])).get(index).copied().flatten()
+    }
+
+    /// `packet`: the whole of it, the entity, the method and the length of the arguments first.
+    fn method(&mut self, d: &Decoder, id: i64, index: usize, packet: &[u8]) {
+        let Some(ent) = d.entities.get(&id) else { return };
+        let Some(name) = self.hook(d, ent.def, index) else { return };
+        let (def, data) = (&d.defs.entities[ent.def], packet.get(12..).unwrap_or_default());
+        let m = &def.methods[index];
+        // the decoder has read the same arguments of the same bytes, where it took the entity and the method for the
+        // same as this does and the packet ends with the arguments
+        let ends_there = packet.get(8..12).is_some_and(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize == data.len());
+        let own;
+        let args = match d.called.as_deref().filter(|_| ends_there && d.called_of == (id, index)) {
+            Some(args) => Ok(args),
+            None => {
+                let mut c = Cur { b: data };
+                own = m.args.iter().map(|(_, ty)| decode(&d.defs.types, *ty, &mut c, m.header)).collect::<anyhow::Result<Vec<_>>>();
+                own.as_deref()
+            }
+        };
         let read = match args {
-            Ok(args) => self.call(d, id, &def.name, name, &args),
+            Ok(args) => self.call(d, id, &def.name, name, args),
             Err(_) => None,
         };
         if read.is_none() {

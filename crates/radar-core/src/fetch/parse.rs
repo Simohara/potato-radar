@@ -135,6 +135,36 @@ pub(super) fn parse_vortex_ship_modes(v: &Value, id: &str, ship_id: &str) -> Opt
     })
 }
 
+/// Yuyuko's `account/ship/info` for one ship. None when it has no battle of his in it: Vortex is asked then.
+pub(super) fn parse_yuyuko_ship_modes(v: &Value) -> Option<ShipModes> {
+    if v["code"].as_i64() != Some(200) {
+        return None;
+    }
+    let mode = |name: &str| {
+        let info = &v["data"]["typeInfo"][name]["battleInfo"];
+        let n = |key: &str| info["battleInfo"][key].as_u64();
+        // as above: no win count is not a 0% win rate
+        let (Some(battles), Some(wins)) = (n("battle"), n("wins")) else { return Combat::default() };
+        Combat { battles, wins, damage: n("damageDealt").unwrap_or(0), frags: info["fragsInfo"]["frags"].as_u64().unwrap_or(0), survived: n("survived").unwrap_or(0) }
+    };
+    let (solo, div2, div3, rank) = (mode("PVP_SOLO"), mode("PVP_DIV2"), mode("PVP_DIV3"), mode("RANK_SOLO"));
+    (solo.battles + div2.battles + div3.battles > 0).then_some(ShipModes { solo, div2, div3, rank: (rank.battles > 0).then_some(rank) })
+}
+
+#[test]
+fn yuyuko_ship_modes_read_each_group_and_leave_the_rest_to_vortex() {
+    let group = |battle: u64, wins: u64| serde_json::json!({"battle": true, "battleInfo": {"battleInfo": {"battle": battle, "wins": wins, "damageDealt": 900, "survived": 2}, "fragsInfo": {"frags": 3}}});
+    let v = serde_json::json!({"code": 200, "data": {"typeInfo": {"PVP": group(30, 17), "PVP_SOLO": group(10, 0), "PVP_DIV2": group(20, 17),
+        "PVP_DIV3": {"battleInfo": {"battleInfo": {"battle": 5}}}, "RANK_SOLO": group(4, 1)}}});
+    let m = parse_yuyuko_ship_modes(&v).unwrap();
+    assert_eq!(m.solo, Combat { battles: 10, wins: 0, damage: 900, frags: 3, survived: 2 });
+    assert_eq!((m.div2.battles, m.div2.wins, m.div3.battles, m.rank.unwrap().battles), (20, 17, 0, 4));
+    // not followed, an odd moment of its own, and a ship it has nothing of
+    for v in [serde_json::json!({"code": 405}), serde_json::json!({"code": 300, "data": v["data"]}), serde_json::json!({"code": 200, "data": {"typeInfo": {}}})] {
+        assert!(parse_yuyuko_ship_modes(&v).is_none(), "{v}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
