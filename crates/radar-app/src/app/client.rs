@@ -704,6 +704,7 @@ pub(super) enum News {
     Seven(u64, String, Option<Option<crate::battle::Recent>>, Option<String>, Option<crate::battle::ShipModes>),
     /// 小本本's box was left with this typed: by account and name, and what it was for.
     Noted(String, String, Typed, String),
+    GoalEdited(String, recent::goals::Metric, String),
     /// Change `seq` of 小本本 is in `notes.json`, which now has `notes`; or it is not (no lock, unreadable, not
     /// replaced), and the file still has `notes`, None when it cannot be read.
     NotesSynced { seq: u64, notes: radar_core::notes::Notes },

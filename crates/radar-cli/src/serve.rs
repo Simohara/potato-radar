@@ -1095,6 +1095,7 @@ impl serde::Serialize for RecentBattle<'_> {
 /// `recent.jsonl`, and a copy of its rows that a request reads without waiting for a sync: the HTTP loop serves one
 /// connection at a time, so /battle and /live would hang behind it.
 pub(crate) struct Recent {
+    profile: Mutex<radar_core::recent::profile::Snapshot>,
     pub(crate) recovery: crate::recovery::Recovery,
     store: Mutex<Store>,
     rows: Mutex<Vec<Row>>,
@@ -1110,7 +1111,7 @@ pub(crate) struct Recent {
 impl Recent {
     pub(crate) fn open(store: Store) -> Self {
         let seen = store.seen_table();
-        Self { recovery: Default::default(), rows: Mutex::new(store.rows().to_vec()), progress: store.progress(), held: store.held(), store: Mutex::new(store), seen, ready: AtomicBool::new(false) }
+        Self { profile: Default::default(), recovery: Default::default(), rows: Mutex::new(store.rows().to_vec()), progress: store.progress(), held: store.held(), store: Mutex::new(store), seen, ready: AtomicBool::new(false) }
     }
 
     /// Sets `Store::held`. Never waits for a sync: a click comes here on the thread that answers /battle and /live.
@@ -1197,6 +1198,7 @@ impl<'a> RecentQuery<'a> {
 
 #[derive(serde::Serialize)]
 struct RecentReply<'a, B> {
+    profile: Option<radar_core::recent::profile::Profile>,
     history_revision: u64,
     summary: &'a summary::Summary,
     summaries: BTreeMap<&'static str, &'a summary::Summary>,
@@ -1315,6 +1317,10 @@ fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf],
     let (p, n) = (&recent.progress, Ordering::Relaxed);
     let sync = syncing.then(|| serde_json::json!({ "done": p.done.load(n), "total": p.total.load(n) }));
     let portrait = radar_core::recent::portrait::portrait(&rows);
+    let profile = selected.and_then(|id| {
+        let region = accounts.iter().find(|a| a.0 == id)?.2?;
+        Some(recent.profile.lock().unwrap_or_else(|e| e.into_inner()).profile(data, region, id, &rows, now, &expected))
+    });
     let accounts_json: Vec<serde_json::Value> = accounts
         .iter()
         .map(|(id, _, reg, name)| {
@@ -1323,6 +1329,7 @@ fn recent_json(recent: &Recent, importing: &import::Status, replays: &[PathBuf],
         })
         .collect();
     serde_json::to_string(&RecentReply {
+        profile,
         history_revision: recent.recovery.revision.load(Ordering::Acquire),
         summary: &summary, summaries, battles, ships, portrait, accounts: accounts_json,
         account: selected, now, syncing, sync, import: importing.json(p),
@@ -2047,6 +2054,7 @@ mod tests {
 
         let all_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(ALL));
         assert_eq!(all_ans["account"], serde_json::Value::Null, "of no one account");
+        assert!(all_ans["profile"].is_null());
         assert_eq!(all_ans["accounts"].as_array().unwrap().len(), 2);
         assert_eq!(all_ans["accounts"][0]["id"], 2_000_000_910);
         assert_eq!(all_ans["accounts"][1]["id"], 500_000_901);
@@ -2058,6 +2066,8 @@ mod tests {
         for account in [None, Some(2_000_000_910), Some(1)] {
             let ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", account);
             assert_eq!((&ans["account"], ans["battles"].as_object().unwrap().len()), (&2_000_000_910.into(), 65), "{account:?}");
+            assert_eq!(ans["profile"]["local"]["total"]["battles"], 65);
+            assert!(ans["profile"]["career"].is_null());
         }
 
         let eu_ans = recent(&store, &import::Status::default(), &[], &data, "2026-12-12T04:30:00", Some(500_000_901));

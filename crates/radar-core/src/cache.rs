@@ -136,6 +136,18 @@ fn key(region: Region, name: &str) -> String {
 use crate::arena::is_streamer_alias;
 
 impl PlayerCache {
+    /// Match by realm and numeric ID even after a rename. A newer hidden row supersedes old stats.
+    pub(crate) fn personal(&self, region: Region, id: i64) -> Option<(u64, &RawPlayer)> {
+        let prefix = format!("{}:", region.code());
+        let id = id.to_string();
+        self.entries.iter()
+            .filter(|(k, e)| k.starts_with(&prefix) && e.player.account_id.as_ref() == Some(&id))
+            .map(|(_, e)| e)
+            .max_by_key(|e| (e.at, e.player.status != Status::Ready))
+            .filter(|e| e.player.status == Status::Ready && e.player.overall.battles > 0)
+            .map(|e| (e.at, &e.player))
+    }
+
     pub fn load(path: Option<PathBuf>) -> Self {
         Self { entries: read(path.as_ref()), path, dirty: false }
     }
@@ -501,6 +513,22 @@ mod tests {
 
     fn player(name: &str) -> RawPlayer {
         RawPlayer { account_id: Some("1".into()), status: Status::Ready, ..RawPlayer::new(name) }
+    }
+
+    #[test]
+    fn personal_uses_the_latest_identity_in_one_realm_only() {
+        let mut cache = PlayerCache::load(None);
+        let mut p = player("OldName");
+        p.overall.battles = 100;
+        cache.refreshed(Region::Asia, &p, Options::default(), true);
+        cache.backdate(Region::Asia, &p.name, 60);
+        assert_eq!(cache.personal(Region::Asia, 1).unwrap().1.overall.battles, 100);
+        assert!(cache.personal(Region::Eu, 1).is_none());
+        assert!(cache.personal(Region::Asia, 2).is_none());
+        p.name = "NewName".into();
+        p.status = Status::Hidden;
+        cache.refreshed(Region::Asia, &p, Options::default(), true);
+        assert!(cache.personal(Region::Asia, 1).is_none());
     }
 
     #[test]

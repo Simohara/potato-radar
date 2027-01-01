@@ -25,6 +25,7 @@ mod order;
 mod parts;
 mod pen;
 mod playback;
+mod personal;
 mod review;
 mod roster;
 mod row;
@@ -317,6 +318,11 @@ pub struct Stats {
     pub pick: Option<Id>,
     pub rows: Scroll,
     pub ships: Scroll,
+    pub personal_open: bool,
+    pub personal_days: Option<u8>,
+    pub performance_pr: bool,
+    pub personal_local: bool,
+    pub goal_error: Option<recent::goals::Metric>,
     /// The row a battle was opened from: it lights up on the way back.
     pub flash: Option<Id>,
 }
@@ -1127,6 +1133,14 @@ pub enum Hit {
     DayLink(Day),
     /// A column of the day chart.
     Pick(Id),
+    Personal,
+    PersonalSource,
+    PersonalGoal(recent::goals::Metric, i16),
+    EditGoal(recent::goals::Metric),
+    PersonalDay(u8),
+    PersonalPeriod(u8),
+    PerformancePr(bool),
+    PrFormula,
     Fold(Table),
     /// A ship table header: sort by it, or back to the default order.
     Sort(Option<By>),

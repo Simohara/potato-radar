@@ -20,6 +20,7 @@ pub struct Got {
 /// What the pages beside the battle are drawn from.
 #[derive(Clone, Copy, Default)]
 pub struct Lists<'a> {
+    pub goals: &'a recent::goals::Goals,
     pub history: Option<&'a [Past]>,
     pub recent: Option<&'a Got>,
     /// The recording player's name, for the day list. With several accounts it has the switch between them instead.
@@ -121,14 +122,21 @@ pub struct GameRow {
 
 /// Segments shown in the mode switch on 战绩: modes with battles in the selected period.
 pub(crate) fn stats_mode_segments(a: &Answer) -> Vec<(recent::BattleMode, usize)> {
-    recent::BattleMode::ALL
+    let mut segments: Vec<_> = recent::BattleMode::ALL
         .into_iter()
         .filter_map(|m| {
             let s = a.summary_for(m.key()).filter(|s| !s.days.is_empty())?;
             let n = s.window()?.total.battles as usize;
             (n > 0).then_some((m, n))
         })
-        .collect()
+        .collect();
+    // Older random battles and career goals remain accessible in a ranked-only week.
+    if !segments.is_empty() && !segments.iter().any(|(m, _)| *m == recent::BattleMode::Pvp)
+        && a.personal(false).is_some()
+    {
+        segments.insert(0, (recent::BattleMode::Pvp, 0));
+    }
+    segments
 }
 
 /// The 战绩 page under the tab bar, its top at `y`. Returns its bottom.
@@ -143,6 +151,9 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
     } else {
         (y, S3)
     };
+    let y = if mode == recent::BattleMode::Pvp || segments.is_empty() {
+        super::personal::panel(pen, a, v, y)
+    } else { y };
     let summary = a.summary_for(mode.key());
     let period = summary.and_then(recent::Summary::window);
     let (Some(summary), Some(period), false) = (summary, period, summary.is_none_or(|s| s.days.is_empty())) else {
@@ -157,6 +168,9 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         let y = y + S3 + LH + S2;
         let y = y + period::picker(pen, v, a.window_days(), x, y, right - x);
         let y = notice(pen, got, y);
+        let y = if (mode == recent::BattleMode::Pvp || segments.is_empty()) && let Some(p) = a.personal(v.stats.personal_local) {
+            super::personal::performance(pen, &p, d.goals, &a.summary, v, y)
+        } else { y };
         // the first read of old replays is not "no battles yet"
         return if a.syncing || a.import.is_some() { y } else { empty(pen, mode, y, a.window_days()) };
     };
@@ -186,7 +200,22 @@ pub(super) fn page(pen: &mut Pen, d: &Lists, v: &View, y: f32) -> f32 {
         bottom
     };
     y = block(pen, 0, &mut |pen| summary_block(pen, a, card, day.is_some(), clan, v, y));
-    y = block(pen, 1, &mut |pen| chart(pen, a, summary, card, day, clan, &logged, v, y));
+    y = block(pen, 1, &mut |pen| {
+        if day.is_none() && mode == recent::BattleMode::Pvp
+            && let Some(p) = a.personal(v.stats.personal_local)
+        {
+            // The personal presets cannot represent arbitrary server windows or monthly trends.
+            let days = a.window_days();
+            let same_daily = days <= DAILY_LIMIT && !v.stats.performance_pr
+                && days == u16::from(v.stats.personal_days.unwrap_or(7));
+            let y = if days != recent::DEFAULT_DAYS && !same_daily {
+                chart(pen, a, summary, card, day, clan, &logged, v, y)
+            } else { y };
+            super::personal::performance(pen, &p, d.goals, summary, v, y)
+        } else {
+            chart(pen, a, summary, card, day, clan, &logged, v, y)
+        }
+    });
     if day.is_some() {
         y = block(pen, 2, &mut |pen| rows_table(pen, a, card, day, mode, &logged, v, y));
     }
@@ -727,6 +756,149 @@ fn daily(pen: &mut Pen, summary: &recent::Summary, card: &Card, clan: bool, v: &
         bottom = lean_tiles(pen, &l, ox, wd, bottom) + S3;
     }
     pen.grow(card_at, bottom - top);
+    bottom
+}
+
+pub(super) struct WinPoint<'a> {
+    pub key: &'a str,
+    pub win: f64,
+    pub battles: u32,
+    pub lean: Option<recent::Lean>,
+    pub detail: Option<&'a Card>,
+    pub overall: Option<f64>,
+    pub index: u8,
+}
+
+pub(super) fn win_plot(pen: &mut Pen, days: &[WinPoint], rooms: Option<recent::Lean>, v: &View, top: f32, goals: &recent::goals::Goals) -> f32 {
+    let goal = goals.win.map(|t| t.end);
+    let (left, right) = pen.pane;
+
+    let (ox, wd) = (left + 16.0, right - left - 32.0);
+    let dark = SAY;
+    let section = pen.id;
+    if v.prefs.neutral_dark() {
+        pen.section("daily-plot");
+    }
+    let oy = rate_legend(pen, ox, wd, top, false);
+    let n = days.len();
+    let hh = recent::daily_height(n) as f32;
+    let (l, r, t, b) = (44.0, 14.0, 30.0, 44.0);
+    let ins = if n > 1 { (56.0f32).min((wd - l - r) / (2.0 * n as f32)) } else { 0.0 };
+    let x = |i: usize| ox + l + ins + (wd - l - r - 2.0 * ins) * if n == 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
+    let mut limits: Vec<_> = days.iter().map(|c| (c.win, c.lean.map(|l| l.spread))).collect();
+    limits.extend(days.iter().filter_map(|c| c.overall).chain(goal).map(|v| (v, None)));
+    let (lo, hi) = recent::daily_axis(&limits);
+    let slot = (wd - l - r) / n as f32;
+    let compact = slot < 61.;
+    let stride = (43. / slot).ceil().max(1.) as usize;
+    let y = |p: f64| oy + t + (hh - t - b) * (1.0 - ((p - lo) / (hi - lo)) as f32);
+    let quiet = (15.0, 500, MUTE);
+    for p in [lo, 0.5, hi] {
+        let dash = (p == 0.5).then_some((4.0, 4.0));
+        pen.item(Kind::Line { points: vec![(ox + l, y(p)), (ox + wd - r, y(p))], width: 1.0, color: if p == 0.5 { DEAD } else { LINE }, dash });
+        pen.text(&format!("{}%", (p * 100.0).round()), ox + l - 8.0, y(p) + 5.0, Align::Right, quiet);
+    }
+    // the lines come in from the left
+    let reveal = anim::ease_at(&anim::DATA_COUNT, v.fx.grow - 0.04, 0.36);
+    pen.item(Kind::PushClip { rect: Rect::new(ox, oy, wd * reveal, hh), radius: 0.0 });
+    // the columns first, under the lines: against at the bottom, for on top, as tall together as the spread
+    for (i, c) in days.iter().enumerate() {
+        if let Some(l) = c.lean {
+            room_column(pen, &l, x(i), 12., y(0.), y(l.spread));
+        }
+    }
+    let wo: Vec<(f32, f32)> = days.iter().enumerate().filter_map(|(i, c)| c.lean.map(|l| (x(i), y(l.spread)))).collect();
+    match wo.len() {
+        0 => {}
+        // solid: the dashed line across is the 50% of the win rate
+        1 => pen.item(Kind::Line { points: vec![(wo[0].0 - 18.0, wo[0].1), (wo[0].0 + 18.0, wo[0].1)], width: 2.0, color: DEAD, dash: None }),
+        _ => pen.item(Kind::Line { points: wo, width: 2.0, color: DEAD, dash: None }),
+    }
+    if n > 1 {
+        pen.item(Kind::Line { points: days.iter().enumerate().map(|(i, c)| (x(i), y(c.win / 100.0))).collect(), width: 2.5, color: dark, dash: None });
+    }
+    let mut prev = None;
+    for (i, day) in days.iter().enumerate() {
+        let Some(rate) = day.overall else { prev = None; continue };
+        let pt = (x(i), y(rate / 100.));
+        let color = hex(recent::color(recent::level(Some(rate), &recent::WIN)));
+        if let Some(from) = prev {
+            pen.item(Kind::Line { points: vec![from, pt], width: 2., color, dash: None });
+        }
+        pen.fill(pt.0 - 3., pt.1 - 3., 6., 6., 3., color);
+        prev = Some(pt);
+    }
+    if let Some(target) = goal {
+        let cy = y(target / 100.);
+        pen.item(Kind::Line { points: vec![(ox + l, cy), (ox + wd - r, cy)], width: 1.5, color: INK, dash: Some((6., 4.)) });
+    }
+    pen.item(Kind::PopClip);
+    let dots = pen.items.len();
+    for (i, c) in days.iter().enumerate() {
+        // the higher of a day's two dots has its number above, the lower below: they never sit on each other
+        // (the prototype always put the dashed one's below, which real data overlapped)
+        let show = slot >= 44. || v.hover == Some(Hit::PersonalDay(c.index))
+            || (c.detail.is_some() && v.hover == Some(Hit::Day(Some(Day::of(c.key)))));
+        let wo_up = c.lean.is_some_and(|l| l.spread > c.win / 100.0);
+        let rate_y = y(c.win / 100.);
+        let below = wo_up && rate_y + 23. <= oy + hh - 38.;
+        let rate_label = rate_y + if below { 23. } else { -12. };
+        let size = if compact { 11. } else { 15. };
+        if let Some(l) = c.lean {
+            let (cx, cy) = (x(i), y(l.spread));
+            pen.fill(cx - 5.0, cy - 5.0, 10.0, 10.0, 5.0, WHITE);
+            pen.item(Kind::Border { rect: Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), radius: 5.0, color: DEAD, width: 2.0 });
+            if show {
+                let text = recent::spread_text(&l);
+                let ink = (size, 500, MUTE);
+                let width = pen.width(&text, ink);
+                if slot >= 2. * (width + 11.) && (cy + 5. - rate_label).abs() > size {
+                    pen.text(&text, cx + 10., cy + 5., Align::Left, ink);
+                } else {
+                    // A loss-only day leaves no room below its win dot. Stack both labels above it.
+                    let at = if wo_up { (cy - 9.).min(rate_label - size - 2.) }
+                        else if cy + 19. <= oy + hh - 35. { cy + 19. }
+                        else { rate_label - size - 2. };
+                    pen.text(&text, cx, at, Align::Center, ink);
+                }
+            }
+            pen.say(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), "daily_wo", Words::Text(recent::daily_lean_tip(c.key, &l)), false, 0.0);
+        }
+        let (cx, cy) = (x(i), y(c.win / 100.0));
+        let color = recent::color(recent::level(Some(c.win), &recent::WIN));
+        pen.fill(cx - 7.0, cy - 7.0, 14.0, 14.0, 7.0, hex(color));
+        pen.item(Kind::Border { rect: Rect::new(cx - 7.75, cy - 7.75, 15.5, 15.5), radius: 7.75, color: WHITE, width: 1.5 });
+        if show {
+            pen.text(&recent::p2(Some(c.win)), cx, rate_label, Align::Center, (size, 600, INK));
+        }
+        let hit = Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0);
+        if let Some(detail) = c.detail {
+            pen.hit(hit, Hit::Day(Some(Day::of(c.key))));
+            pen.say(hit, "daily_win", Words::Text(recent::daily_win_tip(c.key, detail)), false, 0.0);
+        }
+        let from = if i == 0 { ox + l } else { (x(i-1) + cx) / 2. };
+        let to = if i + 1 == n { ox + wd - r } else { (cx + x(i+1)) / 2. };
+        pen.hit(Rect::new(from, oy, to - from, hh), Hit::PersonalDay(c.index));
+    }
+    shade(&mut pen.items[dots..], anim::ease_at(&anim::PAGE_FADE, v.fx.grow - 0.26, 0.20), 0.0, 0.0);
+    pen.id = section;
+    for (i, c) in days.iter().enumerate() {
+        if i != n-1 && (i % stride != 0 || n-1-i < stride) { continue; }
+        let quiet = if compact { (12., 500, MUTE) } else { quiet };
+        pen.text(c.key.get(5..).unwrap_or(c.key), x(i), oy + hh - 22.0, Align::Center, quiet);
+        pen.text(&format!("{} 场", c.battles), x(i), oy + hh - 4.0, Align::Center, quiet);
+    }
+    let mut bottom = oy + hh + 10.0;
+    let missing: Vec<&str> = days.iter().filter(|c| c.lean.is_none()).map(|c| c.key).collect();
+    if let Some(text) = recent::no_wo_days(&missing) {
+        let lines = sentences(pen, &[(text, false)], ox, oy + hh + 8.0 + base(24.0, 15.0), wd);
+        bottom = oy + hh + 8.0 + 24.0 * lines as f32 + 10.0;
+    }
+    // the whole span's rooms
+    if let Some(l) = rooms {
+        bottom = lean_tiles(pen, &l, ox, wd, bottom) + 12.0;
+    }
+
     bottom
 }
 
