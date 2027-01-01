@@ -71,6 +71,39 @@ pub(super) fn clamp_mini_pos(pos: Option<(i32, i32)>, size: (i32, i32), work: (i
     (x.clamp(wl, max_x), y.clamp(wt, max_y))
 }
 
+/// The place the player picked can be below the top of the expanded window.
+/// Keep it in screen pixels, like Saved::mini_pos, across automatic size changes.
+#[derive(Clone, Copy)]
+struct MiniPlacement {
+    origin: (i32, i32),
+    drag_from: Option<(i32, i32)>,
+    fit_on_release: bool,
+}
+
+impl MiniPlacement {
+    fn new(origin: (i32, i32)) -> Self {
+        Self { origin, drag_from: None, fit_on_release: false }
+    }
+
+    fn finish_drag(&mut self, at: (i32, i32)) -> (i32, i32) {
+        // A caption click or a resize at the right edge need not move the window.
+        if self.drag_from.take().is_some_and(|from| from != at) {
+            self.origin = at;
+        }
+        self.origin
+    }
+
+    fn fit(self, before: RECT, size: (i32, i32), screen: impl FnOnce(RECT) -> (i32, i32, i32, i32)) -> (i32, i32) {
+        // The new rectangle might fall mostly on a second screen below this one.
+        clamp_mini_pos(Some(self.origin), size, screen(before))
+    }
+}
+
+/// At startup there is no previous rectangle. The saved corner alone locates the screen.
+fn corner((x, y): (i32, i32)) -> RECT {
+    RECT { left: x, top: y, right: x.saturating_add(1), bottom: y.saturating_add(1) }
+}
+
 /// Pure sizing rule for `WM_SIZING`:
 /// - `WMSZ_LEFT` / `WMSZ_RIGHT`: adjusts logical `width` only (keeps `scale` and pixel height fixed).
 /// - Top/bottom edges and all four corners: adjusts proportional `scale` only (keeps logical `width` fixed) and anchors the opposite edge/corner.
@@ -166,6 +199,7 @@ pub(super) fn border_hit(cx: i32, cy: i32, w: i32, h: i32, border: i32) -> Optio
 
 struct MiniState {
     renderer: Renderer<Style>,
+    placement: MiniPlacement,
     post: Sender<News>,
     waker: Waker,
     scene: Option<Scene<Style>>,
@@ -253,17 +287,18 @@ impl MiniWin {
     pub(super) fn open(pos: Option<(i32, i32)>, size: (f32, f32), scale: f32, global_ui_scale: f32, post: Sender<News>, waker: Waker) -> Option<Self> {
         let (width, content_h) = size;
         let hwnd = create()?;
+        let bounds = room(pos.map(corner));
         let place = |dpi: u32| {
             let size = mini_pixel_size(width, content_h, dpi as f32 / 96.0 * global_ui_scale * scale);
-            let (x, y) = clamp_mini_pos(pos, size, room(pos, size));
+            let (x, y) = clamp_mini_pos(pos, size, bounds);
             // SAFETY: moves our own window, not shown yet.
             unsafe {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, size.0, size.1, SWP_NOACTIVATE);
-                GetDpiForWindow(hwnd).max(96)
+                ((x, y), GetDpiForWindow(hwnd).max(96))
             }
         };
         // once to land on its screen, and again by that screen's scale
-        place(place(96));
+        let (at, _) = place(place(96).1);
 
         let Ok(mut renderer) = Renderer::plain(hwnd) else {
             // SAFETY: destroys window we just created on renderer init failure.
@@ -277,6 +312,7 @@ impl MiniWin {
 
         let state = Rc::new(RefCell::new(MiniState {
             renderer,
+            placement: MiniPlacement::new(pos.unwrap_or(at)),
             post,
             waker,
             scene: None,
@@ -341,29 +377,27 @@ impl MiniWin {
     }
 
     pub(super) fn set_global_scale(&self, global_ui_scale: f32) {
-        let (width, scale, content_h) = {
+        {
             let mut s = self.state.borrow_mut();
             s.global_ui_scale = global_ui_scale;
             let eff_ui = global_ui_scale * s.scale;
             s.renderer.set_ui_scale(eff_ui);
             s.shown = None;
-            (s.width, s.scale, s.content_h)
-        };
-        resize_keeping_origin(self.hwnd, width, content_h, global_ui_scale * scale);
+        }
+        resize_keeping_origin(self.hwnd, None);
     }
 
     pub(super) fn set_content_height(&self, content_h: f32) {
         let content_h = content_h.max(40.0);
-        let (width, eff_ui) = {
+        {
             let mut s = self.state.borrow_mut();
             if (s.content_h - content_h).abs() < 0.25 {
                 return;
             }
             s.content_h = content_h;
             s.shown = None;
-            (s.width, s.global_ui_scale * s.scale)
-        };
-        resize_keeping_origin(self.hwnd, width, content_h, eff_ui);
+        }
+        resize_keeping_origin(self.hwnd, None);
     }
 
     pub(super) fn update(&self, scene: Scene<Style>, hits: Vec<(Rect, Hit)>, every: u32) {
@@ -424,36 +458,46 @@ fn create() -> Option<HWND> {
     }
 }
 
-/// Where the window may be: all of the screen `pos` is nearest to, the taskbar's strip too, as a game without borders
+/// Where the window may be: all of the screen `before` is nearest to, the taskbar's strip too, as a game without borders
 /// covers it; with no place yet, the work area of the screen the big window is on.
-fn room(pos: Option<(i32, i32)>, size: (i32, i32)) -> (i32, i32, i32, i32) {
+fn room(before: Option<RECT>) -> (i32, i32, i32, i32) {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     // SAFETY: questions about screens, with local structs.
     unsafe {
-        let mon = match pos {
-            Some((x, y)) => {
-                let r = RECT { left: x, top: y, right: x + size.0.max(1), bottom: y + size.1.max(1) };
-                MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)
-            }
+        let mon = match before {
+            Some(r) => MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST),
             None => MonitorFromWindow(super::summon::window().unwrap_or_default(), MONITOR_DEFAULTTONEAREST),
         };
         let _ = GetMonitorInfoW(mon, &mut info);
     }
-    let r = if pos.is_some() { info.rcMonitor } else { info.rcWork };
+    let r = if before.is_some() { info.rcMonitor } else { info.rcWork };
     (r.left, r.top, r.right, r.bottom)
 }
 
-fn resize_keeping_origin(hwnd: HWND, width: f32, content_h: f32, eff_ui_scale: f32) {
+fn resize_keeping_origin(hwnd: HWND, dpi_change: Option<(f32, RECT)>) {
+    // Release the borrow before SetWindowPos can synchronously send WM_SIZE.
+    let Some((placement, width, content_h, scale)) = with_state(hwnd, |s| {
+        // Defer a roster/settlement resize while the player has hold of the window.
+        if s.placement.drag_from.is_some() && dpi_change.is_none() {
+            s.placement.fit_on_release = true;
+            return None;
+        }
+        Some((s.placement, s.width, s.content_h, s.global_ui_scale * s.scale))
+    }).flatten() else { return };
     // SAFETY: repositions/resizes our own window within its monitor without activating.
     unsafe {
         let mut cur = RECT::default();
         if GetWindowRect(hwnd, &mut cur).is_err() {
             return;
         }
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let size = mini_pixel_size(width, content_h, dpi * eff_ui_scale);
-        let pos = Some((cur.left, cur.top));
-        let (x, y) = clamp_mini_pos(pos, size, room(pos, size));
+        let (dpi, suggested) = dpi_change.unwrap_or_else(|| (GetDpiForWindow(hwnd).max(96) as f32 / 96.0, cur));
+        let size = mini_pixel_size(width, content_h, dpi * scale);
+        let (x, y) = if placement.drag_from.is_some() {
+            // Follow the pointer across monitors, including Windows' DPI correction.
+            (suggested.left, suggested.top)
+        } else {
+            placement.fit(cur, size, |r| room(Some(r)))
+        };
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, size.0, size.1, SWP_NOACTIVATE);
     }
 }
@@ -619,32 +663,47 @@ extern "system" fn mini_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     return LRESULT(1);
                 }
             }
-            WM_EXITSIZEMOVE => {
+            WM_ENTERSIZEMOVE => {
                 let mut r = RECT::default();
                 if GetWindowRect(hwnd, &mut r).is_ok() {
-                    with_state(hwnd, |s| {
+                    with_state(hwnd, |s| s.placement.drag_from = Some((r.left, r.top)));
+                }
+                return LRESULT(0);
+            }
+            WM_EXITSIZEMOVE => {
+                let mut r = RECT::default();
+                let got = GetWindowRect(hwnd, &mut r).is_ok();
+                let fit = with_state(hwnd, |s| {
+                    if got {
                         s.shown = None;
                         s.render_current(hwnd);
-                        s.emit(MiniEvent::Settled((r.left, r.top)));
-                    });
+                        let origin = s.placement.finish_drag((r.left, r.top));
+                        s.emit(MiniEvent::Settled(origin));
+                    } else {
+                        s.placement.drag_from = None;
+                    }
+                    std::mem::take(&mut s.placement.fit_on_release)
+                });
+                if fit == Some(true) {
+                    resize_keeping_origin(hwnd, None);
                 }
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
                 let new_dpi = ((wp.0 >> 16) as u16).max(96) as f32 / 96.0;
                 if let Some(suggested) = (lp.0 as *const RECT).as_ref() {
-                    let target = with_state(hwnd, |s| {
+                    with_state(hwnd, |s| {
                         s.refresh_text = true;
                         s.shown = None;
-                        mini_pixel_size(s.width, s.content_h, new_dpi * s.global_ui_scale * s.scale)
                     });
-                    if let Some((pw, ph)) = target {
-                        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), suggested.left, suggested.top, pw, ph, SWP_NOACTIVATE);
-                    }
+                    resize_keeping_origin(hwnd, Some((new_dpi, *suggested)));
                 }
                 return LRESULT(0);
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                if msg == WM_DISPLAYCHANGE {
+                    resize_keeping_origin(hwnd, None);
+                }
                 with_state(hwnd, |s| {
                     s.refresh_text = true;
                     s.shown = None;
@@ -911,6 +970,72 @@ mod tests {
         assert_eq!(clamp_mini_pos(None, (260, 174), work), (40, 40));
     }
 
+    #[test]
+    fn mini_returns_to_the_bottom_until_dragged_elsewhere() {
+        let screen = |_: RECT| (0, 0, 1920, 1080);
+        let mut place = MiniPlacement::new((40, 1028));
+        let head = RECT { left: 40, top: 1028, right: 300, bottom: 1080 };
+        let full = RECT { top: 878, ..head };
+        assert_eq!(place.fit(head, (260, 202), screen), (40, 878));
+        // No movement during a caption click: keep the original, not the clamped corner.
+        place.drag_from = Some((40, 878));
+        assert_eq!(place.finish_drag((40, 878)), (40, 1028));
+        assert_eq!(place.fit(full, (260, 52), screen), (40, 1028));
+        // A real drag during the battle replaces it, even before the window folds.
+        place.drag_from = Some((40, 878));
+        assert_eq!(place.finish_drag((400, 500)), (400, 500));
+        assert_eq!(place.fit(RECT { left: 400, top: 500, right: 660, bottom: 702 }, (260, 52), screen), (400, 500));
+    }
+
+    #[test]
+    fn mini_expands_on_the_upper_monitor_even_when_more_of_it_would_land_below() {
+        // MonitorFromRect chooses the largest intersection. Both screens have the same width.
+        let upper = (0, 0, 1920, 1080);
+        let lower = (0, 1080, 1920, 2160);
+        let screen = |r: RECT| {
+            let overlap = |top: i32, bottom: i32| (r.bottom.min(bottom) - r.top.max(top)).max(0);
+            if overlap(1080, 2160) > overlap(0, 1080) { lower } else { upper }
+        };
+        let mut place = MiniPlacement::new((40, 1028));
+        let head = RECT { left: 40, top: 1028, right: 300, bottom: 1080 };
+        assert_eq!(screen(RECT { bottom: 1230, ..head }), lower); // old choice: 150 pixels below, 52 above
+        assert_eq!(screen(corner(place.origin)), upper); // reopening during battle
+        assert_eq!(place.fit(head, (260, 202), screen), (40, 878));
+        assert_eq!(place.fit(RECT { top: 878, ..head }, (260, 52), screen), (40, 1028));
+        // After dragging onto the 150% screen below, expand and fold there.
+        place.drag_from = Some(place.origin);
+        place.finish_drag((60, 2082));
+        let head = RECT { left: 60, top: 2082, right: 450, bottom: 2160 };
+        assert_eq!(place.fit(head, mini_pixel_size(260.0, 202.0, 1.5), screen), (60, 1857));
+        assert_eq!(place.fit(RECT { top: 1857, ..head }, (390, 78), screen), (60, 2082));
+        // A disconnected screen must not strand the window.
+        assert_eq!(place.fit(head, (260, 52), |_| upper), (60, 1028));
+    }
+
+    #[test]
+    fn mini_hidden_window_folds_back_after_a_roster_arrives_during_a_drag() {
+        let (post, _) = std::sync::mpsc::channel();
+        // SAFETY: no window to wake. Read only our own unshown mini window.
+        let waker = unsafe { std::mem::transmute::<isize, Waker>(0) };
+        let bottom = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        let win = MiniWin::open(Some((40, bottom - 52)), (260.0, 52.0), 1.0, 1.0, post, waker).unwrap();
+        let rect = || {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(win.hwnd, &mut r).unwrap() };
+            (r.left, r.top, r.right, r.bottom)
+        };
+        let head = rect();
+        assert_eq!(head.3, bottom);
+        mini_wndproc(win.hwnd, WM_ENTERSIZEMOVE, WPARAM(0), LPARAM(0));
+        win.set_content_height(202.0);
+        assert_eq!(rect(), head);
+        mini_wndproc(win.hwnd, WM_EXITSIZEMOVE, WPARAM(0), LPARAM(0));
+        let full = rect();
+        assert!(full.1 < head.1 && full.3 == bottom);
+        win.set_content_height(52.0);
+        assert_eq!(rect(), head);
+    }
+
     /// Over a borderless game the strip where the taskbar would be is part of the screen: left there, it stays there.
     /// (Says nothing on a machine whose taskbar hides itself or is not at the bottom.)
     #[test]
@@ -918,7 +1043,7 @@ mod tests {
         let size = (260, 174);
         // SAFETY: questions about the main screen, which starts at 0, 0.
         let pos = unsafe { (GetSystemMetrics(SM_CXSCREEN) - size.0, GetSystemMetrics(SM_CYSCREEN) - size.1) };
-        assert_eq!(clamp_mini_pos(Some(pos), size, room(Some(pos), size)), pos);
+        assert_eq!(clamp_mini_pos(Some(pos), size, room(Some(corner(pos)))), pos);
     }
 
     #[test]

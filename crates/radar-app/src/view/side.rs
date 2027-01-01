@@ -98,13 +98,16 @@ fn figure(m: &Model) -> String {
     }
     pct(display_chance_now(m).map(|p| p * 100.0), 0)
 }
+fn result_title(m: &Model) -> (&'static str, Side) {
+    m.review.as_ref().and_then(|r| r.result).map_or(("已结束", Side::Even), outcome)
+}
 /// How the battle stands, in words: by the big figure.
 fn now(m: &Model) -> (&'static str, Side) {
     match &m.battle {
         None => ("等待对局", Side::Even),
         Some(b) if b.allies_only() => ("我方", Side::Even),
         // won or lost, once the results are in
-        _ if m.ended => m.review.as_ref().and_then(|r| r.result).map_or(("已结束", Side::Even), outcome),
+        _ if m.ended => result_title(m),
         _ if unforecast(m) => ("不预判", Side::Even),
         _ => match opening_lean(m) {
             Some(o) => (lean_word(o.without), lean_score(o.without).1),
@@ -799,16 +802,21 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         v
     };
     let mut pen = Pen::new(v, measure);
+    // Keep every chosen row for the final damage. An update goes in the title,
+    // not in place of the last row. This also shows the verdict in allies-only battles.
+    let finished = m.past.is_none() && m.ended;
+    let title_only = v.mini_folded || (finished && (v.update == Update::Found || allies.is_some()));
     let (text, side) = match m.past {
         Some((Some(o), _)) => outcome(o),
         Some((None, _)) => ("已结束", Side::Even),
+        None if finished => result_title(m),
         None => now(m),
     };
     let (pad, gap) = (4.0, 2.0);
     let (x, right, band_w) = (pad + 10.0, v.size.0 - pad - 10.0, v.size.0 - 2.0 * pad);
     let white = |size, weight| (size, weight, WHITE);
     let (rows, summary) = mini_rows(m, v, &pen, right - x - 21.);
-    let main = m.battle.as_ref().filter(|b| !b.allies_only()).map(|_| figure(m));
+    let main = m.battle.as_ref().filter(|b| !title_only && !b.allies_only()).map(|_| figure(m));
     let at = x + main.as_ref().map_or(0., |p| pen.width(p, white(32., 600)) + 8.);
     let lock = right - 16.;
     // open, the padlock can stand on a tile a little wider than itself
@@ -820,7 +828,7 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         && !(opening_lean(m).is_some() && display_chance_now(m).is_some())
         && m.volatility().is_none_or(|(s, _)| s.level == 0));
     let summary_h = if summary.is_some() && !inline { 16. } else { 0. };
-    let badge = m.volatility().filter(|(s, _)| s.level > 0 && allies.is_none() && opening_lean(m).is_none())
+    let badge = m.volatility().filter(|(s, _)| !title_only && s.level > 0 && allies.is_none() && opening_lean(m).is_none())
         .and_then(|(s, stale)| volatility_pill(&pen, m, &s, stale, room, right - x).map(|b| (s, stale, b)));
     let extra = summary_h + if badge.as_ref().is_some_and(|(_, _, b)| b.below) { 20. } else { 0. };
     let row_height = |(band, t): &(Band, Option<MiniTarget>)| t.as_ref().map_or_else(|| band.height(), MiniTarget::height);
@@ -850,7 +858,14 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         }
         pen.padlock(lock, top, v.locked, WHITE, 0.0);
     }
-    if let Some(b) = allies {
+    if title_only {
+        if v.update == Update::Found {
+            pen.ell(text, at, pad + 3. + base(17., 14.), room, Align::Left, white(14., 700));
+            pen.ell("有新版，打开大窗更新", at, pad + 23. + base(17., note.0), room, Align::Left, note);
+        } else {
+            pen.ell(text, at, pad + base(head, 16.), room, Align::Left, white(16., 600));
+        }
+    } else if let Some(b) = allies {
         pen.ell(&map_name(&b.map, pen.maps), at, pad + base(head, 16.0), room, Align::Left, white(16.0, 600));
     } else {
         if let Some(s) = &summary {
@@ -933,7 +948,7 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
     };
     let live = !m.ended && m.past.is_none();
     // the big window has the update: said in the last band while there is no battle running
-    let notice = (v.update == Update::Found && (m.battle.is_none() || !live)).then(|| tops.len().checked_sub(1)).flatten();
+    let notice = (!title_only && v.update == Update::Found && (m.battle.is_none() || !live)).then(|| tops.len().checked_sub(1)).flatten();
     if let Some(b) = m.battle.as_ref() {
         let mates = mates(m, b);
         let small = white(15.0, 600);

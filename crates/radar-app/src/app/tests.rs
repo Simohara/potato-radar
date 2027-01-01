@@ -4318,6 +4318,119 @@ fn m5_zoomed_tick_and_mini_preserve_last_framed_size() {
     assert_eq!((r.saved.width, r.saved.height), (1000.0, Some(640.0)));
 }
 
+fn mini_text(r: &Radar, now: std::time::Instant) -> Vec<String> {
+    use kit::scene::Kind;
+    let page = view::mini(&r.live, &r.mini_view(1., now), &Flat);
+    page.scene.items.iter().filter_map(|i| match &i.kind {
+        Kind::Text { text, .. } | Kind::Styled { text, .. } => Some(text.to_string()),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn mini_folds_between_battles_without_changing_the_layout() {
+    use std::time::Instant;
+    for locked in [false, true] {
+        let (tell, news) = channel();
+        let saved = Saved { mini: true, locked, mini_width: Some(view::MINI_MIN_W), ..Saved::default() };
+        let mut r = Radar::bare(0, Box::new(Flat), news, None, saved);
+        r.starts_override = Some(1);
+        let now = Instant::now();
+        assert_eq!(mini_text(&r, now), ["等待对局"]);
+        let bands = [Some(Band::Goal), None, Some(Band::Alert), None, None, None, None];
+        assert_ne!(r.view.prefs.mini, bands);
+        let layout = Layout { mini: bands, ..Layout::default() };
+        tell.send(News::Layout { epoch: r.layout_epoch, at: None, layout: Some(layout) }).unwrap();
+        r.woken();
+        r.view.update = Update::Found;
+        let v = r.mini_view(1., now);
+        let page = view::mini(&r.live, &v, &Flat);
+        assert!(v.mini_folded && v.prefs.mini.iter().all(Option::is_none));
+        assert_eq!((v.size.1, page.wanted), (52., 52.));
+        assert_eq!(page.hits.len(), 1);
+        assert!(page.hits[0].1 == Hit::Lock);
+        assert_eq!(mini_text(&r, now), ["等待对局", "有新版，打开大窗更新"]);
+        assert_eq!(r.view.prefs.mini, bands);
+
+        tell.send(News::Battle(1, crate::view::tests::fixture(), Vec::new())).unwrap();
+        r.woken();
+        let v = r.mini_view(1., now);
+        assert!(!v.mini_folded);
+        assert_eq!(v.prefs.mini, bands);
+        assert_eq!(view::mini(&r.live, &v, &Flat).wanted, view::mini_size(&bands).1);
+        // Choosing no rows during play still leaves the live header.
+        r.view.prefs.mini.fill(None);
+        assert!(!r.mini_view(1., now).mini_folded);
+    }
+}
+
+/// No big-window ticks throughout, as when minimized. Exercise both orders of arrival:
+/// a late damage frame, then a late verdict. Only the mini window wakes us at expiry.
+#[test]
+fn mini_late_settlement_and_next_roster_while_minimized() {
+    use crate::battle::{Frame, Live, Outcome, Own, PlayerNow};
+    use radar_core::live::divisions as div;
+    use std::time::Instant;
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved { mini: true, ..Saved::default() });
+    r.starts_override = Some(1);
+    let b = crate::view::tests::fixture();
+    let id = b.id().unwrap();
+    let account = |own| b.allies.players.iter().find(|p| p.is_self == own).unwrap().account_id.as_deref().unwrap().parse::<i64>().unwrap();
+    let (me, mate) = (account(true), account(false));
+    let bands = [Some(Band::Mate1), Some(Band::Goal), None, None, None, None, None];
+    r.view.prefs.mini = bands;
+    r.view.update = Update::Found;
+    tell.send(News::Battle(1, b.clone(), Vec::new())).unwrap();
+    r.woken();
+    crate::view::tests::play(&mut r.live);
+    let frame = r.live.frame.as_mut().unwrap();
+    frame.divisions = vec![div::Division { ally: true, accounts: vec![mate, me], points: 8., record: None, kind: div::Kind::Plain, core: None }];
+    frame.own = Some(Own { with: 0.6, without: 0.4, target: 1e5, dealt: 2e4, division: true, even: Some(1.5e5), sure: None, credit: 0. });
+    let send = |r: &mut Radar, ev| {
+        tell.send(ev).unwrap();
+        r.woken();
+    };
+    let clock = r.live.clock + 1.;
+    send(&mut r, News::Frame(1, Frame { clock, live: Live::default() }));
+    assert!(r.live.ended && !r.live.settled && !r.mini_view(1., Instant::now()).mini_folded);
+    // No settlement within the grace period. A late frame must still be shown in full.
+    r.mini_finish.until = Some(Instant::now());
+    send(&mut r, News::Mini(MiniEvent::Poll));
+    assert_eq!(mini_text(&r, Instant::now()), ["已结束", "有新版，打开大窗更新"]);
+    let players = vec![
+        PlayerNow { account: me, damage: 51_000., exact: true, ratio: Some(1.1), band: Some(4), ..Default::default() },
+        PlayerNow { account: mate, damage: 81_000., exact: true, band: Some(6), ..Default::default() },
+    ];
+    let live = Live { settled: true, players, settled_credit: Some(0.), ..Live::default() };
+    let before = Instant::now();
+    send(&mut r, News::Frame(1, Frame { clock: clock + 1., live }));
+    let due = r.mini_finish.until.unwrap();
+    assert!(due >= before + Duration::from_secs(5));
+    let shown = mini_text(&r, due - Duration::from_millis(1));
+    for word in ["8.1w", "已打够 88%", "有新版，打开大窗更新"] {
+        assert!(shown.iter().any(|t| t == word), "{word}: {shown:?}");
+    }
+    assert_eq!(mini_text(&r, due), ["已结束", "有新版，打开大窗更新"]);
+
+    let verdict = || News::Review(id.clone(), crate::review::Review { settled: true, result: Some(Outcome::Win), ..Default::default() });
+    r.mini_finish.until = Some(Instant::now());
+    send(&mut r, verdict());
+    let deadline = r.mini_finish.until.unwrap();
+    send(&mut r, verdict());
+    assert_eq!(r.mini_finish.until, Some(deadline), "a repeated review cannot postpone the fold");
+    assert!(!r.mini_view(1., deadline - Duration::from_secs(1)).mini_folded);
+    assert_eq!(mini_text(&r, deadline), ["胜", "有新版，打开大窗更新"]);
+    let next = Battle { date_time: "01.01.2027 12:00:00".into(), ..b };
+    send(&mut r, News::Battle(1, next, Vec::new()));
+    send(&mut r, verdict());
+    send(&mut r, News::Mini(MiniEvent::Tick));
+    assert!(r.mini_finish.until.is_none() && r.live.review.is_none());
+    let v = r.mini_view(1., deadline);
+    assert!(!v.mini_folded);
+    assert_eq!(v.prefs.mini, bands);
+}
+
 /// Its place, size and lock are as they were left, over a close and a restart.
 #[test]
 fn the_mini_window_is_kept_in_ui_json() {

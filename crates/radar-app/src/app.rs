@@ -478,6 +478,40 @@ fn run_backup(import: bool, saved: Option<Receiver<bool>>, wait: std::time::Dura
     News::Backup(import, "没导出成：小本本有改动没存上，备份会不全".into(), false)
 }
 
+/// The closing frame, final damage and the verdict can arrive separately. Give each
+/// new piece of information time on screen, never extend it on a repeated poll.
+#[derive(Default)]
+struct MiniFinish {
+    until: Option<std::time::Instant>,
+    frame: bool,
+    review: bool,
+    verdict: bool,
+}
+
+impl MiniFinish {
+    fn observe(&mut self, live: &Model, now: std::time::Instant) {
+        if live.battle.is_none() || !live.ended {
+            *self = Self::default();
+            return;
+        }
+        let review = live.review.as_ref().is_some_and(|r| r.settled);
+        let verdict = live.review.as_ref().is_some_and(|r| r.result.is_some());
+        if (live.settled && !self.frame) || (review && !self.review) || (verdict && !self.verdict) {
+            self.until = Some(now + std::time::Duration::from_secs(5));
+        } else if self.until.is_none() {
+            // A replay cut short may never settle. A late settlement can still reopen it.
+            self.until = Some(now + std::time::Duration::from_secs(10));
+        }
+        self.frame |= live.settled;
+        self.review |= review;
+        self.verdict |= verdict;
+    }
+
+    fn remaining(&self, now: std::time::Instant) -> Option<u32> {
+        self.until.filter(|&end| end > now).map(|end| (end - now).as_millis().max(1) as u32)
+    }
+}
+
 pub struct Radar {
     port: u16,
     news: Receiver<News>,
@@ -669,6 +703,7 @@ pub struct Radar {
     /// The mini window while `saved.mini` (none under test), and what the pointer is on in it.
     mini_win: Option<MiniWin>,
     mini_hover: Option<Hit>,
+    mini_finish: MiniFinish,
     /// The big window has been called up over the game (`summon`), and not clicked into since.
     raised: bool,
     /// The kit's clock at the last tick: a minimized window has none, and the mini window goes on.
@@ -1253,6 +1288,7 @@ impl Radar {
             },
             mini_win: None,
             mini_hover: None,
+            mini_finish: MiniFinish::default(),
             raised: false,
             clock_sync: None,
             dirty_save_at: None,
@@ -2157,23 +2193,39 @@ impl Radar {
         self.sync_mini();
     }
 
-    /// Draws the mini window anew, if anything on it changed.
-    fn sync_mini(&self) {
-        let Some(win) = &self.mini_win else { return };
-        let mini = View {
-            prefs: self.view.prefs,
+    /// First placement and subsequent repaints must use the same height.
+    /// Folding only touches this copy, even when the layout changes in port.
+    fn mini_view(&self, scale: f32, now: std::time::Instant) -> View {
+        let mut prefs = self.view.prefs;
+        let mini_folded = self.live.past.is_none() && (self.live.battle.is_none()
+            || (self.live.ended && self.mini_finish.remaining(now).is_none()));
+        if mini_folded {
+            prefs.mini.fill(None);
+        }
+        View {
+            prefs,
+            mini_folded,
             locked: self.saved.locked,
             hover: self.mini_hover,
             fx: self.view.fx,
             update: self.view.update,
-            size: (self.saved.mini_width(), view::mini_size(&self.view.prefs.mini).1),
-            scale: win.scale_now(),
+            size: (self.saved.mini_width(), view::mini_size(&prefs.mini).1),
+            scale,
             ..Default::default()
-        };
+        }
+    }
+
+    /// Draws the mini window anew, if anything on it changed.
+    fn sync_mini(&self) {
+        let Some(win) = &self.mini_win else { return };
+        let now = std::time::Instant::now();
+        let mini = self.mini_view(win.scale_now(), now);
         let page = view::mini(&self.live, &mini, self.measure.as_ref());
         win.set_content_height(page.wanted);
         let fx = &self.view.fx;
         let every = [
+            // A timer on the mini window still wakes us when the main window has no ticks.
+            self.mini_finish.remaining(now),
             (fx.alert.min(fx.sinker) < view::ALERT_PULSE.0).then_some(16),
             // twice as often as it turns: a tick a little late still shows each turn
             fx.volatile.is_finite().then_some((view::BLINK * 500.0) as u32),
@@ -2186,8 +2238,9 @@ impl Radar {
     /// The mini window as it was left. One that cannot be made counts as closed: 小窗 in the tab bar tries again.
     fn open_mini(&mut self) {
         let Some((post, waker)) = self.post.clone() else { return };
-        let high = view::mini_size(&self.view.prefs.mini).1;
-        self.mini_win = MiniWin::open(self.saved.mini_pos, (self.saved.mini_width(), high), self.saved.mini_scale(), self.view.ui_scale, post, waker);
+        let scale = self.saved.mini_scale();
+        let size = self.mini_view(scale, std::time::Instant::now()).size;
+        self.mini_win = MiniWin::open(self.saved.mini_pos, size, scale, self.view.ui_scale, post, waker);
         self.sync_mini();
         match &self.mini_win {
             Some(win) => win.show(self.saved.locked),
@@ -4113,6 +4166,7 @@ impl App for Radar {
                     }
                     self.bump_scene();
                     if !self.live.battle.as_ref().is_some_and(|old| old.id() == b.id() && old.viewer() == b.viewer()) {
+                        self.mini_finish = MiniFinish::default();
                         if self.opened.is_none() && self.view.contribution.take().is_some() {
                             self.view.pane = Scroll::default();
                         }
@@ -4725,6 +4779,7 @@ impl App for Radar {
                 },
             }
         }
+        self.mini_finish.observe(&self.live, std::time::Instant::now());
         self.mark_playing();
         // the new exe waits for this battle's end: seen in its frames, which come here also while minimized (no tick
         // then). A battle cleared from the page (a setting that restarts the server, another game) is not over:

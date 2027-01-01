@@ -1481,6 +1481,8 @@ pub struct View {
     pub prefs: Prefs,
     /// The mini window is open, so the tab bar has 隐藏小窗.
     pub mini_open: bool,
+    /// Only the title bar, distinct from choosing an empty layout during a battle.
+    pub mini_folded: bool,
     /// The mini window is pinned: only its padlock answers.
     pub locked: bool,
     pub update: Update,

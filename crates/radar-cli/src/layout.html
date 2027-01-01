@@ -150,7 +150,9 @@ h2 .go{float:right}
 .division>u{position:absolute;top:0;bottom:0;width:4px;border-radius:2px}
 [hidden]{display:none !important}
 /* the mini panel: view/side.rs, over a made-up sea */
-.sea{border-radius:8px;padding:36px 0;display:flex;justify-content:center;background:linear-gradient(180deg,#8fb3cf 0%,#c9dbe6 38%,#4d7591 39%,#2f5672 100%)}
+.sea{border-radius:8px;padding:36px 0;display:flex;justify-content:center;align-items:flex-start;background:linear-gradient(180deg,#8fb3cf 0%,#c9dbe6 38%,#4d7591 39%,#2f5672 100%)}
+#miniafter{display:flex;gap:12px;align-items:center;line-height:1.55}
+#minireplay{flex:none}
 /* --back and --front: 不透明度's two layers (`LAYERS` below), as view/side.rs `fade` has them: the grounds, and all else;
    --dark: the outline of what stands on a ground, none on a colour of its own */
 .mini{--edge:rgba(20,23,27,var(--dark));text-shadow:-1px 0 var(--edge),1px 0 var(--edge),0 -1px var(--edge),0 1px var(--edge);width:260px;background:rgba(20,23,27,calc(.6*var(--back)));padding:4px;display:flex;flex-direction:column;gap:2px;color:#fff}
@@ -371,6 +373,10 @@ html.dark{color-scheme:dark;background:#101419}
     <div class="box opts">
       <span class="seg" id="miniphase"><button data-v="0">对局中</button><button data-v="1">结算后</button></span>
       <label class="hint fade" title="背景淡得快，拉到 0 就全透明；文字、数字和色块淡得慢，最低留 65%">不透明度 <input type="range" id="opacity" min="0" max="100" step="5"> <output id="opacitysay"></output></label>
+      <div id="miniafter" hidden>
+        <span class="hint">收到结算数据后，按所选布局显示 5 秒，再收成赛果栏。有新版时保留更新提示。收到下一局阵容即展开。</span>
+        <button class="btn" id="minireplay" type="button">重播预览</button>
+      </div>
     </div>
     <div class="sea"><div class="mini" id="minicard"></div></div>
   </div>
@@ -652,6 +658,9 @@ const WORDS = {
   '稳赢至少 个人 {}': ['穩贏至少 個人 {}', '75% Goal, solo {}', '75%ライン 個人{}'],
   '敌方 {} 沉了': ['敵方 {} 沉了', 'Enemy {} sunk', '敵 {} 沈没'],
   '已结束': ['已結束', 'Ended', '戦闘終了'],
+  '胜': ['勝', 'W', '勝'],
+  '重播预览': ['重播預覽', 'Replay preview', '再表示'],
+  '收到结算数据后，按所选布局显示 5 秒，再收成赛果栏。有新版时保留更新提示。收到下一局阵容即展开。': ['收到結算資料後，依所選版面顯示 5 秒，再收成賽果列。有新版時保留更新提示。收到下一場陣容即展開。', 'When results arrive, your rows stay visible for 5 seconds. Only the result bar and any update notice remain until the next roster arrives.', '戦闘結果が届くと選択した行を 5 秒間表示し、その後は勝敗と更新通知だけを残します。次の編成を受け取ると再び展開します。'],
   '小优': ['小優', 'Ahead', 'やや有利'],
   '后台重启过，请从海猴通鉴里重新打开这一页': ['後台重啟過，請從海猴通鑑裡重新打開這一頁', 'The background service restarted: open this page again from Potato Radar', 'バックグラウンドが再起動しました。海猿図鑑からこのページを開き直してください'],
   '后台没答应（{}）': ['後台沒答應（{}）', 'The background service refused ({})', 'バックグラウンドが応答しません（{}）'],
@@ -1300,11 +1309,24 @@ function miniBand(k) {
   }
   return '';
 }
+// The preview has its own clock. A fold must not redraw the rows someone may be dragging.
+let miniTimer;
+function previewMini() {
+  clearTimeout(miniTimer);
+  const card = $('minicard'), sea = card.parentElement;
+  const head = figure => `<div class="mb head">${figure ? `<span class="big">${figure}</span>` : ''}<span>${settled ? T('胜') : T('小优')}</span><span class="lock">🔓</span></div>`;
+  sea.style.minHeight = '';
+  card.innerHTML = head(settled ? '68%' : '62%') + state.mini.map(miniBand).join('');
+  if (onMini && settled) miniTimer = setTimeout(() => {
+    // Keep the editor below the preview in place on a narrow screen.
+    sea.style.minHeight = sea.offsetHeight + 'px';
+    card.innerHTML = head('');
+  }, 5000);
+}
+$('minireplay').onclick = previewMini;
 function drawMini() {
-  const head = settled
-    ? `<div class="mb head even"><span class="big">68%</span><span>${T('已结束')}</span><span class="lock">🔓</span></div>`
-    : `<div class="mb head"><span class="big">62%</span><span>${T('小优')}</span><span class="lock">🔓</span></div>`;
-  $('minicard').innerHTML = head + state.mini.map(miniBand).join('');
+  $('miniafter').hidden = !settled;
+  previewMini();
   const [back, front, dark] = layers(state.mini_opacity);
   $('minicard').style.setProperty('--back', back);
   $('minicard').style.setProperty('--front', front);
