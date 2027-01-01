@@ -58,6 +58,8 @@ pub struct Store {
     path: PathBuf,
     rows: Vec<Row>,
     unsaved: usize,
+    /// A failed write of an existing row needs a retry even when no new rows were added.
+    dirty: bool,
     retry_read: bool,
     /// Replays that gave no row, as they were (size, written): decrypting one again only helps once the game rewrites it.
     tried: HashMap<PathBuf, FileStamp>,
@@ -91,6 +93,7 @@ impl Store {
             retry_read: rows.is_err(),
             rows: rows.unwrap_or_default(),
             unsaved: 0,
+            dirty: false,
             tried,
             tried_test,
             log_seen: HashMap::new(),
@@ -444,7 +447,7 @@ impl Store {
                 }
             }
         }
-        if self.unsaved > 0 || reread || filled_any || self.rows.len() < before {
+        if self.dirty || self.unsaved > 0 || reread || filled_any || self.rows.len() < before {
             self.save()?;
         }
         Ok(std::mem::take(&mut self.unsaved))
@@ -478,6 +481,7 @@ impl Store {
     }
 
     fn save(&mut self) -> Result<()> {
+        self.dirty = true;
         self.rows.sort_by(|a, b| a.id.cmp(&b.id));
         let mut text = String::new();
         for row in &self.rows {
@@ -486,6 +490,7 @@ impl Store {
         }
         // a reader never sees half a file: write it whole beside, then swap
         crate::cache::replace(&self.path, text)?;
+        self.dirty = false;
         Ok(())
     }
 }
@@ -716,6 +721,32 @@ mod tests {
         std::fs::write(dir.join("20261212_032000_x.wowsreplay"), "done").unwrap();
         assert_eq!(store.sync_with(dirs, &dir, &read).unwrap(), 1);
         assert_eq!(Store::open(path).rows().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_update_retries_save() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("save");
+        let path = dir.join("recent.jsonl");
+        let id = "20261212_031000";
+        let mut row = digest::row(&arena("15,11,0,1"), &packet(1, 0, vec![player(1, 0, 0, true, 700.)]), id).unwrap();
+        row.log = Default::default();
+        std::fs::write(&path, serde_json::to_vec(&row).unwrap()).unwrap();
+        let mut store = Store::open(path.clone());
+        store.sync(&[], &dir).unwrap();
+        let log = dir.join(format!("{}.jsonl", row.id));
+        std::fs::write(&log, "{\"battle\":{\"win\":{\"margin\":0.67}}}\n").unwrap();
+        let lock = std::fs::File::options().read(true).share_mode(1).open(&path).unwrap();
+        assert!(store.sync(&[], &dir).is_err());
+        drop(lock);
+        assert_eq!(store.rows()[0].log.margin, Some(0.67));
+        for _ in 0..3 {
+            assert_eq!(store.sync(&[], &dir).unwrap(), 0);
+        }
+        let saved = Store::open(path);
+        assert_eq!(saved.rows()[0].log.margin, Some(0.67));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

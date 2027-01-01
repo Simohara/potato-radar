@@ -169,7 +169,8 @@ fn read_cached(path: &Path) -> Arc<Vec<Battle>> {
                 return battles;
             }
         }
-        let battles = Arc::new(read(path));
+        let Ok(bytes) = std::fs::read(path) else { return Arc::new(Vec::new()) };
+        let battles = Arc::new(parse_battles(&bytes));
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), (stamp, Arc::clone(&battles)));
         return battles;
     }
@@ -180,9 +181,12 @@ fn read_cached(path: &Path) -> Arc<Vec<Battle>> {
 /// The battles in `path`, each id once as its last line has it (`Table::redo`); lines that do not parse are skipped,
 /// no file is no battles.
 pub fn read(path: &Path) -> Vec<Battle> {
+    std::fs::read(path).map(|bytes| parse_battles(&bytes)).unwrap_or_default()
+}
+
+fn parse_battles(bytes: &[u8]) -> Vec<Battle> {
     let mut at = HashMap::new();
     let mut out = Vec::new();
-    let bytes = std::fs::read(path).unwrap_or_default();
     for b in bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Battle>(l).ok()).filter(|b| crate::history::is_id(&b.id)) {
         match at.get(&b.id) {
             Some(&i) => out[i] = b,
@@ -506,6 +510,22 @@ mod tests {
             r
         };
         packet(1, winner, vec![row(1, 0, 900, 50_000), row(2, 0, 1200, 80_000), row(3, 0, 900, 1000), row(4, 1, 700, 30_000), row(5, 1, 100, 0)])
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_seen_recovers_after_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("seen-lock-{}", std::process::id()));
+        let a = arena("15,11,0,1");
+        let b = battle(&a, &results(0), "20261212_030000").unwrap();
+        std::fs::write(&path, serde_json::to_vec(&b).unwrap()).unwrap();
+        let lock = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        assert!(read_cached(&path).is_empty());
+        drop(lock);
+        assert_eq!(read(&path).len(), 1);
+        assert_eq!(read_cached(&path).len(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
