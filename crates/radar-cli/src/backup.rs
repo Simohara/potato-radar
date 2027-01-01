@@ -1,5 +1,6 @@
 //! zip merged into the data folder of this running server. What the program can fetch again is not in it.
 use crate::learn::Learner;
+use crate::recovery::{Links, Recovery, FILE as RECOVERY};
 use crate::serve::Recent;
 use anyhow::{bail, Context, Result};
 use radar_core::notes::Notes;
@@ -53,6 +54,7 @@ struct Imported {
     logs: usize,
     rows: usize,
     results: usize,
+    recovered: bool,
     seen: usize,
     notes: usize,
     notes_changed: bool,
@@ -62,7 +64,7 @@ struct Imported {
 
 impl Imported {
     fn other(&self) -> bool {
-        self.results + self.seen + self.personal > 0 || self.notes_changed || self.ui
+        self.results + self.seen + self.personal > 0 || self.notes_changed || self.ui || self.recovered
     }
 
     fn report(&self) -> Value {
@@ -132,7 +134,7 @@ impl Backup {
         if !radar_core::own::absent(zip) && !radar_core::own::file(zip) {
             bail!("这个位置写不了");
         }
-        let mut names: Vec<String> = [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES, recorder::FILE].map(String::from).into();
+        let mut names: Vec<String> = [RECENT, RESULTS, RECOVERY, SEEN, UI, LAYOUT, NOTES, recorder::FILE].map(String::from).into();
         names.extend(export_files(&self.data, "", |n| account(n).is_some()).context("无法列出数据目录，未导出备份")?);
         let mut logs = export_logs(&self.data).context("无法列出对局日志目录，未导出备份")?;
         // Prefer `.pack` over `.jsonl` if both exist transiently during `Settler::pack`.
@@ -274,7 +276,7 @@ impl Backup {
     fn import(&self, zip: &Path, added: &mut Imported) -> Result<()> {
         let mut zip = std::fs::File::open(zip).context("打不开这个文件").and_then(|f| Archive::open(f).context("不是 zip 文件"))?;
         let names = zip.names();
-        let known = |n: &str| [RECENT, RESULTS, SEEN, UI, LAYOUT, NOTES, recorder::FILE].contains(&n) || account(n).is_some() || is_log(n);
+        let known = |n: &str| [RECENT, RESULTS, RECOVERY, SEEN, UI, LAYOUT, NOTES, recorder::FILE].contains(&n) || account(n).is_some() || is_log(n);
         if !names.iter().any(|n| known(n)) {
             // a zip of the game's replays, taken for a backup (seen 2026-12-16)
             if names.iter().any(|n| radar_core::live::replay::is_replay(std::path::Path::new(n))) {
@@ -288,6 +290,14 @@ impl Backup {
 
         let extra = self.stage_other(&names, known, &mut read)?;
         let read = |name: &str| extra.get(name).with_context(|| format!("导入临时文件 {name} 找不到"))?.read();
+
+        // Validate both tables before writing anything, even on a machine without replays.
+        let recovery: Links = if names.iter().any(|n| n == RECOVERY) {
+            Recovery::saved(&self.data).context("本机补发战报读不了")?;
+            serde_json::from_slice(&read(RECOVERY)?).context("备份里的补发战报读不了")?
+        } else {
+            Links::new()
+        };
 
         // logs first: by the time a row or a result is here, so is the log it goes with
         // Notes have their own cross-process lock. Merge first so a locked or unreadable local
@@ -311,6 +321,10 @@ impl Backup {
             added.rows = ids.len();
             battles.extend(ids);
             added.battles = battles.len();
+        }
+        if !recovery.is_empty() {
+            added.recovered = self.recent.recovery.restore(&self.data, recovery, &self.recent, &conflicts)
+                .context("补发战报没存上")?;
         }
         if names.iter().any(|n| n == SEEN) {
             added.seen = self.merge_seen(&read(SEEN)?, &conflicts)?;
@@ -1519,5 +1533,59 @@ mod tests {
         assert!(!radar_core::own::absent(&ui_dangling));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn saved_port_report(dir: &std::path::Path, id: &str, linked: &str) {
+        std::fs::create_dir_all(dir.join("live-log")).unwrap();
+        let line = json!({"battle":{"mode":"pvp","allies":{"players":[{"is_self":true,"account_id":"7"}]}}});
+        std::fs::write(dir.join("live-log").join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+        let report = json!({"arena_id":123,"ship_id":4276041424_u64,"map_id":13,"game_mode":7,"battle_create_time":1796852595_u64,
+            "win":true,"damage":42001,"kills":0,"alive":true,"killer_weapon":1,"achievements":[],
+            "afk":false,"leaver":false,"team_shooter":false,"exp_penalty":0,"credits_penalty":0,"credits_compensation":0});
+        let links = json!({(id):{"account":7,"replay_id":linked,"report":report}});
+        std::fs::write(dir.join("history-recovery.json"), links.to_string()).unwrap();
+    }
+
+    #[test]
+    fn export_restore_keeps_port_report_when_replay_is_gone() {
+        let (src, a) = folder("origin", &[]);
+        let (dst, b) = folder("copy", &[]);
+        let id = "20261210_064245";
+        saved_port_report(&src, id, id);
+        let read = |instance: &Backup, dir: &std::path::Path| {
+            let r = &instance.recent;
+            r.recovery.sync(r, dir, &[], dir, crate::recovery::Scan::Login);
+            let mut items = vec![json!({"id":id,"account":7})];
+            r.recovery.decorate(&mut items, &r.rows());
+            items.remove(0)
+        };
+        let before = read(&a, &src);
+        assert_eq!(before["recovery"]["damage"], 42001);
+        let zip = std::env::temp_dir().join(format!("port-{}.zip", std::process::id()));
+        let exported = run(&a, false, &zip);
+        let imported = run(&b, true, &zip);
+        assert_eq!(exported["battles"], 1, "{exported}");
+        assert_eq!(imported["logs"], 1, "{imported}");
+        let after = read(&b, &dst);
+        assert_eq!(after["recovery"]["damage"], 42001);
+        assert_eq!(after["result"], "win");
+        let again = run(&b, true, &zip);
+        assert_eq!(again["battles"], 0);
+        assert_eq!(again["other"], false);
+        assert_eq!(read(&b, &dst), after);
+
+        // A different local recorder at the same second must not inherit the port report.
+        let log = format!("{LOGS}/{id}.jsonl");
+        let other = r#"{"battle":{"allies":{"players":[{"is_self":true,"account_id":"8"}]}}}"#;
+        let (third, c) = folder("port-other", &[(&log, other)]);
+        let result = run(&c, true, &zip);
+        assert!(result.get("error").is_none(), "{result}");
+        assert!(c.recent.recovery.accounts().is_empty());
+        assert!(!third.join(RECOVERY).exists());
+
+        for dir in [src, dst, third] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        std::fs::remove_file(zip).unwrap();
     }
 }

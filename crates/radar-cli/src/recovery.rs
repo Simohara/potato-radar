@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct Link {
+pub(crate) struct Link {
     account: i64,
     replay_id: String,
     report: Option<reports::Report>,
@@ -20,7 +20,8 @@ struct Link {
     facts: radar_core::recent::Log,
 }
 
-type Links = HashMap<String, Link>;
+pub(crate) type Links = HashMap<String, Link>;
+pub(crate) const FILE: &str = "history-recovery.json";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Scan<'a> {
@@ -57,6 +58,63 @@ impl Recovery {
 
     pub fn aliases(&self) -> HashSet<String> {
         self.links.lock().unwrap().iter().filter(|(id, l)| **id != l.replay_id).map(|(_, l)| l.replay_id.clone()).collect()
+    }
+
+    pub(crate) fn saved(data: &Path) -> anyhow::Result<Links> {
+        let path = data.join(FILE);
+        if own::absent(&path) {
+            return Ok(Links::new());
+        }
+        anyhow::ensure!(own::file(&path), "本机补发战报读不了");
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    }
+
+    /// Publish restored reports under the same lock as the login scan. Only add missing links.
+    pub(crate) fn restore(&self, data: &Path, incoming: Links, recent: &Recent, conflicts: &HashSet<String>) -> anyhow::Result<bool> {
+        if incoming.is_empty() {
+            return Ok(false);
+        }
+        let _writer = self.writer.lock().unwrap();
+        let mut saved = Self::saved(data)?;
+        let logs = data.join("live-log");
+        let by_id: HashMap<_, _> = recent.with_rows(|rows| {
+            rows.iter().filter(|r| !r.owner_inferred)
+                .filter_map(|r| Some((r.id.clone(), r.account?))).collect()
+        });
+        let mut added = Links::new();
+        for (id, mut link) in incoming {
+            if !history::is_id(&id) || !history::is_id(&link.replay_id) || link.account <= 0
+                || saved.contains_key(&id) || conflicts.contains(&id) || conflicts.contains(&link.replay_id)
+                || [&id, &link.replay_id].iter().any(|key| by_id.get(*key).is_some_and(|&account| account != link.account))
+            {
+                continue;
+            }
+            let path = logs.join(format!("{id}.jsonl"));
+            if own::absent(&path) && own::absent(&path.with_extension("pack")) {
+                continue;
+            }
+            let Some(head) = history::try_read_head(&logs, &id)? else { continue };
+            if history::battle_owner(&head["battle"]).0.is_some_and(|owner| owner != link.account) {
+                continue;
+            }
+            if by_id.contains_key(&link.replay_id) {
+                link.report = None;
+            }
+            if link.report.is_some() {
+                link.facts = log::facts(&path, link.account);
+            } else if id == link.replay_id {
+                continue;
+            }
+            added.insert(id, link);
+        }
+        if added.is_empty() {
+            return Ok(false);
+        }
+        saved.extend(added.clone());
+        cache::replace(&data.join(FILE), serde_json::to_vec(&saved)?)?;
+        self.links.lock().unwrap().extend(added);
+        self.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(true)
     }
 
     pub fn decorate(&self, items: &mut Vec<Value>, rows: &[Row]) {
@@ -132,8 +190,8 @@ impl Recovery {
             _ => floor.as_deref(),
         };
         let logs = data.join("live-log");
-        let saved = data.join("history-recovery.json");
-        let old: Option<Links> = if own::absent(&saved) { Some(Links::new()) } else { std::fs::read(&saved).ok().and_then(|b| serde_json::from_slice(&b).ok()) };
+        let saved = data.join(FILE);
+        let old = Self::saved(data).ok();
         let mut links = old.clone().unwrap_or_else(|| self.links.lock().unwrap().clone());
         let rows = recent.rows();
         let by_id: HashMap<_, _> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
