@@ -454,19 +454,27 @@ pub(super) fn replay(port: u16, replay: &str) -> News {
     News::Replay(played.map(|p| (p, note)).ok_or_else(|| "没打开：这局的记录读不懂".into()))
 }
 
+/// One click can ask for either or both pieces. The lineup generation stays local.
+pub(super) struct SevenQuery {
+    pub generation: u64,
+    pub id: String,
+    pub ship_id: Option<String>,
+    pub yuyuko: bool,
+}
+
 /// 近7天 and on-demand per-ship division modes of one account, asked for when his row is opened (POST /recent7).
-pub(super) fn seven(port: u16, generation: u64, id: String, ship_id: Option<String>, region: Option<String>, yuyuko: bool) -> News {
+pub(super) fn seven(port: u16, query: SevenQuery, region: Option<String>) -> News {
     // Yuyuko takes up to a minute at times, and the server tries again after a failure
     let payload = serde_json::json!({
-        "id": id,
-        "ship_id": ship_id,
+        "id": query.id,
+        "ship_id": query.ship_id,
         "region": region,
-        "yuyuko": yuyuko,
+        "yuyuko": query.yuyuko,
     })
     .to_string();
     let answer = exchange(port, "POST /recent7", "", &payload, Duration::from_secs(120));
     let answer: Option<serde_json::Value> = answer.filter(|(head, _)| head.starts_with("HTTP/1.1 200")).and_then(|(_, body)| serde_json::from_str(&body).ok());
-    let recent = if yuyuko {
+    let recent = if query.yuyuko {
         answer
             .as_ref()
             .filter(|v| v.get("error").is_none())
@@ -475,7 +483,7 @@ pub(super) fn seven(port: u16, generation: u64, id: String, ship_id: Option<Stri
         None
     };
     let modes = answer.as_ref().and_then(|v| serde_json::from_value(v["ship_modes"].clone()).ok());
-    News::Seven(generation, id, recent, ship_id, modes)
+    News::Seven(query, recent, modes)
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +594,9 @@ pub(super) fn backup_note(import: bool, answer: Option<serde_json::Value>) -> St
     let did = if import { "导入" } else { "导出" };
     let Some(v) = answer else { return format!("没{did}成：后台没有回应") };
     if let Some(why) = v["error"].as_str() {
+        if import && v["partial"] == true {
+            return why.to_owned();
+        }
         return format!("没{did}成：{why}");
     }
     let battles = v["battles"].as_u64().unwrap_or(0);
@@ -701,7 +712,7 @@ pub(super) enum News {
     /// The folder picked in 游戏目录.
     GameDir(std::path::PathBuf),
     /// 近7天 and per-ship division modes of an account.
-    Seven(u64, String, Option<Option<crate::battle::Recent>>, Option<String>, Option<crate::battle::ShipModes>),
+    Seven(SevenQuery, Option<Option<crate::battle::Recent>>, Option<crate::battle::ShipModes>),
     /// 小本本's box was left with this typed: by account and name, and what it was for.
     Noted(String, String, Typed, String),
     /// Change `seq` of 小本本 is in `notes.json`, which now has `notes`; or it is not (no lock, unreadable, not

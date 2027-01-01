@@ -282,7 +282,10 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
         }
         .boxed()
     };
-    let ships_job = |i: usize, id: String| async move { Step::Ships(i, ship_stats(wg, region, &id, plan.players[i].evidence.ship_id).await) }.boxed();
+    let ships_job = |i: usize, id: String, zero_battles: bool| async move {
+        let replacing = plan.bases.get(i).is_some_and(Option::is_some);
+        Step::Ships(i, ship_stats(wg, region, &id, plan.players[i].evidence.ship_id, zero_battles, replacing).await)
+    }.boxed();
     let report_stats = |p: &RawPlayer| {
         let mut fresh = p.clone();
         fresh.evidence.received_at = evidence::now();
@@ -344,7 +347,7 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                     }
                     // a refetched player: account/info answered last time, only ships/stats did not
                     (_, Some(id)) if p.overall.battles > 0 => {
-                        work.push(ships_job(i, id));
+                        work.push(ships_job(i, id, false));
                         None
                     }
                     _ => {
@@ -402,7 +405,10 @@ async fn fetch_progressive_inner(clients: &Clients, region: Region, plan: &Plan,
                     }
                     if accepted && players[i].status == Status::Ready {
                         // the row is complete only with its per-ship stats (PR, average tier and the ship score need them)
-                        work.push(ships_job(i, id));
+                        // A missing or invalid total can also parse to zero. Require WG's explicit count.
+                        let pvp = &account["statistics"]["pvp"];
+                        let zero_battles = pvp["battles"].as_u64() == Some(0) && evidence::five(pvp);
+                        work.push(ships_job(i, id, zero_battles));
                         continue;
                     }
                     players[i].evidence.received_at = evidence::now();
@@ -471,6 +477,107 @@ mod tests {
     use super::*;
     use crate::api::{ApiConfig, Http};
     use crate::fetch::tests::{clients, paused, quick_http};
+
+    #[test]
+    fn wg_null_ship_list_is_empty_only_for_a_confirmed_zero_battle_account() {
+        use serde_json::json;
+        let run = |pvp: Value, ships: Value| {
+            let mut http = quick_http();
+            http.answer = Some(Arc::new(move |url: &str| {
+                let data = if url.contains("account/info") {
+                    json!({"1":{"statistics":{"pvp":pvp}}})
+                } else if url.contains("ships/stats") {
+                    ships.clone()
+                } else {
+                    return (Duration::ZERO, None); // vortex down
+                };
+                (Duration::ZERO, Some(json!({"status":"ok","data":data})))
+            }));
+            let opts = Options::default();
+            let mut plan = crate::cache::PlayerCache::load(None).plan(Region::Asia, &["Synthetic".to_string()], opts, crate::cache::KEEP_SECS);
+            plan.players[0].account_id = Some("1".into());
+            let mut row = plan.players[0].clone();
+            paused().block_on(fetch_progressive(&clients(http), Region::Asia, &plan, opts, |_, update| row.apply(update)));
+            row
+        };
+        let row = run(json!({"battles":0}), json!({"1":null}));
+        assert_eq!(row.status, Status::Ready);
+        assert_eq!(row.overall.battles, 0);
+        assert!(row.ships.is_empty() && row.pending.is_empty() && row.error.is_none() && !row.transient);
+
+        for (pvp, ships) in [
+            (json!({"battles":12}), json!({"1":null})),
+            (json!({}), json!({"1":null})),
+            (json!({"battles":0,"wins":1}), json!({"1":null})),
+            (json!({"battles":0}), json!({"2":null})),
+            (json!({"battles":0}), json!({"1":{}})),
+        ] {
+            let row = run(pvp, ships);
+            assert_eq!(row.status, Status::Unavailable);
+            assert!(row.transient && row.error.is_some());
+        }
+    }
+
+    #[test]
+    fn a_wg_refresh_needs_the_accounts_ship_list_before_replacing_cached_stats() {
+        use crate::cache::{PlayerCache, KEEP_SECS};
+        use serde_json::json;
+        let run = |case: &'static str| {
+            let path = std::env::temp_dir().join(format!("radar-wg-ships-{case}-{}.json", std::process::id()));
+            let (region, names, opts) = (Region::Asia, ["Synthetic".to_string()], Options::default());
+            let mut cache = PlayerCache::load(Some(path.clone()));
+            let seed = cache.plan(region, &names, opts, KEEP_SECS);
+            let mut known = RawPlayer::new(&names[0]);
+            known.account_id = Some("1".into());
+            known.status = Status::Ready;
+            known.overall = Combat { battles: 12, wins: 6, damage: 600_000, frags: 12, survived: 5 };
+            known.ships.insert("99".into(), known.overall);
+            cache.store(region, &seed, &[known], opts, true);
+            cache.merge_save().unwrap();
+            let current = cache.plan(region, &names, opts, KEEP_SECS);
+            let refresh = current.refresh(opts).unwrap();
+            let mut rows = current.players;
+            let mut http = quick_http();
+            http.answer = Some(Arc::new(move |url: &str| {
+                let pvp = json!({"battles":13,"wins":7,"damage_dealt":650000,"frags":13,"survived_battles":6});
+                let data = if url.contains("account/info") {
+                    if case == "hidden" { json!({"1":{"hidden_profile":true}}) } else { json!({"1":{"statistics":{"pvp":pvp}}}) }
+                } else if url.contains("ships/stats") {
+                    match case {
+                        "ok" => json!({"1":[{"ship_id":99,"pvp":pvp}]}),
+                        "empty" => json!({"1":[]}),
+                        "missing" => json!({"2":[]}),
+                        "null" => json!({"1":null}),
+                        "object" => json!({"1":{}}),
+                        "partial" => json!({"1":[{"ship_id":98,"pvp":pvp},{"ship_id":99,"pvp":{"battles":13}}]}),
+                        "hidden" => panic!("a hidden account needs no ship request"),
+                        _ => return (Duration::ZERO, None),
+                    }
+                } else {
+                    return (Duration::ZERO, None);
+                };
+                (Duration::ZERO, Some(json!({"status":"ok","data":data})))
+            }));
+            let mut taken = false;
+            paused().block_on(fetch_progressive(&clients(http), region, &refresh, opts, |i, update| {
+                if matches!(&update, Update::Stats(_)) && rows[i].refresh(update) {
+                    taken = true;
+                    cache.refreshed(region, &rows[i], opts, true);
+                }
+            }));
+            cache.merge_save().unwrap();
+            let later = PlayerCache::load(Some(path.clone())).plan(region, &names, opts, KEEP_SECS);
+            std::fs::remove_file(path).unwrap();
+            let player = &later.players[0];
+            (taken, player.status, player.overall.battles, player.ships.get("99").map(|s| s.battles))
+        };
+        assert_eq!(run("ok"), (true, Status::Ready, 13, Some(13)));
+        assert_eq!(run("empty"), (true, Status::Ready, 13, None));
+        assert_eq!(run("hidden"), (true, Status::Hidden, 0, None));
+        for case in ["offline", "missing", "null", "object", "partial"] {
+            assert_eq!(run(case), (false, Status::Ready, 12, Some(12)), "{case}");
+        }
+    }
 
     #[test]
     fn malformed_vortex_account_returns_an_error() {

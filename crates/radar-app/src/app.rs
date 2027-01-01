@@ -1310,6 +1310,60 @@ impl Radar {
         }
     }
 
+    /// The catalogue can re-sort a team while a row is expanded. Rebind it before installing
+    /// the new rows. Until the account arrives, only a unique name and ship can identify it.
+    fn update_roster(&mut self, next: Battle) {
+        let mut ask = false;
+        if self.opened.is_none() && (self.view.tab == Tab::Roster || self.view.open.is_some()) {
+            let old = self.live.battle.as_ref();
+            let same = |a: &crate::battle::Player, b: &crate::battle::Player| {
+                a.ship.lesta == b.ship.lesta && a.is_self == b.is_self
+                    && (a.ship.id.is_empty() || a.ship.id == b.ship.id)
+                    && match &a.account_id {
+                        Some(id) => b.account_id.as_ref() == Some(id),
+                        None => !a.name.is_empty() && a.name == b.name,
+                    }
+            };
+            let was = self.view.open;
+            self.view.open = was.and_then(|(enemy, row)| {
+                let old = old.filter(|b| b.date_time == next.date_time)?;
+                let before = if enemy { &old.enemies } else { &old.allies };
+                let after = if enemy { &next.enemies } else { &next.allies };
+                let p = before.players.get(row)?;
+                if before.players.iter().filter(|q| same(p, q)).count() != 1 {
+                    return None;
+                }
+                let mut matches = after.players.iter().enumerate().filter(|(_, q)| same(p, q));
+                let (i, q) = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                // Ask on the transition only. Ordinary updates must not keep retrying a failed query.
+                ask = q.account_id.is_some() && q.status != "hidden"
+                    && (p.account_id.is_none() || p.status == "hidden" || (p.ship.id.is_empty() && !q.ship.id.is_empty()));
+                Some((enemy, i))
+            });
+            if self.view.open.is_none() {
+                self.view.note_all = false;
+            }
+            let moved = old.is_none_or(|old| {
+                [(&old.allies, &next.allies), (&old.enemies, &next.enemies)].iter().any(|(a, b)| {
+                    a.players.len() != b.players.len() || a.players.iter().zip(&b.players).any(|(p, q)| !same(p, q))
+                })
+            });
+            if moved || was != self.view.open {
+                // A hit or a press from the previous layout must not operate on its replacement.
+                self.hits.borrow_mut().clear();
+                self.pressed = None;
+            }
+        }
+        self.live.battle = Some(next);
+        self.sevens_in();
+        if ask && let Some((enemy, row)) = self.view.open {
+            self.ask_seven(enemy, row);
+        }
+    }
+
     /// On-demand per-ship division modes of the opened player of the battle on show, and his 近7天 in the live one alone
     fn ask_seven(&mut self, enemy: bool, row: usize) {
         let Some(b) = self.model().battle.as_ref() else { return };
@@ -1328,8 +1382,8 @@ impl Radar {
         if !want_seven && !want_modes {
             return;
         }
-        let generation = self.lineup_generation;
-        self.fetch(move |port| Some(seven(port, generation, id, ship_id, region, want_seven)));
+        let query = SevenQuery { generation: self.lineup_generation, id, ship_id: ship_id.filter(|_| want_modes), yuyuko: want_seven };
+        self.fetch(move |port| Some(seven(port, query, region)));
     }
 
     /// Puts the 近7天 answers into the live rows, and the per-ship mode ones into those and the opened battle's.
@@ -4131,6 +4185,10 @@ impl App for Radar {
                     self.review_live(true);
                     if self.opened.is_none() {
                         // the battle is what the page is for: a letter or release log left open does not stand over it
+                        if self.view.tab == Tab::Roster {
+                            self.hits.borrow_mut().clear();
+                            self.pressed = None;
+                        }
                         (self.view.open, self.view.foot) = (None, None);
                         self.quick = None;
                     }
@@ -4139,8 +4197,7 @@ impl App for Radar {
                     if starts != self.live_starts() {
                         continue;
                     }
-                    self.live.battle = Some(b);
-                    self.sevens_in();
+                    self.update_roster(b);
                 }
                 News::Joint(starts, j) => {
                     if starts != self.live_starts() {
@@ -4152,16 +4209,17 @@ impl App for Radar {
                         self.note_alert();
                     }
                 }
-                News::Seven(generation, id, recent, ship_id, modes) => {
-                    if generation != self.lineup_generation { continue; }
-                    self.asking.remove(&id);
-                    if let Some(sid) = &ship_id {
-                        self.asking_modes.remove(&(id.clone(), sid.clone()));
-                        if let Some(m) = modes {
-                            self.ship_modes.insert((id.clone(), sid.clone()), m);
-                        }
+                News::Seven(SevenQuery { generation, id, ship_id, yuyuko }, recent, modes) => {
+                    if generation != self.lineup_generation {
+                        continue;
                     }
-                    if let Some(recent) = recent {
+                    if let Some(sid) = ship_id
+                        && self.asking_modes.remove(&(id.clone(), sid.clone()))
+                        && let Some(m) = modes
+                    {
+                        self.ship_modes.insert((id.clone(), sid), m);
+                    }
+                    if yuyuko && self.asking.remove(&id) && let Some(recent) = recent {
                         self.sevens.insert(id, recent);
                     }
                     self.sevens_in();

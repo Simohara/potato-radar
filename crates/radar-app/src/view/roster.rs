@@ -2297,7 +2297,9 @@ fn sticker(pen: &mut Pen, n: &Note, tag: Option<&str>, slot: Rect, enemy: bool) 
         text += &format!("+{}", n.tags.len() - 1);
     }
     let ink = (10.0, 700, WHITE);
-    let (w, h) = (pen.wide(&text, ink) + 8.0, 14.0);
+    // The tooltip below still shows the full names of imported groups.
+    let (text, tw) = notebook::fit_tag(pen, text, 100.0, ink);
+    let (w, h) = (tw + 8.0, 14.0);
     let r = Rect::new(if enemy { slot.right() + 3.0 - w } else { slot.x - 3.0 }, slot.y - 11.0, w, h);
     pen.fill(r.x, r.y, r.w, r.h, 3.0, NOTE);
     pen.put(&text, r.x + w / 2.0, r.y + base(h, 10.0), Align::Center, ink);

@@ -132,6 +132,8 @@ pub struct ImportLast {
     pub left: u32,
     /// It never ran: the server could not write its start to the data folder.
     pub refused: bool,
+    /// The server retained the import start after an interruption.
+    pub interrupted: bool,
 }
 
 #[derive(Deserialize, Clone, Copy, Default, Debug)]

@@ -134,6 +134,14 @@ fn bundled_lesta() -> &'static HashMap<String, CatalogShip> {
     BUNDLED.get_or_init(|| serde_json::from_str::<CatalogFile>(include_str!("../resources/ships-lesta.json")).expect("bundled ships-lesta.json").ships)
 }
 
+/// The same id can refer to different ships in the two clients. Ignore translated or
+/// differently romanised names; only a known conflict disqualifies a shared WG benchmark.
+pub(crate) fn lesta_ship_conflicts_with_wg(id: &str) -> bool {
+    bundled_lesta().get(id).zip(bundled_wg().get(id)).is_some_and(|(ru, wg)| {
+        ru.tier != wg.tier || ru.kind != wg.kind || ru.nation != wg.nation
+    })
+}
+
 type FileStamp = Option<(u64, Option<SystemTime>)>;
 type BaseKey = (Option<PathBuf>, bool, bool);
 struct CachedBase {

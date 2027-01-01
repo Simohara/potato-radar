@@ -112,6 +112,12 @@ impl Backup {
         let done = if import { self.import(zip, &mut added).map(|()| added.report()) } else { self.export(zip, at) };
         done.unwrap_or_else(|e| {
             eprintln!("{}没成 {}: {e:#}", if import { "导入" } else { "导出" }, zip.display());
+            if added.battles != 0 || added.other() {
+                let mut report = added.report();
+                report["partial"] = json!(true);
+                report["error"] = json!(format!("已导入部分记录，可重新导入补齐（{e}）"));
+                return report;
+            }
             json!({ "error": e.to_string() }) // the outermost reason, which is worded for the user
         })
         .to_string()
@@ -1094,6 +1100,118 @@ mod tests {
             assert!(data.join(format!("live-log/{id}.jsonl")).exists() && !data.join(format!("live-log/{id}.pack")).exists());
             std::fs::remove_dir_all(data).unwrap();
         }
+    }
+
+    #[test]
+    fn a_bad_required_entry_does_not_leave_earlier_logs_or_temp_files() {
+        let first = "live-log/20261222_100000.jsonl";
+        let (data, backup) = folder("late-crc", &[]);
+        let zip = data.join("bad.zip");
+        for bad in ["live-log/20261222_110000.jsonl", SEEN, NOTES, recorder::FILE, "personal-2900000001.json", LAYOUT] {
+            let mut out = Writer::new(Vec::new(), AT);
+            out.add(first, b"first").unwrap();
+            out.add(bad, b"second").unwrap();
+            out.add(RECENT, rows(&["20261222_100000"], 100.).as_bytes()).unwrap();
+            let mut bytes = out.finish().unwrap();
+            let pos = bytes.windows(6).position(|w| w == b"second").unwrap();
+            bytes[pos] ^= 1;
+            let mut check = Archive::open(std::io::Cursor::new(&bytes)).unwrap();
+            assert_eq!(check.read(first).unwrap(), b"first");
+            assert!(check.read(bad).unwrap_err().to_string().contains("CRC"));
+            std::fs::write(&zip, &bytes).unwrap();
+            let said = run(&backup, true, &zip);
+            assert!(said["error"].as_str().unwrap().contains(bad), "{said}");
+            assert!(said.get("partial").is_none());
+            assert!(backup.recent.rows().is_empty());
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1, "{bad} should leave only the zip");
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_notebook_stops_before_importing_any_battles() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let log = "live-log/20261221_120000.jsonl";
+        let (from, donor) = folder("locked-note-source", &[
+            (RECENT, &rows(&["20261221_120000"], 23456.)),
+            (log, "{}\n"),
+            (RESULTS, r#"{"20261221_120000":{"result":"win","duration":600}}"#),
+            (NOTES, r#"{"people":{"123":{"name":"Synthetic","tags":["Team"]}}}"#),
+        ]);
+        let zip = from.join("ordinary.zip");
+        assert!(run(&donor, false, &zip)["error"].is_null());
+        let (data, backup) = folder("locked-note", &[(NOTES, "{}")]);
+        let lock = std::fs::File::options().read(true).share_mode(0).open(data.join(NOTES)).unwrap();
+        let said = run(&backup, true, &zip);
+        drop(lock);
+        assert_eq!(said["error"], "本机的玩家备注读不了");
+        assert!(said.get("partial").is_none());
+        assert!(backup.recent.rows().is_empty());
+        assert!([log, RECENT, RESULTS].iter().all(|file| !data.join(file).exists()));
+        assert!(std::fs::read_dir(&data).unwrap().flatten().all(|e| matches!(e.file_name().to_str(), Some(NOTES | "notes.lock"))));
+        let retry = run(&backup, true, &zip);
+        for key in ["battles", "logs", "rows", "results", "notes"] {
+            assert_eq!(retry[key], 1, "{retry}");
+        }
+        std::fs::remove_dir_all(from).unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_io_error_during_publication_reports_only_completed_writes_and_can_be_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+        let (data, backup) = folder("locked-swap", &[(RECENT, &rows(&["20261221_120000"], 100.))]);
+        let zip = data.join("late.zip");
+        let log = "live-log/20261221_130000.jsonl";
+        let mut out = Writer::new(Vec::new(), AT);
+        out.add(log, b"{}\n").unwrap();
+        out.add(RESULTS, br#"{"20261221_130000":{"result":"win","duration":600}}"#).unwrap();
+        out.add(RECENT, rows(&["20261221_130000"], 300.).as_bytes()).unwrap();
+        std::fs::write(&zip, out.finish().unwrap()).unwrap();
+        // Permit reads and writes but not the final rename over recent.jsonl.
+        let before = backup.recent.rows();
+        let path = data.join(RECENT);
+        let lock_for_rename = || std::fs::File::options().read(true).share_mode(3).open(&path).unwrap();
+        let lock = lock_for_rename();
+        let said = run(&backup, true, &zip);
+        drop(lock);
+        assert!(said["error"].is_string() && said.get("partial").is_none(), "{said}");
+        assert!(!data.join(log).exists() && !data.join(RESULTS).exists());
+        assert_eq!(backup.recent.rows(), before);
+        assert_eq!(radar_core::recent::store::Store::open(path.clone()).rows(), before);
+
+        // Now take the same lock only after the first log has been published. /history's results
+        // lock holds the import between that write and the swap of recent.jsonl.
+        let said = std::thread::scope(|s| {
+            let held = backup.results.lock().unwrap();
+            let import = s.spawn(|| run(&backup, true, &zip));
+            let until = Instant::now() + Duration::from_secs(10);
+            while !data.join(log).exists() {
+                assert!(Instant::now() < until && !import.is_finished());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _lock = lock_for_rename();
+            drop(held);
+            import.join().unwrap()
+        });
+        assert_eq!(said["partial"], true, "{said}");
+        assert!(said["error"].as_str().unwrap().contains("已导入部分"));
+        assert_eq!((said["logs"].as_u64(), said["rows"].as_u64()), (Some(1), Some(0)));
+        assert_eq!(said["battles"], 1);
+        assert_eq!(said["results"], 1);
+        assert_eq!(std::fs::read(data.join(log)).unwrap(), b"{}\n");
+        assert_eq!(backup.recent.rows(), before);
+        assert_eq!(radar_core::recent::store::Store::open(path.clone()).rows(), before);
+        let retry = run(&backup, true, &zip);
+        assert_eq!(retry["logs"], 0, "{retry}");
+        assert_eq!(retry["rows"], 1, "{retry}");
+        assert_eq!(backup.recent.rows().len(), 2);
+        assert_eq!(radar_core::recent::store::Store::open(path).rows(), backup.recent.rows());
+        assert_eq!(run(&backup, true, &zip)["battles"], 0);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

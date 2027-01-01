@@ -1911,6 +1911,10 @@ pub fn urgent_players(region: Region, players: &[RawPlayer]) -> Vec<(usize, Urge
             if id.is_none() && (region == Region::Cn || crate::arena::is_streamer_alias(&p.name) || !searchable(&p.name)) {
                 return None;
             }
+            // Seats waiting for their roster id stay Unavailable. NotFound follows a real lookup.
+            if p.status == Status::Unavailable && !crate::fetch::lookup_possible(p, players) {
+                return None;
+            }
             let name = id.is_none().then(|| trimmed.to_string());
             // a row still being looked up is late, not failed
             let reason = if p.waits("stats") { "timeout".into() } else { p.failure_reason() };

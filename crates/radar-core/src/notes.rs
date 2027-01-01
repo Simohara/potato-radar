@@ -306,7 +306,9 @@ impl Notes {
         let mut changed: HashSet<&str> = HashSet::new();
         let mut touched = false;
         for g in groups {
-            let tag = clean(&g.tag, TAG_MAX);
+            // TAG_MAX limits typing a new tag. Imported names and existing targets need their full key:
+            // dropping "Division-A" must never remove "Division-B" or an older "Division" tag.
+            let tag = single_line(&g.tag);
             if tag.is_empty() {
                 continue;
             }
@@ -459,9 +461,13 @@ pub fn read_aperadar_watchlist(path: &Path, positive: &str, negative: &str, chea
     parse_aperadar_watchlist(&bytes, positive, negative, cheater)
 }
 
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// One line, trimmed, at most `max` characters.
 fn clean(text: &str, max: usize) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+    single_line(text).chars().take(max).collect()
 }
 
 #[cfg(test)]
@@ -625,6 +631,41 @@ mod tests {
         let once = mine.clone();
         assert_eq!(mine.merge(theirs), 0);
         assert_eq!(mine, once);
+    }
+
+    #[test]
+    fn imported_group_names_that_share_a_prefix_stay_separate() {
+        let group = |key: &str, id| crate::contacts::Read { key: format!("group_{key}"), people: vec![(id, format!("P{id}"))] };
+        for (first, second, expected) in [
+            ("Division-A", "Division-B", "Division-A"),
+            ("IDS_CHAT_GROUP_IGNOR_LIST", "Blacklis", "Blacklist"),
+            ("一二三四五六七八甲", "一二三四五六七八乙", "一二三四五六七八甲"),
+        ] {
+            let contacts = crate::contacts::Contacts { groups: vec![group(first, 1), group(second, 2)], ..Default::default() };
+            let groups = contacts.groups("Friends", "Blacklist");
+            let mut notes = Notes::default();
+            // An older import may already have saved the shorter name.
+            assert_eq!(notes.import(&groups[1..], 1), 1);
+            assert_eq!(notes.import(&groups[..1], 2), 1);
+            let mut restored = Notes::parse(&serde_json::to_vec(&notes).unwrap()).unwrap();
+            assert_eq!(restored.import(&groups, 3), 0);
+            assert_eq!(restored.get("1").unwrap().tags, [expected]);
+            assert_eq!(restored.drop_tag(expected), (1, 1));
+            assert_eq!(restored.get("2").unwrap().tags, [second]);
+        }
+    }
+
+    #[test]
+    fn watchlist_groups_can_share_an_existing_target() {
+        let data = br#"{"EU":{"1":{"status":"Positive"},"2":{"status":"Negative"}}}"#;
+        let groups = parse_aperadar_watchlist(data, "Division-A", "Division-A", "").unwrap();
+        let mut notes = Notes::default();
+        notes.new_tag("Division-A");
+        assert_eq!(notes.custom, ["Division"]);
+        assert_eq!(notes.import(&groups, 1), 2);
+        assert_eq!(notes.custom, ["Division", "Division-A"]);
+        assert_eq!(notes.drop_tag("Division-A"), (2, 2));
+        assert_eq!(notes.custom, ["Division"]);
     }
 
     #[test]

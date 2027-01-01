@@ -1121,30 +1121,29 @@ impl Recent {
 
     /// Takes the finished replays without a row into `store` (this one's, locked), then into the copy.
     fn sync(&self, store: &mut Store, replays: &[PathBuf], logs: &Path) {
-        self.sync_since(store, replays, logs, None);
+        if let Err(e) = self.sync_since(store, replays, logs, None) {
+            eprintln!("近期战绩同步失败: {e:#}");
+        }
     }
 
-    fn sync_since(&self, store: &mut Store, replays: &[PathBuf], logs: &Path, since: Option<&str>) {
-        match store.sync_since(replays, logs, since) {
-            Ok(_) => {
-                let mut rows = self.rows.lock().unwrap();
-                // not only new rows: old ones read once more (开局预判) change in place
-                if *rows != store.rows() {
-                    *rows = store.rows().to_vec();
-                }
-            }
-            Err(e) => eprintln!("近期战绩保存失败: {e:#}"),
+    fn sync_since(&self, store: &mut Store, replays: &[PathBuf], logs: &Path, since: Option<&str>) -> Result<()> {
+        store.sync_since(replays, logs, since)?;
+        let mut rows = self.rows.lock().unwrap();
+        // not only new rows: old ones read once more (开局预判) change in place
+        if *rows != store.rows() {
+            *rows = store.rows().to_vec();
         }
+        Ok(())
     }
 
     /// `sync` now, after the one that may be running: the replay import needs every row before it looks for battles.
     pub(crate) fn sync_now(&self, replays: &[PathBuf], logs: &Path) {
-        self.sync_now_since(replays, logs, None);
+        self.sync(&mut self.store.lock().unwrap(), replays, logs);
     }
 
-    /// `sync_now` bounded to replays at or after `since` (when `Some`).
-    pub(crate) fn sync_now_since(&self, replays: &[PathBuf], logs: &Path, since: Option<&str>) {
-        self.sync_since(&mut self.store.lock().unwrap(), replays, logs, since);
+    /// An import must distinguish a failed sync from a complete, empty set of rows.
+    pub(crate) fn sync_now_since(&self, replays: &[PathBuf], logs: &Path, since: Option<&str>) -> Result<()> {
+        self.sync_since(&mut self.store.lock().unwrap(), replays, logs, since)
     }
 
     pub(crate) fn read_floor(&self, data: &Path) -> Option<String> {

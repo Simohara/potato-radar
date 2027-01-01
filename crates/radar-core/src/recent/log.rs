@@ -57,9 +57,14 @@ pub fn room_from_battle(battle: &Value, account: i64) -> Option<TierRoom> {
 /// What the log at `path` says about the battle of the player `account`. Lines that cannot be read are skipped; no file,
 /// or a first line that cannot be read, gives an empty `Log`.
 pub fn facts(path: &Path, account: i64) -> Log {
-    let Some(text) = crate::history::read_file(path) else { return Log::default() };
+    try_facts(path, account).unwrap_or_default()
+}
+
+/// A sync may cache an empty log, but not a failed read.
+pub(super) fn try_facts(path: &Path, account: i64) -> std::io::Result<Log> {
+    let Some(text) = crate::history::read_file(path)? else { return Ok(Log::default()) };
     let mut lines = text.split(|b| *b == b'\n');
-    let Some(first) = lines.next().and_then(|l| serde_json::from_slice::<Value>(l).ok()) else { return Log::default() };
+    let Some(first) = lines.next().and_then(|l| serde_json::from_slice::<Value>(l).ok()) else { return Ok(Log::default()) };
     let battle = Some(&first["battle"]).filter(|b| truthy(b)).unwrap_or(&first);
     let mut out = Log { margin: battle["win"]["margin"].as_f64(), ..Log::default() };
     let clan = battle["mode"] == "clan";
@@ -106,7 +111,7 @@ pub fn facts(path: &Path, account: i64) -> Log {
     let p5_idx = ps.iter().position(|(sec, _)| *sec >= 300.0);
     out.late = ps.get(p5_idx.map_or(late_idx, |i| late_idx.max(i))).map(|(_, p)| *p);
     out.p5 = m5.or_else(|| p5_idx.map(|i| ps[i].1));
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

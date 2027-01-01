@@ -374,6 +374,11 @@ fn has_positive_account_id(p: &RawPlayer) -> bool {
     p.account_id.as_deref().and_then(|s| s.trim().parse::<u64>().ok()).is_some_and(|id| id > 0)
 }
 
+/// Retrying by nickname must not put the home-realm account back in an unresolved seat.
+pub fn lookup_possible(p: &RawPlayer, players: &[RawPlayer]) -> bool {
+    p.account_id.is_some() || players.iter().filter(|other| other.name == p.name && other.status != Status::Bot).nth(1).is_none()
+}
+
 impl Plan {
     /// Account ids from the replay's roster (`live::replay::accounts`), applied per seat against `arena.vehicles`:
     /// - Own seat (`relation == 0`) is never marked as a bot on a same-named bot's id <= 0.
@@ -391,7 +396,19 @@ impl Plan {
             .zip(&arena.vehicles)
             .enumerate()
         {
-            let Some(entry) = ids.get(&v.name) else { continue };
+            let key = crate::live::replay::roster_key(&arena.vehicles, v, ids);
+            let Some(entry) = ids.get(key.as_ref()) else {
+                if matches!(key, std::borrow::Cow::Owned(_)) {
+                    *p = RawPlayer::new(&v.name);
+                    if let Some(base) = self.bases.get_mut(i) {
+                        *base = None;
+                    }
+                    *need_stats = false;
+                    *need_extras = false;
+                    self.roster_human[i] = false;
+                }
+                continue;
+            };
             let mut set_human = |p: &mut RawPlayer, need_stats: &mut bool, need_extras: &mut bool, id: i64, clan: Option<PlayerClan>| {
                 let id = id.to_string();
                 // Cached under an anonymized/reused nickname (e.g. Player_002 from StreamerMode): another account's
@@ -464,7 +481,7 @@ impl Plan {
     /// Asks again for every player this plan took from the cache; None when there is none. Their rows stay as they are
     /// meanwhile, so nothing is marked pending here, and `RawPlayer::refresh` takes the answers.
     pub fn refresh(&self, opts: Options) -> Option<Plan> {
-        let need_stats: Vec<bool> = self.players.iter().zip(&self.need_stats).map(|(p, fetched)| !fetched && p.status != Status::Bot).collect();
+        let need_stats: Vec<bool> = self.players.iter().zip(&self.need_stats).map(|(p, fetched)| !fetched && p.status != Status::Bot && lookup_possible(p, &self.players)).collect();
         let need_extras = need_stats.iter().zip(&self.need_extras).map(|(need, asked)| *need && opts.yuyuko && !asked).collect();
         // Only the account id is carried over: with the cached numbers in it, the public-API fallback would take them
         // for half an answer of its own and fetch just the other half. Keep `Status::Bot` for key/roster bots too.
@@ -503,15 +520,23 @@ pub struct Refetch {
 impl Refetch {
     /// New CN ids get one immediate attempt without spending a timed retry or repeating other failed lookups.
     pub fn recovered(players: &[RawPlayer], opts: Options, ids: &HashMap<String, crate::live::replay::RosterAccount>, manual: bool) -> Option<Plan> {
-        let id = |p: &RawPlayer| ids.get(&p.name)?.human.filter(|&n| n > 0);
-        let mut plan = Self::plan(players, opts, |p| (manual || p.account_id.is_none()) && id(p).is_some())?;
-        for (p, need) in plan.players.iter_mut().zip(&plan.need_stats) {
+        Self::recovered_by_seat(players, opts, manual, |_, p| ids.get(&p.name))
+    }
+
+    /// A late roster can supply the missing account for just one of two namesakes.
+    pub fn recovered_by_seat<'a>(
+        players: &[RawPlayer], opts: Options, manual: bool,
+        seat: impl Fn(usize, &RawPlayer) -> Option<&'a crate::live::replay::RosterAccount>,
+    ) -> Option<Plan> {
+        let mut plan = Self::plan(players, opts, |i, p| {
+            (manual || p.account_id.is_none()) && seat(i, p).and_then(|entry| entry.human).is_some_and(|n| n > 0)
+        })?;
+        for (i, (p, need)) in plan.players.iter_mut().zip(&plan.need_stats).enumerate() {
             if *need {
-                p.account_id = id(p).map(|n| n.to_string());
+                let entry = seat(i, &players[i])?;
+                p.account_id = entry.human.map(|n| n.to_string());
                 if p.clan.is_none() {
-                    if let Some(clan) = ids.get(&p.name).and_then(crate::live::replay::RosterAccount::player_clan) {
-                        p.clan = Some(clan);
-                    }
+                    p.clan = entry.player_clan();
                 }
             }
         }
@@ -523,7 +548,7 @@ impl Refetch {
     /// and it does not use up an automatic round.
     pub fn next(&mut self, players: &[RawPlayer], opts: Options, asked: bool, now: Instant) -> Option<Plan> {
         if asked {
-            if let Some(plan) = Self::plan(players, opts, |_| true) {
+            if let Some(plan) = Self::plan(players, opts, |_, p| lookup_possible(p, players)) {
                 self.due = None;
                 return Some(plan);
             }
@@ -532,7 +557,7 @@ impl Refetch {
             self.due = None; // the delay runs from the end of a round
             return None;
         }
-        let plan = if self.rounds < REFETCH_ROUNDS { Self::plan(players, opts, |p| p.transient)? } else { return None };
+        let plan = if self.rounds < REFETCH_ROUNDS { Self::plan(players, opts, |_, p| p.transient && lookup_possible(p, players))? } else { return None };
         if now < *self.due.get_or_insert(now + REFETCH_DELAY) {
             return None;
         }
@@ -540,8 +565,8 @@ impl Refetch {
         Some(plan)
     }
 
-    fn plan(players: &[RawPlayer], opts: Options, which: impl Fn(&RawPlayer) -> bool) -> Option<Plan> {
-        let need_stats: Vec<bool> = players.iter().map(|p| p.status == Status::Unavailable && !p.waits("stats") && which(p)).collect();
+    fn plan(players: &[RawPlayer], opts: Options, which: impl Fn(usize, &RawPlayer) -> bool) -> Option<Plan> {
+        let need_stats: Vec<bool> = players.iter().enumerate().map(|(i, p)| p.status == Status::Unavailable && !p.waits("stats") && which(i, p)).collect();
         // with a known account id the seven-day stats were asked for already
         let need_extras: Vec<bool> = players.iter().zip(&need_stats).map(|(p, need)| *need && opts.yuyuko && p.account_id.is_none() && !p.waits("extras")).collect();
         need_stats.contains(&true).then(|| {
@@ -1297,6 +1322,19 @@ pub(crate) mod tests {
         assert!(plan.players[1].karma.is_none());
         assert!(plan.need_stats[1]);
         assert!(plan.need_extras[1]);
+    }
+
+    #[test]
+    fn a_late_namesake_gets_only_its_own_roster_clan() {
+        let players = [RawPlayer::new("Same"), RawPlayer::new("Same")];
+        let eu = crate::live::replay::RosterAccount {
+            human: Some(500_000_901), clan_id: Some(1234), clan_tag: Some("EU".into()), ..Default::default()
+        };
+        let plan = Refetch::recovered_by_seat(&players, Options::default(), false, |i, _| (i == 1).then_some(&eu)).unwrap();
+        assert_eq!(plan.need_stats, [false, true]);
+        assert!(plan.players[0].account_id.is_none() && plan.players[0].clan.is_none());
+        assert_eq!(plan.players[1].account_id.as_deref(), Some("500000901"));
+        assert_eq!(plan.players[1].clan, eu.player_clan());
     }
 
     #[test]

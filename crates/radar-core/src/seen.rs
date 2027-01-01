@@ -235,14 +235,27 @@ impl Table {
     /// Whether the battle of this finished replay is in the table: it was, or it is added now. False when `battle`
     /// cannot read these results or the file cannot be written.
     pub fn record(&self, arena: &Value, results: &Value, id: &str) -> bool {
+        self.try_record(arena, results, id).unwrap_or(false)
+    }
+
+    /// After a failed append, probe the table once before decoding a backlog of old replays.
+    /// Opening without create or truncate never changes the stored observations.
+    pub(crate) fn can_append(&self) -> bool {
+        crate::own::absent(&self.path)
+            || (crate::own::file(&self.path) && std::fs::OpenOptions::new().append(true).open(&self.path).is_ok())
+    }
+
+    /// The replay scanner must distinguish an unsupported packet from a failed write.
+    pub(crate) fn try_record(&self, arena: &Value, results: &Value, id: &str) -> std::io::Result<bool> {
         if !crate::history::is_id(id) {
-            return false;
+            return Ok(false);
         }
         let mut ids = self.ids.lock().unwrap();
         if ids.contains_key(id) {
-            return true;
+            return Ok(true);
         }
-        battle(arena, results, id).is_some_and(|b| self.add(&mut ids, b, id))
+        let Some(b) = battle(arena, results, id) else { return Ok(false) };
+        self.add(&mut ids, b, id)
     }
 
     /// The battle once more, as these results tell its mode (`arena::settle_group`): a line after the one an older
@@ -253,7 +266,7 @@ impl Table {
         }
         let mut ids = self.ids.lock().unwrap();
         let Some(b) = battle(arena, results, id) else { return false };
-        ids.get(id) == Some(&b.is_not_random()) || self.add(&mut ids, b, id)
+        ids.get(id) == Some(&b.is_not_random()) || self.add(&mut ids, b, id).unwrap_or(false)
     }
 
     /// Marks `id` as not a random battle without a replay (e.g. told from its log): appends an empty-player line
@@ -266,16 +279,16 @@ impl Table {
         if ids.get(id) == Some(&true) {
             return true;
         }
-        self.add(&mut ids, Battle { id: id.into(), win: None, players: Vec::new(), uncounted: false }, id)
+        self.add(&mut ids, Battle { id: id.into(), win: None, players: Vec::new(), uncounted: false }, id).unwrap_or(false)
     }
 
-    fn add(&self, ids: &mut HashMap<String, bool>, b: Battle, id: &str) -> bool {
+    fn add(&self, ids: &mut HashMap<String, bool>, b: Battle, id: &str) -> std::io::Result<bool> {
         if !crate::history::is_id(id) || b.id != id {
-            return false;
+            return Ok(false);
         }
         if !crate::own::absent(&self.path) && !crate::own::file(&self.path) {
             eprintln!("观察表不是普通文件，不写入");
-            return false;
+            return Ok(false);
         }
         let (line, bare) = (serde_json::to_string(&b).unwrap_or_default(), b.is_not_random());
         // one line, one write: a reader sees the battle whole or not at all
@@ -290,11 +303,11 @@ impl Table {
                     bots.remove(id);
                 }
                 ids.insert(id.into(), bare);
-                true
+                Ok(true)
             }
             Err(e) => {
                 eprintln!("观察表没写进去: {e}");
-                false
+                Err(e)
             }
         }
     }

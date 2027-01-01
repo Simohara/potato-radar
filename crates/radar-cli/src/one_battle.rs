@@ -8,6 +8,7 @@ use crate::serve::{parse_replay_stamp, replay_stamp, Served, Settle};
 use crate::{map_id, models_dir};
 use anyhow::Result;
 use radar_core::plan_a::{self, seat};
+use radar_core::live::replay::roster_key;
 use radar_core::relay::{self, Relay};
 use radar_core::{arena, battle, cache, expected, fetch, game, history, live, seen, ships, upload, win};
 use std::collections::{HashMap, HashSet};
@@ -365,6 +366,7 @@ where
     }
     let cw = cw::is_wg_cw(&arena, region);
     let mut plan = cache.live_plan(region, &arena, opts, &accounts);
+    let wait_for_ids = has_aliases || plan.players.iter().any(|p| p.status == fetch::Status::Unavailable && !fetch::lookup_possible(p, &plan.players));
     let cw_stats_ok = !cw || cw::all_in_region(&arena, &plan.players, region);
     let stats_relay = relay;
     let stats_urgent = urgent.filter(|_| cw_stats_ok);
@@ -1166,15 +1168,15 @@ where
             cn_retry.recover(&arena, data, file, feed.as_mut(), &players, opts, asked)
         } else if cw {
             cn_retry.recover_wg_clan(&arena, data, file, &players, opts, asked)
-        } else if region.is_wg() && has_aliases {
-            cn_retry.recover_wg_aliases(&arena, data, file, region, feed.as_mut(), &players, opts, asked)
+        } else if region.is_wg() && wait_for_ids {
+            cn_retry.recover_wg_seats(&arena, data, file, region, feed.as_mut(), &players, opts, asked)
         } else {
             None
         };
         let reason = if asked {
             "手动刷新"
         } else if recovered.is_some() {
-            if cw { "军团战名单补查" } else if region == game::Region::Cn { "国服名单补查" } else { "主播模式名单补查" }
+            if cw { "军团战名单补查" } else if region == game::Region::Cn { "国服名单补查" } else { "录像名单补查" }
         } else {
             "自动重试"
         };
@@ -1614,8 +1616,8 @@ fn replay_is_fresh(arena: SystemTime, replay: SystemTime) -> bool {
 /// sharing only the player's own nickname). Bot entries are not counted: a battle full of bots is not a stale roster.
 fn filter_battle_roster(vehicles: &[arena::Vehicle], mut accounts: HashMap<String, Roster>) -> HashMap<String, Roster> {
     let total = human_ids(&accounts);
-    let seats: HashSet<&str> = vehicles.iter().map(|v| v.name.as_str()).collect();
-    let humans: HashSet<&str> = vehicles.iter().filter(|v| !arena::is_bot_name(&v.name)).map(|v| v.name.as_str()).collect();
+    let seats: HashSet<_> = vehicles.iter().map(|v| roster_key(vehicles, v, &accounts)).collect();
+    let humans: HashSet<_> = vehicles.iter().filter(|v| !arena::is_bot_name(&v.name)).map(|v| roster_key(vehicles, v, &accounts)).collect();
     accounts.retain(|name, e| if e.human.is_some() { humans.contains(name.as_str()) } else { seats.contains(name.as_str()) });
     if human_ids(&accounts) * 2 < total {
         accounts.clear();
@@ -1655,7 +1657,7 @@ fn apply_roster_clans(arena: &arena::Arena, players: &mut [fetch::RawPlayer], ro
         if p.status == fetch::Status::Bot {
             continue;
         }
-        let Some(clan) = roster.get(&v.name).and_then(Roster::player_clan) else { continue };
+        let Some(clan) = roster.get(roster_key(&arena.vehicles, v, roster).as_ref()).and_then(Roster::player_clan) else { continue };
         if p.clan.as_ref() != Some(&clan) {
             p.clan = Some(clan);
             changed = true;
@@ -1687,13 +1689,13 @@ fn keep_wg_battle_accounts(region: game::Region, vehicles: &[arena::Vehicle], ac
     let me_ok = vehicles
         .iter()
         .find(|v| v.relation == 0)
-        .and_then(|v| accounts.get(&v.name))
+        .and_then(|v| accounts.get(roster_key(vehicles, v, accounts).as_ref()))
         .and_then(|e| e.human)
         .is_none_or(|id| game::Region::from_account(id).is_some_and(game::Region::is_wg));
     let own_in_region = vehicles
         .iter()
         .filter(|v| matches!(v.relation, 0 | 1) && !arena::is_bot_name(&v.name))
-        .filter_map(|v| accounts.get(&v.name)?.human)
+        .filter_map(|v| accounts.get(roster_key(vehicles, v, accounts).as_ref())?.human)
         .any(|id| game::Region::from_account(id) == Some(region));
     if !me_ok || !own_in_region {
         return keep_realm_accounts(region, accounts);
@@ -1713,10 +1715,10 @@ fn keep_wg_battle_accounts(region: game::Region, vehicles: &[arena::Vehicle], ac
 }
 
 fn own_side_voters(vehicles: &[arena::Vehicle], accounts: &HashMap<String, Roster>) -> usize {
-    let own: HashSet<&str> = vehicles
+    let own: HashSet<_> = vehicles
         .iter()
         .filter(|v| matches!(v.relation, 0 | 1) && !arena::is_bot_name(&v.name))
-        .map(|v| v.name.as_str())
+        .map(|v| roster_key(vehicles, v, accounts))
         .collect();
     accounts.iter().filter(|(name, e)| own.contains(name.as_str()) && e.human.and_then(game::Region::from_account).is_some()).count()
 }
@@ -1727,10 +1729,10 @@ fn region_from_roster(passed: game::Region, source: RegionSource, vehicles: &[ar
     if source != RegionSource::Guessed {
         return passed;
     }
-    let voters: HashSet<&str> = vehicles
+    let voters: HashSet<_> = vehicles
         .iter()
         .filter(|v| matches!(v.relation, 0 | 1) && !arena::is_bot_name(&v.name))
-        .map(|v| v.name.as_str())
+        .map(|v| roster_key(vehicles, v, accounts))
         .collect();
     let mut counts: HashMap<game::Region, usize> = HashMap::new();
     let mut total = 0usize;
@@ -1815,9 +1817,9 @@ fn alias_roster_ready(arena: &arena::Arena, ids: &HashMap<String, live::replay::
         .filter(|v| arena::is_streamer_alias(&v.name))
         .all(|v| {
             if v.relation == 0 {
-                ids.get(&v.name).is_some_and(|e| e.human.is_some() && !e.has_bot)
+                ids.get(roster_key(&arena.vehicles, v, ids).as_ref()).is_some_and(|e| e.human.is_some() && !e.has_bot)
             } else {
-                ids.get(&v.name).is_some_and(|e| e.human.is_some() != e.has_bot)
+                ids.get(roster_key(&arena.vehicles, v, ids).as_ref()).is_some_and(|e| e.human.is_some() != e.has_bot)
             }
         })
 }
@@ -1956,7 +1958,7 @@ impl CnRosterRetry {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn recover_wg_aliases(
+    fn recover_wg_seats(
         &mut self,
         arena: &arena::Arena,
         data: &Path,
@@ -1968,10 +1970,10 @@ impl CnRosterRetry {
         asked: bool,
     ) -> Option<fetch::Plan> {
         let need_stats = players.iter().any(|p| {
-            arena::is_streamer_alias(&p.name)
-                && p.status == fetch::Status::Unavailable
+            p.status == fetch::Status::Unavailable
                 && !p.waits("stats")
                 && (asked || p.account_id.is_none())
+                && (arena::is_streamer_alias(&p.name) || !fetch::lookup_possible(p, players))
         });
         let need_feed = feed.as_ref().is_some_and(|f| !f.attached())
             && arena.vehicles.iter().any(|v| arena::is_streamer_alias(&v.name));
@@ -2007,17 +2009,21 @@ impl CnRosterRetry {
         if !need_stats {
             return None;
         }
-        fetch::Refetch::recovered(players, opts, &ids, asked)
+        fetch::Refetch::recovered_by_seat(players, opts, asked, |i, p| {
+            let v = arena.vehicles.get(i).filter(|v| v.name == p.name)?;
+            ids.get(roster_key(&arena.vehicles, v, &ids).as_ref())
+        })
     }
 }
 
 fn roster_ready(arena: &arena::Arena, ids: &HashMap<String, live::replay::RosterAccount>) -> bool {
     ids.values().any(|e| e.human.is_some())
         && arena.vehicles.iter().filter(|v| !arena.bot_vehicle(v)).all(|v| {
+            let entry = ids.get(roster_key(&arena.vehicles, v, ids).as_ref());
             if v.relation == 0 {
-                ids.get(&v.name).is_some_and(|e| e.human.is_some())
+                entry.is_some_and(|e| e.human.is_some())
             } else {
-                ids.contains_key(&v.name)
+                entry.is_some()
             }
         })
 }
@@ -8371,6 +8377,97 @@ mod tests {
             calls.iter().any(|(name, id)| name == "Player_002" && id.as_deref() == Some("2000000003")),
             "late replay arrival must recover Player_002 by account_id: {calls:?}"
         );
+    }
+
+    #[test]
+    fn late_roster_keeps_clans_separate_for_wg_namesakes() {
+        use live::decoder::Player;
+        let arena = arena_of(&[vehicle("Same", 0), arena::Vehicle { id: 2, ..vehicle("Same", 2) }]);
+        let seat = |id, account, clan, tag: &str| Player {
+            id, account: Some(account), ship: Some(1), name: Some("Same".into()), clan: Some(clan),
+            clan_tag: Some(tag.into()), ..Default::default()
+        };
+        let rows = [seat(2, 500_000_902, 0, ""), seat(1, 2_000_000_901, 71, "ASIA")];
+        let mut players = [fetch::RawPlayer::new("Same"), fetch::RawPlayer::new("Same")];
+        for n in [1, 2] {
+            let raw = live::replay::accounts_of_for(&rows[..n], &arena.vehicles);
+            let ids = filter_battle_roster(&arena.vehicles, raw);
+            assert!(apply_roster_clans(&arena, &mut players, &ids));
+            assert_eq!(players[1].clan, Some(fetch::PlayerClan::default()));
+            if n == 1 {
+                assert!(players[0].clan.is_none());
+            } else {
+                let clan = players[0].clan.as_ref().unwrap();
+                assert_eq!((clan.clan_id, clan.tag.as_deref()), (Some(71), Some("ASIA")));
+            }
+            assert!(!apply_roster_clans(&arena, &mut players, &ids));
+        }
+    }
+
+    #[tokio::test]
+    async fn wg_namesakes_use_their_own_seat_and_realm_even_with_a_warm_cache() {
+        use game::Region::{Asia, Eu};
+        let root = std::env::temp_dir().join(format!("potato-radar-wg-namesakes-{}", std::process::id()));
+        let _clean = CleanDir(root.clone());
+        for dir in ["model/export/defs", "replays"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("model/export/defs/15_11_0.json"), minimal_roster_defs("15_11_0")).unwrap();
+        let file = root.join("replays/tempArenaInfo.json");
+        let temp = root.join("replays/temp.wowsreplay");
+        let opts = fetch::Options { yuyuko: true, ..Default::default() };
+        for (enemy, reverse) in [("Other", false), ("Same", false), ("Same", true)] {
+            let header = serde_json::json!({"playerName":"Recorder","vehicles":[
+                {"id":1,"name":"Recorder","relation":0,"shipId":101},
+                {"id":2,"name":"Same","relation":1,"shipId":102},
+                {"id":3,"name":enemy,"relation":2,"shipId":103}
+            ],"matchGroup":"pvp","playersPerTeam":12,"clientVersionFromXml":"15,11,0,1"});
+            let bytes = serde_json::to_vec(&header).unwrap();
+            std::fs::write(&file, &bytes).unwrap();
+            let arena = arena::parse_arena_bytes(&bytes).unwrap();
+            let mut rows = [(1, "Recorder", 2_000_000_901, 0, 101), (2, "Same", 2_000_000_902, 0, 102), (3, enemy, 500_000_903, 1, 103)];
+            if reverse { rows.swap(1, 2); }
+            std::fs::write(&temp, roster_stream_with_packets(&[&rows], false)).unwrap();
+            let raw = roster_ids_wait(&arena, &root, &file, RosterWait::None).await;
+            let (region, kept, _) = resolve_battle_roster(Asia, RegionSource::Detected, &arena, raw);
+            assert!(roster_ready(&arena, &kept));
+            assert_eq!(own_side_voters(&arena.vehicles, &kept), 2);
+            let mut cache = cache::PlayerCache::load(None);
+            let plan = cache.live_plan(region, &arena, opts, &kept);
+            let seats: Vec<_> = plan.players.iter().map(|p| (p.name.as_str(), p.account_id.as_deref())).collect();
+            assert_eq!(seats, [("Recorder", Some("2000000901")), ("Same", Some("2000000902")), (enemy, Some("500000903"))]);
+            assert_eq!(plan.players[2].wg_region(), Some(Eu));
+            let mut fetched = plan.players.clone();
+            for (i, p) in fetched.iter_mut().enumerate() {
+                p.status = fetch::Status::Ready;
+                p.overall.battles = 10 + i as u64;
+                p.pending.clear();
+            }
+            cache.store(region, &plan, &fetched, opts, true);
+            let warm = cache.live_plan(region, &arena, opts, &kept);
+            assert_eq!(warm.need_stats, [false; 3]);
+            assert_eq!(warm.players.iter().map(|p| p.overall.battles).collect::<Vec<_>>(), [10, 11, 12]);
+            if enemy == "Same" {
+                // The next packet lacks the enemy. The ally's name cannot restore the enemy's account.
+                let partial = roster_stream_with_packets(&[&[(1, "Recorder", 2_000_000_901, 0, 101), (2, "Same", 2_000_000_902, 0, 102)]], false);
+                std::fs::write(&temp, partial).unwrap();
+                let ids = roster_ids_wait(&arena, &root, &file, RosterWait::None).await;
+                let missing = cache.live_plan(region, &arena, opts, &ids);
+                assert_eq!(missing.players[1].account_id.as_deref(), Some("2000000902"));
+                assert!(missing.players[2].account_id.is_none() && missing.players[2].pending.is_empty());
+                assert!(!missing.refresh(opts).unwrap().need_stats[2]);
+                assert!(fetch::Refetch::default().next(&missing.players, opts, true, Instant::now()).is_none());
+                assert!(!relay::urgent_players(Asia, &missing.players).iter().any(|(i, _)| *i == 2));
+
+                std::fs::write(&temp, roster_stream_with_packets(&[&rows], false)).unwrap();
+                let mut retry = CnRosterRetry::default();
+                let recovered = retry.recover_wg_seats(&arena, &root, &file, Asia, None, &missing.players, opts, false).unwrap();
+                assert_eq!(recovered.need_stats, [false, false, true]);
+                assert_eq!(recovered.players[2].account_id.as_deref(), Some("500000903"));
+                assert_eq!(recovered.players[1].account_id.as_deref(), Some("2000000902"));
+                assert!(retry.recover_wg_seats(&arena, &root, &file, Asia, None, &missing.players, opts, false).is_none());
+            }
+        }
     }
 
     #[test]

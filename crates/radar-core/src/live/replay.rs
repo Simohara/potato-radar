@@ -402,6 +402,17 @@ pub struct RosterAccount {
 }
 
 impl RosterAccount {
+    fn observe(&mut self, p: &super::decoder::Player, id: i64) {
+        if p.list == 0 && id > 0 {
+            self.human = Some(id);
+            self.name = p.name.clone();
+            self.clan_id = p.clan;
+            self.clan_tag = p.clan_tag.clone().filter(|s| !s.is_empty());
+        } else {
+            self.has_bot = true;
+        }
+    }
+
     /// Converts replay clan fields into `PlayerClan`: `Some(default)` when `clan_id <= 0` (confirmed clanless),
     /// `Some(clan)` when `clan_id > 0`, or `None` when `clan_id` was absent from the roster entry.
     pub fn player_clan(&self) -> Option<crate::fetch::PlayerClan> {
@@ -431,7 +442,21 @@ pub fn accounts_shared(defs: std::sync::Arc<super::Defs>, stream: &[u8]) -> Hash
     accounts_of(roster_decoder(defs, stream).players())
 }
 
-/// Like `accounts`, keyed by each seat's name in `vehicles` when its unique entity `id` matches `Player::id` in the
+/// A duplicate nickname cannot identify a human seat across WG realms. Only the roster map
+/// uses the qualified key; player names and the persistent cache remain unchanged.
+pub fn roster_key<'a>(
+    vehicles: &[crate::arena::Vehicle], v: &'a crate::arena::Vehicle, ids: &HashMap<String, RosterAccount>,
+) -> std::borrow::Cow<'a, str> {
+    // Preserve the existing shared account/has_bot entry for event localisation keys.
+    let shared_bot = crate::arena::is_key_bot_name(&v.name) && ids.get(&v.name).is_some_and(|e| e.has_bot);
+    if !v.is_bot() && !shared_bot && vehicles.iter().filter(|seat| seat.name == v.name).nth(1).is_some() {
+        format!("\0{}\0{}", v.id, v.name).into()
+    } else {
+        v.name.as_str().into()
+    }
+}
+
+/// Like `accounts`, keyed by each seat's `roster_key` when its unique entity `id` matches `Player::id` in the
 /// replay roster (falling back to the roster's own `name`). Survives client-side renaming mods such as StreamerMode
 /// that overwrite `tempArenaInfo.json` nicknames with `Player_000` while leaving `vehicles[].id` and `accountDBID`
 /// intact.
@@ -466,10 +491,37 @@ fn roster_decoder_for(defs: std::sync::Arc<super::Defs>, stream: &[u8], min_comb
 use crate::arena::is_streamer_alias;
 
 fn accounts_of(players: &[super::decoder::Player]) -> HashMap<String, RosterAccount> {
-    accounts_of_for(players, &[])
+    accounts_by_name(players, &[])
 }
 
+/// Both live and file-backed rosters must use the same seat keys. Never reuse the aggregate
+/// by name for cross-realm namesakes, even if only one account id has arrived so far.
 pub fn accounts_of_for(players: &[super::decoder::Player], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
+    let mut out = accounts_by_name(players, vehicles);
+    for v in vehicles {
+        let std::borrow::Cow::Owned(key) = roster_key(vehicles, v, &out) else { continue };
+        out.remove(&v.name);
+        if vehicles.iter().filter(|other| other.id == v.id).count() != 1 {
+            continue;
+        }
+        let mut matches = players.iter().filter(|p| p.list != 2 && p.id == v.id);
+        let Some(p) = matches.next() else { continue };
+        if matches.next().is_some() || p.ship.is_none() || p.ship != v.ship_id.parse().ok()
+            || (!is_streamer_alias(&v.name) && p.name.as_ref() != Some(&v.name))
+        {
+            continue;
+        }
+        let Some(id) = p.account else { continue };
+        let human = p.list == 0 && id > 0;
+        if human && players.iter().filter(|other| other.list == 0 && other.account == Some(id)).count() != 1 {
+            continue;
+        }
+        out.entry(key).or_default().observe(p, id);
+    }
+    out
+}
+
+fn accounts_by_name(players: &[super::decoder::Player], vehicles: &[crate::arena::Vehicle]) -> HashMap<String, RosterAccount> {
     let mut id_counts: HashMap<i64, usize> = HashMap::new();
     for v in vehicles {
         *id_counts.entry(v.id).or_default() += 1;
@@ -480,15 +532,7 @@ pub fn accounts_of_for(players: &[super::decoder::Player], vehicles: &[crate::ar
     for p in players.iter().filter(|p| p.list != 2) {
         let Some(id) = p.account else { continue };
         let Some(key) = by_id.get(&p.id).copied().or_else(|| p.name.as_deref().filter(|n| !owned_names.contains(n))) else { continue };
-        let e = out.entry(key.to_string()).or_default();
-        if p.list == 0 && id > 0 {
-            e.human = Some(id);
-            e.name = p.name.clone();
-            e.clan_id = p.clan;
-            e.clan_tag = p.clan_tag.clone().filter(|s| !s.is_empty());
-        } else {
-            e.has_bot = true;
-        }
+        out.entry(key.to_string()).or_default().observe(p, id);
     }
     out
 }
@@ -553,7 +597,7 @@ fn matching_seats(players: &[super::decoder::Player], me: &super::decoder::Playe
     if me.list == 2 || players.iter().filter(|p| p.list != 2).count() != seats.len() || seats.iter().filter(|v| v.relation == 0).count() != 1 {
         return None;
     }
-    let accounts = accounts_of_for(players, seats);
+    let accounts = accounts_by_name(players, seats);
     let mut seen = HashSet::new();
     let mut ids = HashSet::new();
     for v in seats {
@@ -1112,6 +1156,22 @@ pub(crate) mod tests {
         let dup_got = accounts_of_for(&dup_players, &dup_vehicles);
         assert_eq!(dup_got.get("RealName"), Some(&RosterAccount { human: Some(7_001_111_111), name: Some("RealName".into()), ..Default::default() }));
         assert!(!dup_got.contains_key("Player_000"));
+    }
+
+    #[test]
+    fn namesake_seats_require_unique_roster_entities_and_matching_ships() {
+        use super::super::decoder::Player;
+        let seat = |id, ship: &str| crate::arena::Vehicle { id, name: "Same".into(), relation: 2, ship_id: ship.into() };
+        let human = |id, ship, account| Player { id, name: Some("Same".into()), account: Some(account), ship: Some(ship), list: 0, ..Default::default() };
+        let seats = [seat(2, "102"), seat(3, "103")];
+        let ally = human(2, 102, 2_000_000_901);
+        let foe = human(3, 103, 500_000_902);
+        assert!(accounts_of_for(&[ally.clone(), foe], &[seat(2, "102"), seat(2, "103")]).is_empty());
+        assert!(accounts_of_for(&[ally.clone(), human(3, 103, 2_000_000_901)], &seats).is_empty());
+        let roles = accounts_of_for(&[ally, human(3, 104, 500_000_902)], &seats);
+        assert!(!roles.contains_key("Same"));
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[roster_key(&seats, &seats[0], &roles).as_ref()].human, Some(2_000_000_901));
     }
 
     #[test]

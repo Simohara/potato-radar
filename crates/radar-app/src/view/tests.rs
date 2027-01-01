@@ -2917,6 +2917,33 @@ fn help_lists_the_questions_and_opens_one() {
 }
 
 #[test]
+fn imported_groups_keep_their_suffix_in_narrow_notebook_and_roster_labels() {
+    let group = |end: &str, id: &str| radar_core::notes::Group {
+        tag: format!("{}-{end}", "分隊".repeat(50)),
+        people: vec![(id.into(), "Player".into())],
+    };
+    let groups = [group("A", "3001"), group("B", "3002")];
+    let mut notes = radar_core::notes::Notes::default();
+    notes.import(&groups, 1);
+    let opened = (BookSec::Recent, 3001);
+    let lists = Lists { notes: Some(&notes), found: &groups, book: Some(&opened), ..Lists::default() };
+    let v = View { tab: Tab::Notebook, size: (480.0, 1600.0), ..view() };
+    let book = super::page(&Model::default(), &lists, &v, &Flat);
+    let tags = super::page(&Model::default(), &lists, &View { book_tags: true, ..v }, &Flat);
+    for end in ["-A", "-B"] {
+        let shown = texts(&book);
+        assert!(shown.iter().any(|s| s.contains('…') && s.ends_with(&format!("{end} 1"))), "group picker");
+        assert!(shown.iter().filter(|s| s.contains('…') && s.ends_with(end)).count() >= 2, "panel and section header");
+        assert!(texts(&tags).iter().any(|s| s.contains('…') && s.ends_with(end)), "tag order page");
+    }
+    let mut b = fixture();
+    b.allies.players[0].account_id = Some("3001".into());
+    let roster = super::page(&Model { battle: Some(b), ..Default::default() }, &lists, &View { tab: Tab::Roster, size: (1060.0, 900.0), ..v }, &Flat);
+    assert!(roster.tips.iter().any(|(r, key)| *key == "note" && r.w <= 108.0));
+    assert!(texts(&roster).iter().any(|s| s.contains('…') && s.ends_with("-A")));
+}
+
+#[test]
 fn the_notebook_lists_everyone_noted_and_opens_one() {
     let mut notes = radar_core::notes::Notes::default();
     notes.toggle("11", "老王", "大佬", 5);
@@ -4508,7 +4535,11 @@ fn review2_settings_import_row_unread_text_overlaps_label() {
         down: false,
     };
     let refused = Got { answer: recent::Answer { import_last: Some(recent::ImportLast { refused: true, ..Default::default() }), ..got.answer.clone() }, down: false };
-    for (g, full_zh) in [(&importing, "正在导入（123 / 1 024）"), (&done_got, "补了 12 局，3 局没查到 · 再补 ›"), (&refused, "没导入，数据目录写不了 · 再试 ›")] {
+    let interrupted = Got { answer: recent::Answer { import_last: Some(recent::ImportLast { interrupted: true, ..Default::default() }), ..got.answer.clone() }, down: false };
+    for (g, full_zh) in [
+        (&importing, "正在导入（123 / 1 024）"), (&done_got, "补了 12 局，3 局没查到 · 再补 ›"),
+        (&refused, "没导入，数据目录写不了 · 再试 ›"), (&interrupted, "导入中断，进度已保留 · 继续 ›"),
+    ] {
         crate::lang::set(Lang::Ja);
         let full_ja = crate::lang::t(full_zh);
         crate::lang::set(Lang::Zh);

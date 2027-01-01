@@ -1,7 +1,7 @@
 //! The single requests a lookup is made of, beyond vortex's own (`progressive::Vortex`).
 use super::parse::{parse_clan_info, parse_recent, parse_vortex_ship_modes, parse_wg_ships, parse_yuyuko_ship_modes};
 use super::{ClanInfo, Combat, Recent, ShipModes};
-use crate::api::{clans_base, vortex_base, Http};
+use crate::api::{self, clans_base, vortex_base, Http};
 use crate::game::Region;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -34,17 +34,39 @@ pub async fn clan_info(http: &Http, region: Region, clan_id: i64) -> Result<Opti
 }
 
 /// ships/stats of the public API: every ship of one account.
-pub(super) async fn ship_stats(http: &Http, region: Region, id: &str, ship_id: Option<u64>) -> Result<(HashMap<String, Combat>, super::evidence::ShipEvidence)> {
+pub(super) async fn ship_stats(
+    http: &Http, region: Region, id: &str, ship_id: Option<u64>, zero_battles: bool, replacing: bool,
+) -> Result<(HashMap<String, Combat>, super::evidence::ShipEvidence)> {
     let fields = "ship_id,pvp.battles,pvp.wins,pvp.damage_dealt,pvp.frags,pvp.survived_battles";
     let v = http.wg_json(&http.wg_url(region, "ships/stats", &[("account_id", id), ("fields", fields)])?).await?;
     let at = super::evidence::now();
-    let records = &v["data"][id];
-    let list = records.as_array().filter(|l| l.len() <= 2048);
+    let unavailable = || api::busy("单舰战绩暂不可用");
+    let records = v["data"].get(id).ok_or_else(unavailable)?;
+    // For a new account WG can return an explicit null instead of an empty fleet.
+    if zero_battles && records.is_null() {
+        return Ok((HashMap::new(), super::evidence::ShipEvidence::read(None, at, true)));
+    }
+    let list = records.as_array().ok_or_else(unavailable)?;
     let mut seen = std::collections::HashSet::new();
-    let complete = list.is_some_and(|list| list.iter().all(|r| r["ship_id"].as_u64().is_some_and(|n| n > 0 && seen.insert(n)) && super::evidence::five(&r["pvp"])));
+    let bounded = list.len() <= 2048;
+    let mut complete = bounded;
+    for row in list {
+        let id = row["ship_id"].as_u64().filter(|&n| n > 0).ok_or_else(unavailable)?;
+        let pvp = &row["pvp"];
+        if !pvp["battles"].is_u64() && !pvp["battles_count"].is_u64() {
+            return Err(unavailable());
+        }
+        complete = complete && seen.insert(id) && super::evidence::five(pvp);
+    }
+    // Sparse counters can still supply a first row, but must not overwrite a known fleet.
+    if replacing && !complete {
+        return Err(unavailable());
+    }
     let ship = ship_id.and_then(|n| {
         // A malformed or ambiguous reply must not fall back to the last duplicate as a known ship.
-        let Some(list) = list else { return Some(&Value::Null) };
+        if !bounded {
+            return Some(&Value::Null);
+        }
         let mut rows = list.iter().filter(|s| s["ship_id"].as_u64() == Some(n));
         let row = rows.next()?;
         Some(if rows.next().is_none() { row } else { &Value::Null })
@@ -117,7 +139,7 @@ mod tests {
             ]}});
             (Duration::ZERO, Some(v))
         }));
-        let (ships, raw) = crate::fetch::tests::paused().block_on(ship_stats(&http, Region::Asia, "1", Some(99))).unwrap();
+        let (ships, raw) = crate::fetch::tests::paused().block_on(ship_stats(&http, Region::Asia, "1", Some(99), false, false)).unwrap();
         assert_eq!(ships["99"].battles, 7); // unchanged legacy row
         assert_eq!(raw.raw, Some(Value::Null));
         use crate::fetch::{RawPlayer, Status};

@@ -1,7 +1,7 @@
 //! Rows -> the numbers of a day and of a period, as the prototype's `card` adds them up
 //! (tests/fixtures/recent_summary.json pins the two together). Nothing is rounded: that is for whoever shows them.
 use super::{verdict, Row};
-use crate::expected::ExpectedMap;
+use crate::expected::{Expected, ExpectedMap};
 use crate::rating::{self, Ratios};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -157,13 +157,22 @@ fn ranked_pr(r: Ratios) -> f64 {
     600.0 * n(r.damage, 0.4) + 350.0 * n(r.frags, 0.1) + 400.0 * n(r.wins, 0.7)
 }
 
+/// Like Row::ship_key, resolve the realm from the replay's version, even in an all-accounts summary.
+fn benchmark<'a>(b: &Row, expected: &'a ExpectedMap) -> Option<&'a Expected> {
+    let value = expected.get(&b.ship)?;
+    if crate::live::lesta::is_client(&b.version) && crate::ships::lesta_ship_conflicts_with_wg(&b.ship) {
+        return None;
+    }
+    Some(value)
+}
+
 fn group(rows: &[&Row], expected: &ExpectedMap, mode: &str) -> Group {
     let m = rows.len() as f64;
     let sum = |f: &dyn Fn(&Row) -> f64| rows.iter().map(|b| f(b)).sum::<f64>();
     let wins = rows.iter().filter(|b| b.win).count();
     let (mut act, mut exp) = ([0.0f64; 3], [0.0f64; 3]);
     for b in rows {
-        let Some(e) = expected.get(&b.ship).filter(|e| e.damage > 0.0) else { continue };
+        let Some(e) = benchmark(b, expected).filter(|e| e.damage > 0.0) else { continue };
         act[0] += b.damage;
         act[1] += b.kills as f64;
         act[2] += f64::from(u8::from(b.win));
@@ -343,7 +352,7 @@ pub fn brief(b: &Row, v: &'static str, expected: &ExpectedMap) -> Brief {
         shots: b.shots,
         xp: b.xp,
         xpw: b.xpw,
-        dr: (!clan).then(|| verdict::damage_ratio(b, expected.get(&b.ship))).flatten(),
+        dr: (!clan).then(|| verdict::damage_ratio(b, benchmark(b, expected))).flatten(),
         room: (!clan).then_some(b.room).flatten(),
         spared: (!clan).then_some(b.log.spared).flatten(),
         support: b.support(),
@@ -362,7 +371,7 @@ pub fn summary_for_days(rows: &[Row], now: &str, expected: &ExpectedMap, mode: &
     picked.sort_by(|a, b| a.start.cmp(&b.start));
     let verdicts: BTreeMap<String, &'static str> = picked
         .iter()
-        .map(|b| (b.id.clone(), if mode == "clan" { "" } else { verdict::battle(b, expected.get(&b.ship)) }))
+        .map(|b| (b.id.clone(), if mode == "clan" { "" } else { verdict::battle(b, benchmark(b, expected)) }))
         .collect();
     let today = day_of(now);
     let within = |n: i64| -> Vec<&Row> { picked.iter().copied().filter(|b| today - day_of(&b.start) < n).collect() };
@@ -447,6 +456,48 @@ mod tests {
         assert_eq!(brief(&row, "bad", &map(60_000.0)).dr, Some(0.5));
         assert_eq!(brief(&row, "bad", &map(0.0)).dr, None);
         assert_eq!(brief(&row, "bad", &ExpectedMap::default()).dr, None);
+    }
+
+    #[test]
+    fn a_lesta_ship_does_not_borrow_a_different_wg_ships_benchmark() {
+        let input: Value = serde_json::from_str(include_str!("../../tests/fixtures/recent_rows.json")).unwrap();
+        let mut wg: Row = serde_json::from_value(input["rows"][0].clone()).unwrap();
+        wg.id = "20261211_200000".into();
+        wg.start = "2026-12-11T20:00:00".into();
+        wg.version = "15.11".into();
+        wg.ship = "3340711376".into(); // Rodina Golden (10), Nesokrushimy (11)
+        wg.div = 1;
+        wg.log = Default::default();
+        wg.room = None;
+        (wg.win, wg.draw, wg.alive) = (false, false, true);
+        (wg.duration, wg.damage, wg.kills, wg.team_n, wg.rank) = (900., 50_000., 1, 12, 6);
+        let mut ru = wg.clone();
+        ru.id = "20261211_201000".into();
+        ru.start = "2026-12-11T20:10:00".into();
+        ru.version = "26.12".into();
+        ru.damage = 20_000.;
+        let expected = Expected { damage: 125_000., frags: 1., win_rate: 50. };
+        let values = ExpectedMap::from([(wg.ship.clone(), expected), ("4178556624".into(), expected)]);
+        for mode in ["pvp", "ranked"] {
+            wg.mode = mode.into();
+            ru.mode = mode.into();
+            let reference = group(&[&wg], &values, mode);
+            let mixed = summary_of(&[wg.clone(), ru.clone()], &ru.start, &values, mode);
+            assert_eq!((mixed.verdicts[&wg.id], mixed.verdicts[&ru.id]), ("fed", "loss"));
+            let card = mixed.periods["today"].as_ref().unwrap();
+            assert_eq!((card.total.battles, card.total.damage), (2, 35_000.));
+            assert_eq!((card.rows[0].dr, card.rows[1].dr), (Some(0.4), None));
+            for g in [&card.total, &card.div["1"], &mixed.days["2026-12-11"].total] {
+                assert_eq!((g.pr, g.dr, g.fr), (reference.pr, reference.dr, reference.fr));
+            }
+            let ship = &card.ships.iter().find(|s| s.ship == "3340711376L").unwrap().group;
+            assert_eq!((ship.battles, ship.pr, ship.dr, ship.fr), (1, None, None, None));
+        }
+
+        // A spelling difference (Sekiryu / Sekiryū) alone is not a different ship.
+        ru.ship = "4178556624".into();
+        assert_eq!(brief(&ru, "loss", &values).dr, Some(0.16));
+        assert!(group(&[&ru], &values, "ranked").pr.is_some());
     }
 
     #[test]

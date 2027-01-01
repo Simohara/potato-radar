@@ -71,6 +71,9 @@ pub fn import_progress(i: &Import) -> String {
 }
 /// In 设置 after an import, until the next: what it did, so a click that found nothing does not look ignored.
 pub fn import_done(l: &ImportLast) -> String {
+    if l.interrupted {
+        return "导入中断，进度已保留 · 继续 ›".into();
+    }
     if l.refused {
         return "没导入，数据目录写不了 · 再试 ›".into();
     }

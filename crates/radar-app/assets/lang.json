@@ -3998,6 +3998,11 @@
 "沈没時刻",
 "沉沒時間"
 ],
+"已导入部分记录，可重新导入补齐（{why}）": [
+"Partial import. Retry to finish ({why})",
+"一部のみ取り込み済み。再試行で残りを取り込めます（{why}）",
+"已匯入部分紀錄，可重新匯入補齊（{why}）"
+],
 "没{did}成：{why}": [
 "{did} failed: {why}",
 "{did}失敗：{why}",
@@ -4067,6 +4072,11 @@
 "Nothing new; nothing changed",
 "新規データなし、変更なし",
 "沒有新東西，什麼都沒動"
+],
+"导入中断，进度已保留 · 继续 ›": [
+"Import interrupted · Resume ›",
+"取込中断 · 再開 ›",
+"匯入中斷，已保留進度 · 繼續 ›"
 ],
 "没导入，数据目录写不了 · 再试 ›": [
 "Not run, can't write to data folder · Retry ›",

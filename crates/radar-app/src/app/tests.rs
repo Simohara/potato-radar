@@ -1119,6 +1119,8 @@ fn the_backup_rows_word_what_the_server_said() {
     assert_eq!(note(true, json!({ "battles": 0, "other": true })), "对局都已有，补上了其余记录");
     assert_eq!(note(true, json!({ "battles": 0, "other": false })), "没有新东西，什么都没动");
     assert_eq!(note(true, json!({ "error": "不是海猴通鉴的备份" })), "没导入成：不是海猴通鉴的备份");
+    let partial = "已导入部分记录，可重新导入补齐（近期战绩没存上）";
+    assert_eq!(note(true, json!({ "partial": true, "battles": 1, "error": partial })), partial);
     assert_eq!(backup_note(false, None), "没导出成：后台没有回应");
     // what the thread brings back lands on its row; a click in the tests opens no dialog and asks nothing
     let mut r = radar(1000.0);
@@ -1540,7 +1542,8 @@ fn ship_modes_are_asked_for_in_a_battle_of_the_past_and_in_a_playback() {
     r.click(Hit::Player(true, 0));
     assert!(r.asking_modes.contains(&key) && first(&r).waits("ship_modes"));
     assert!(r.asking.is_empty(), "a battle of the past asks for no 近7天");
-    tell.send(News::Seven(r.lineup_generation, key.0.clone(), None, Some(key.1.clone()), Some(modes(12.)))).unwrap();
+    let query = SevenQuery { generation: r.lineup_generation, id: key.0.clone(), ship_id: Some(key.1.clone()), yuyuko: false };
+    tell.send(News::Seven(query, None, Some(modes(12.)))).unwrap();
     r.woken();
     assert_eq!((wins(&r), first(&r).waits("ship_modes")), (Some(12.), false));
     // opened again: from what is known
@@ -1584,7 +1587,8 @@ fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
     r.click(Hit::Player(true, 0));
     assert_eq!(r.asking.len(), 1);
     let recent = crate::battle::Recent { battles: 12.0, win_rate: 58.3, avg_damage: 61_000.0, ..Default::default() };
-    tell.send(News::Seven(r.lineup_generation, "2001".into(), Some(Some(recent)), None, None)).unwrap();
+    let query = SevenQuery { generation: r.lineup_generation, id: "2001".into(), ship_id: None, yuyuko: true };
+    tell.send(News::Seven(query, Some(Some(recent)), None)).unwrap();
     r.woken();
     assert!(r.asking.is_empty() && !first(&r).waits("seven") && first(&r).recent.as_ref().unwrap().battles == 12.0);
     tell.send(News::Update(r.live_starts(), b.clone())).unwrap(); // the server's rows come without it
@@ -1592,7 +1596,8 @@ fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
     assert_eq!(first(&r).recent.unwrap().battles, 12.0);
     // a failed ask keeps nothing; the next battle asks again
     let previous = r.lineup_generation;
-    tell.send(News::Seven(previous, "2002".into(), None, None, None)).unwrap();
+    let query = SevenQuery { generation: previous, id: "2002".into(), ship_id: None, yuyuko: true };
+    tell.send(News::Seven(query, None, None)).unwrap();
     tell.send(News::Battle(r.live_starts(), b.clone(), Vec::new())).unwrap();
     r.woken();
     assert!(r.sevens.is_empty() && first(&r).recent.is_none());
@@ -1601,17 +1606,137 @@ fn seven_day_stats_are_asked_for_when_a_row_is_opened() {
     r.click(Hit::Player(true, 0));
     assert!(r.asking.is_empty());
     let key = ("2001".to_owned(), b.enemies.players[0].ship.id.clone());
-    let response = |generation| News::Seven(generation, key.0.clone(), None, Some(key.1.clone()), Some(crate::battle::ShipModes::default()));
+    let response = |generation| {
+        let query = SevenQuery { generation, id: key.0.clone(), ship_id: Some(key.1.clone()), yuyuko: false };
+        News::Seven(query, None, Some(crate::battle::ShipModes::default()))
+    };
     tell.send(response(previous)).unwrap();
     r.woken();
     assert!(r.asking_modes.contains(&key) && !r.ship_modes.contains_key(&key));
     tell.send(response(r.lineup_generation)).unwrap();
     r.woken();
+    assert!(!r.asking_modes.contains(&key) && r.ship_modes.contains_key(&key));
     assert!(!r.sevens.contains_key("2001"), "ship-only response must not insert None into sevens");
     r.view.prefs.yuyuko = true;
     r.click(Hit::Player(true, 0)); // closes
     r.click(Hit::Player(true, 0)); // re-opens
     assert!(r.asking.contains("2001"));
+}
+
+#[test]
+fn an_expanded_player_follows_the_account_and_a_press_does_not_follow_a_moved_row() {
+    for swap in [false, true] {
+        let (tell, news) = channel();
+        let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+        let mut b = crate::view::tests::fixture();
+        for (i, id) in ["2001", "2002"].into_iter().enumerate() {
+            b.enemies.players[i].account_id = Some(id.into());
+            r.notes.add(id, id, id, &Place::default(), 10);
+        }
+        r.live.battle = Some(b.clone());
+        (r.view.tab, r.view.size) = (Tab::Roster, (1060., 1800.));
+        r.click(Hit::Player(true, 0));
+        r.settle();
+        let (x, y) = middle(&r, Hit::NoteDel(0));
+        r.pointer(Pointer::Down, x, y);
+        if swap {
+            b.enemies.players.swap(0, 1);
+        }
+        tell.send(News::Update(r.live_starts(), b)).unwrap();
+        r.woken();
+        r.pointer(Pointer::Up, x, y);
+        assert_eq!(r.noted().unwrap().0, "2001");
+        assert_eq!(r.notes.get("2001").is_some(), swap);
+        assert!(r.notes.get("2002").is_some());
+        if swap {
+            r.settle();
+            let (x, y) = middle(&r, Hit::NoteDel(0));
+            r.pointer(Pointer::Down, x, y);
+            r.pointer(Pointer::Up, x, y);
+            assert!(r.notes.get("2001").is_none() && r.notes.get("2002").is_some());
+        }
+    }
+}
+
+#[test]
+fn roster_update_only_asks_when_the_open_player_becomes_identifiable() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let mut b = crate::view::tests::fixture();
+    let id = b.enemies.players[0].account_id.take().unwrap();
+    let ship = b.enemies.players[0].ship.id.clone();
+    r.live.battle = Some(b.clone());
+    r.click(Hit::Player(true, 0));
+    assert!(r.asking.is_empty() && r.asking_modes.is_empty());
+    b.enemies.players[0].account_id = Some(id.clone());
+    b.enemies.players.swap(0, 1);
+    tell.send(News::Update(r.live_starts(), b.clone())).unwrap();
+    r.woken();
+    assert_eq!(r.view.open, Some((true, 1)));
+    assert!(r.asking.contains(&id) && r.asking_modes.contains(&(id.clone(), ship.clone())));
+    let query = SevenQuery { generation: r.lineup_generation, id, ship_id: Some(ship), yuyuko: true };
+    tell.send(News::Seven(query, None, None)).unwrap();
+    tell.send(News::Update(r.live_starts(), b.clone())).unwrap();
+    r.woken();
+    assert!(r.asking.is_empty() && r.asking_modes.is_empty(), "a lineup refresh should not retry a failed request");
+    b.enemies.players[1].account_id = Some("2009".into());
+    tell.send(News::Update(r.live_starts(), b)).unwrap();
+    r.woken();
+    assert!(r.view.open.is_none() && r.asking.is_empty() && r.asking_modes.is_empty());
+}
+
+#[test]
+fn ambiguous_or_closed_rows_do_not_start_a_lookup() {
+    for close in [false, true] {
+        let mut b = crate::view::tests::fixture();
+        let mut loading = b.clone();
+        loading.enemies.players[0].account_id = None;
+        let (tell, news) = channel();
+        let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+        r.live.battle = Some(loading);
+        r.click(Hit::Player(true, 0));
+        if close {
+            r.click(Hit::Player(true, 0));
+        } else {
+            b.enemies.players[1].name = b.enemies.players[0].name.clone();
+            b.enemies.players[1].ship = b.enemies.players[0].ship.clone();
+        }
+        tell.send(News::Update(r.live_starts(), b)).unwrap();
+        r.woken();
+        assert!(r.view.open.is_none() && r.asking.is_empty() && r.asking_modes.is_empty());
+    }
+}
+
+#[test]
+fn a_previous_battles_answer_cannot_finish_or_overwrite_this_battles_requests() {
+    let (tell, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    let b = crate::view::tests::fixture();
+    let id = b.enemies.players[0].account_id.clone().unwrap();
+    let ship = b.enemies.players[0].ship.id.clone();
+    let query = |generation, yuyuko| SevenQuery { generation, id: id.clone(), ship_id: Some(ship.clone()), yuyuko };
+    let open = |r: &mut Radar| {
+        tell.send(News::Battle(r.live_starts(), b.clone(), vec![])).unwrap();
+        r.woken();
+        r.click(Hit::Player(true, 0));
+        r.lineup_generation
+    };
+    let old = open(&mut r);
+    let current = open(&mut r);
+    tell.send(News::Seven(query(old, true), Some(None), Some(Default::default()))).unwrap();
+    r.woken();
+    assert!(r.asking.contains(&id) && r.asking_modes.contains(&(id.clone(), ship.clone())));
+    assert!(r.sevens.is_empty() && r.ship_modes.is_empty());
+    tell.send(News::Seven(query(current, false), None, Some(Default::default()))).unwrap();
+    r.woken();
+    assert!(r.asking.contains(&id) && r.asking_modes.is_empty());
+    let recent = crate::battle::Recent { battles: 12.0, ..Default::default() };
+    let current = SevenQuery { ship_id: None, ..query(current, true) };
+    tell.send(News::Seven(current, Some(Some(recent)), None)).unwrap();
+    tell.send(News::Seven(query(old, true), Some(None), None)).unwrap();
+    r.woken();
+    assert_eq!(r.sevens[&id].as_ref().unwrap().battles, 12.0);
+    assert!(r.asking.is_empty() && r.ship_modes.contains_key(&(id, ship)));
 }
 
 /// 玩家备注: a chip of the opened player ticks and unticks its tag, and what the box sends back is kept, by account.
