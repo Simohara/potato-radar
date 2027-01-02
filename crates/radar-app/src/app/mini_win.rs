@@ -10,9 +10,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Once;
 use std::sync::mpsc::Sender;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PtInRect, ScreenToClient, ValidateRect,
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PtInRect, ScreenToClient,
+    ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -23,6 +24,8 @@ use windows::core::{PCWSTR, w};
 /// OBS's 自动 takes a window whose class has "Chrome" in it by Windows Graphics Capture; any other by BitBlt, which gets
 /// only black from a window without a redirection bitmap. It then finds the window again by its title alone: keep that fixed.
 const CLASS: PCWSTR = w!("PotatoRadarMiniChromeless");
+/// The padlock's invisible hit window, a separate top-level window so it is never click-through.
+const LOCK_CLASS: PCWSTR = w!("PotatoRadarMiniLock");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_THROUGH: usize = 1;
 const TIMER_TOP: usize = 2;
@@ -164,6 +167,39 @@ pub(super) fn border_hit(cx: i32, cy: i32, w: i32, h: i32, border: i32) -> Optio
     }
 }
 
+/// The non-client hit code as the `WMSZ_*` edge [`compute_mini_sizing`] uses, if it is a resize handle.
+fn sizing_edge(hit: u32) -> Option<u32> {
+    match hit {
+        HTLEFT => Some(WMSZ_LEFT),
+        HTRIGHT => Some(WMSZ_RIGHT),
+        HTTOP => Some(WMSZ_TOP),
+        HTTOPLEFT => Some(WMSZ_TOPLEFT),
+        HTTOPRIGHT => Some(WMSZ_TOPRIGHT),
+        HTBOTTOM => Some(WMSZ_BOTTOM),
+        HTBOTTOMLEFT => Some(WMSZ_BOTTOMLEFT),
+        HTBOTTOMRIGHT => Some(WMSZ_BOTTOMRIGHT),
+        _ => None,
+    }
+}
+
+/// The cursor shown while a resize handle is held.
+fn sizing_cursor(hit: u32) -> PCWSTR {
+    match hit {
+        HTLEFT | HTRIGHT => IDC_SIZEWE,
+        HTTOP | HTBOTTOM => IDC_SIZENS,
+        HTTOPLEFT | HTBOTTOMRIGHT => IDC_SIZENWSE,
+        HTTOPRIGHT | HTBOTTOMLEFT => IDC_SIZENESW,
+        _ => IDC_ARROW,
+    }
+}
+
+/// A move or resize the window is following itself, with the mouse captured, instead of the system's non-client loop.
+#[derive(Clone, Copy)]
+enum Gesture {
+    Move { start: POINT, origin: (i32, i32) },
+    Resize { edge: u32, last: POINT, rect: RECT },
+}
+
 struct MiniState {
     renderer: Renderer<Style>,
     post: Sender<News>,
@@ -184,6 +220,14 @@ struct MiniState {
     refresh_text: bool,
     /// Milliseconds between two pictures of what moves on it; 0 = nothing does.
     every: u32,
+    /// The invisible padlock-sized window that takes the padlock's clicks while locked.
+    lock: Option<HWND>,
+    /// Whether the window has said its frames go through `UpdateLayeredWindow`. Until the first frame is known,
+    /// and whenever it does, non-client drags are followed here so Wine never activates the window on a caption
+    /// click and then makes it managed below a full-screen game.
+    own_gestures: bool,
+    /// The drag or resize that has the mouse captured.
+    gesture: Option<Gesture>,
 }
 
 impl MiniState {
@@ -201,6 +245,27 @@ impl MiniState {
         self.hits.iter().any(|(r, h)| *h == Hit::Lock && r.contains(x, y))
     }
 
+    /// Takes a proposed window rectangle from a drag of `edge` (a `WMSZ_*` code) and returns the rectangle the window
+    /// should take.
+    fn resize_to(&mut self, hwnd: HWND, edge: u32, rect: RECT) -> RECT {
+        // SAFETY: a DPI query on our window.
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+        let base = dpi * self.global_ui_scale;
+        let (next_w, next_s, adjusted) = compute_mini_sizing(edge, rect, self.width, self.scale, self.content_h, base);
+        let w_changed = (next_w - self.width).abs() > 0.25;
+        let s_changed = (next_s - self.scale).abs() > 0.001;
+        self.width = next_w;
+        self.scale = next_s;
+        if s_changed {
+            self.renderer.set_ui_scale(self.global_ui_scale * next_s);
+            self.shown = None;
+        }
+        if w_changed || s_changed {
+            self.emit(MiniEvent::Sizing { width: next_w, scale: next_s });
+        }
+        adjusted
+    }
+
     fn render_current(&mut self, hwnd: HWND) {
         let Some(scene) = self.scene.clone() else { return };
         let Ok(ready) = self.renderer.prepare(hwnd, self.refresh_text) else {
@@ -214,6 +279,7 @@ impl MiniState {
             }
             return;
         }
+        self.own_gestures = self.renderer.layered();
         if self.refresh_text {
             self.refresh_text = false;
             self.shown = None;
@@ -244,6 +310,7 @@ impl MiniState {
 
 pub(super) struct MiniWin {
     hwnd: HWND,
+    lock: Option<HWND>,
     state: Rc<RefCell<MiniState>>,
 }
 
@@ -274,6 +341,7 @@ impl MiniWin {
         };
         renderer.set_translucent(true);
         renderer.set_ui_scale(global_ui_scale * scale);
+        let lock = create_lock();
 
         let state = Rc::new(RefCell::new(MiniState {
             renderer,
@@ -293,14 +361,20 @@ impl MiniWin {
             tracking: false,
             refresh_text: true,
             every: 0,
+            lock,
+            own_gestures: true,
+            gesture: None,
         }));
         let raw = Rc::as_ptr(&state) as isize;
         // SAFETY: `MiniWin` keeps `state` alive and clears `GWLP_USERDATA` before drop/destroy.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw);
+            if let Some(lock) = lock {
+                SetWindowLongPtrW(lock, GWLP_USERDATA, raw);
+            }
             let _ = SetTimer(Some(hwnd), TIMER_TOP, 1000, None);
         }
-        Some(Self { hwnd, state })
+        Some(Self { hwnd, lock, state })
     }
 
     pub(super) fn show(&self, locked: bool) {
@@ -404,6 +478,12 @@ impl Drop for MiniWin {
                 let _ = KillTimer(Some(self.hwnd), TIMER_TRIM);
                 let _ = KillTimer(Some(self.hwnd), TIMER_RETRY);
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                if let Some(lock) = self.lock
+                    && IsWindow(Some(lock)).as_bool()
+                {
+                    SetWindowLongPtrW(lock, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(lock);
+                }
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -419,8 +499,125 @@ fn create() -> Option<HWND> {
         REGISTER.call_once(|| {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(mini_wndproc), hInstance: instance, lpszClassName: CLASS, ..Default::default() });
         });
-        // no WS_THICKFRAME: with it Windows 11 rounds the corners, adds a shadow, and snaps it to the screen's edges
+        // no WS_THICKFRAME: with it Windows 11 rounds the corners, adds a shadow, and snaps it to the screen's edges.
+        // no WS_SYSMENU either: Wine's X11 driver then keeps the popup override-redirect (unmanaged), which KWin
+        // puts in its overlay layer above an active fullscreen game. With WS_SYSMENU the popup becomes managed
+        // and WS_EX_TOPMOST only reaches `_NET_WM_STATE_ABOVE`, which is below that fullscreen window.
         CreateWindowExW(WINDOW_EX_STYLE(BASE_EX), CLASS, w!("海猴通鉴 小窗"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None).ok()
+    }
+}
+
+/// An unshown, nearly invisible window exactly over the padlock. Not `WS_EX_TRANSPARENT`: while the mini window
+/// itself is click-through, a click on the padlock still lands here, even when the game or another application
+/// has the focus.
+fn create_lock() -> Option<HWND> {
+    static REGISTER: Once = Once::new();
+    // SAFETY: the class and the window are made from static strings, with the procedure below.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        REGISTER.call_once(|| {
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(lock_wndproc), hInstance: instance, lpszClassName: LOCK_CLASS, ..Default::default() });
+        });
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0),
+            LOCK_CLASS,
+            w!("海猴通鉴 小窗锁"),
+            // Unmanaged like the mini window, so KWin keeps it above an active fullscreen game too.
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()?;
+        // 1/255 opacity: invisible, but a layered window lets clicks through only where alpha is zero.
+        if SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA).is_err() {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        }
+        Some(hwnd)
+    }
+}
+
+extern "system" fn lock_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: standard Win32 message handling on our own tiny hit window.
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_NCHITTEST => return LRESULT(HTCLIENT as i32 as isize),
+            WM_PAINT => {
+                let _ = ValidateRect(Some(hwnd), None);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                with_state(hwnd, |s| {
+                    if s.hover != Some(Hit::Lock) {
+                        s.hover = Some(Hit::Lock);
+                        s.emit(MiniEvent::Hover(Some(Hit::Lock)));
+                    }
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                with_state(hwnd, |s| {
+                    if s.locked {
+                        s.emit(MiniEvent::Click(Hit::Lock));
+                    }
+                });
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+/// Keeps the padlock's hit window over the padlock while the mini window is locked, and hidden otherwise.
+fn sync_lock_overlay(hwnd: HWND, s: &MiniState) {
+    let Some(lock) = s.lock else { return };
+    // SAFETY: queries the cursor and places our own overlay window; both windows outlive the state.
+    unsafe {
+        let visible = IsWindowVisible(lock).as_bool();
+        let target = s
+            .locked
+            .then(|| s.hits.iter().find(|(_, h)| *h == Hit::Lock).map(|(r, _)| *r))
+            .flatten()
+            .map(|rect| {
+                let scale = s.renderer.scale().max(0.25);
+                let mut origin = POINT::default();
+                let _ = ClientToScreen(hwnd, &mut origin);
+                (
+                    origin.x + (rect.x * scale).round() as i32,
+                    origin.y + (rect.y * scale).round() as i32,
+                    ((rect.w * scale).round() as i32).max(1),
+                    ((rect.h * scale).round() as i32).max(1),
+                )
+            });
+        let Some((x, y, w, h)) = target else {
+            if visible {
+                let _ = ShowWindow(lock, SW_HIDE);
+            }
+            return;
+        };
+        let mut cur = RECT::default();
+        let _ = GetWindowRect(lock, &mut cur);
+        if visible && (cur.left, cur.top, cur.right - cur.left, cur.bottom - cur.top) == (x, y, w, h) {
+            return;
+        }
+        let flags = if visible { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
+        let _ = SetWindowPos(lock, Some(HWND_TOPMOST), x, y, w, h, flags);
     }
 }
 
@@ -464,6 +661,106 @@ fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut MiniState) -> R) -> Option<R> {
     let cell = unsafe { ptr.as_ref() }?;
     let mut guard = cell.try_borrow_mut().ok()?;
     Some(f(&mut guard))
+}
+
+fn cursor_position() -> Option<POINT> {
+    // SAFETY: reads the pointer position into a local.
+    unsafe {
+        let mut p = POINT::default();
+        GetCursorPos(&mut p).ok()?;
+        Some(p)
+    }
+}
+
+/// Starts following a non-client press of `hit` that the window handles itself.
+fn begin_gesture(hwnd: HWND, hit: u32) -> Option<Gesture> {
+    let start = cursor_position()?;
+    // SAFETY: our window's rectangle into a local.
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    if hit == HTCAPTION {
+        Some(Gesture::Move { start, origin: (rect.left, rect.top) })
+    } else if sizing_edge(hit).is_some() {
+        Some(Gesture::Resize { edge: hit, last: start, rect })
+    } else {
+        None
+    }
+}
+
+/// Follows the captured gesture to the current pointer position.
+fn drag_gesture(hwnd: HWND) {
+    let Some(cur) = cursor_position() else { return };
+    enum Change {
+        Move(i32, i32),
+        Resize(RECT),
+    }
+    let change = with_state(hwnd, |s| {
+        let gesture = s.gesture?;
+        match gesture {
+            Gesture::Move { start, origin } => Some(Change::Move(origin.0 + cur.x - start.x, origin.1 + cur.y - start.y)),
+            Gesture::Resize { edge, last, rect } => {
+                let (dx, dy) = (cur.x - last.x, cur.y - last.y);
+                if dx == 0 && dy == 0 {
+                    return None;
+                }
+                let mut proposed = rect;
+                match edge {
+                    HTLEFT => proposed.left += dx,
+                    HTRIGHT => proposed.right += dx,
+                    HTTOP => proposed.top += dy,
+                    HTBOTTOM => proposed.bottom += dy,
+                    HTTOPLEFT => {
+                        proposed.left += dx;
+                        proposed.top += dy;
+                    }
+                    HTTOPRIGHT => {
+                        proposed.right += dx;
+                        proposed.top += dy;
+                    }
+                    HTBOTTOMLEFT => {
+                        proposed.left += dx;
+                        proposed.bottom += dy;
+                    }
+                    HTBOTTOMRIGHT => {
+                        proposed.right += dx;
+                        proposed.bottom += dy;
+                    }
+                    _ => return None,
+                }
+                let edge_wmsz = sizing_edge(edge)?;
+                let adjusted = s.resize_to(hwnd, edge_wmsz, proposed);
+                s.gesture = Some(Gesture::Resize { edge, last: cur, rect: adjusted });
+                Some(Change::Resize(adjusted))
+            }
+        }
+    })
+    .flatten();
+    if let Some(change) = change {
+        // SAFETY: moves or resizes our own window without activating it.
+        unsafe {
+            match change {
+                Change::Move(x, y) => {
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                Change::Resize(r) => {
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+                }
+            }
+        }
+    }
+}
+
+/// Finishes a drag or resize: redraws and remembers where the window ended.
+fn settle_window(hwnd: HWND) {
+    let mut r = RECT::default();
+    // SAFETY: our window's rectangle into a local.
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+        with_state(hwnd, |s| {
+            s.shown = None;
+            s.render_current(hwnd);
+            s.emit(MiniEvent::Settled((r.left, r.top)));
+        });
+    }
 }
 
 /// Interprets the `flags` field returned by `GetCursorInfo`: `Some(0)` means the cursor is hidden;
@@ -556,6 +853,7 @@ fn apply_through(hwnd: HWND, locked: bool) {
             if locked && !ans && s.hover.take().is_some() {
                 s.emit(MiniEvent::Hover(None));
             }
+            sync_lock_overlay(hwnd, s);
             (ans, s.renderer.layered())
         })
         .unwrap_or_default();
@@ -576,6 +874,19 @@ extern "system" fn mini_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             WM_ERASEBKGND => return LRESULT(1),
             // in the game it is a salvo (public issue 29): it must call nothing up
             WM_NCLBUTTONDBLCLK => return LRESULT(0),
+            // A caption or border press in the system's non-client loop activates the window, also under
+            // `WS_EX_NOACTIVATE` on Wine, and that loop moves it with `SetWindowPos` lacking `SWP_NOACTIVATE`.
+            // Wine would manage the window from then on and KWin would put it under a full-screen game.
+            WM_NCLBUTTONDOWN => {
+                if !with_state(hwnd, |s| s.own_gestures).unwrap_or(false) {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                if let Some(gesture) = begin_gesture(hwnd, wp.0 as u32) {
+                    with_state(hwnd, |s| s.gesture = Some(gesture));
+                    SetCapture(hwnd);
+                }
+                return LRESULT(0);
+            }
             // from outside only (a task killer's polite try): the program closes it by dropping `MiniWin`
             WM_CLOSE => {
                 with_state(hwnd, |s| s.emit(MiniEvent::Click(Hit::MiniClose)));
@@ -597,37 +908,15 @@ extern "system" fn mini_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 return LRESULT(0);
             }
             WM_SIZING => {
-                let edge = wp.0 as u32;
                 if let Some(rect) = (lp.0 as *mut RECT).as_mut() {
                     with_state(hwnd, |s| {
-                        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-                        let base = dpi * s.global_ui_scale;
-                        let (next_w, next_s, adjusted) = compute_mini_sizing(edge, *rect, s.width, s.scale, s.content_h, base);
-                        *rect = adjusted;
-                        let w_changed = (next_w - s.width).abs() > 0.25;
-                        let s_changed = (next_s - s.scale).abs() > 0.001;
-                        s.width = next_w;
-                        s.scale = next_s;
-                        if s_changed {
-                            s.renderer.set_ui_scale(s.global_ui_scale * next_s);
-                            s.shown = None;
-                        }
-                        if w_changed || s_changed {
-                            s.emit(MiniEvent::Sizing { width: next_w, scale: next_s });
-                        }
+                        *rect = s.resize_to(hwnd, wp.0 as u32, *rect);
                     });
                     return LRESULT(1);
                 }
             }
             WM_EXITSIZEMOVE => {
-                let mut r = RECT::default();
-                if GetWindowRect(hwnd, &mut r).is_ok() {
-                    with_state(hwnd, |s| {
-                        s.shown = None;
-                        s.render_current(hwnd);
-                        s.emit(MiniEvent::Settled((r.left, r.top)));
-                    });
-                }
+                settle_window(hwnd);
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
@@ -677,6 +966,10 @@ extern "system" fn mini_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 return LRESULT(ht as i32 as isize);
             }
             WM_MOUSEMOVE => {
+                if with_state(hwnd, |s| s.gesture.is_some()).unwrap_or(false) {
+                    drag_gesture(hwnd);
+                    return LRESULT(0);
+                }
                 let p = point();
                 let sync_through = with_state(hwnd, |s| {
                     if !std::mem::replace(&mut s.tracking, true) {
@@ -736,12 +1029,22 @@ extern "system" fn mini_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED => {
-                with_state(hwnd, |s| {
+                let lost_gesture = with_state(hwnd, |s| {
                     s.pressed = None;
-                });
+                    s.gesture.take().is_some()
+                })
+                .unwrap_or(false);
+                if lost_gesture {
+                    settle_window(hwnd);
+                }
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                if with_state(hwnd, |s| s.gesture.take().is_some()).unwrap_or(false) {
+                    let _ = ReleaseCapture();
+                    settle_window(hwnd);
+                    return LRESULT(0);
+                }
                 let p = point();
                 let sync_through = finish_click(hwnd, || {
                     with_state(hwnd, |s| {
@@ -765,8 +1068,18 @@ extern "system" fn mini_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 return LRESULT(0);
             }
             WM_SETCURSOR if lp.0 as u16 as u32 == HTCLIENT => {
-                let hand = with_state(hwnd, |s| s.hover.is_some()).unwrap_or(false);
-                SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok());
+                let cursor = with_state(hwnd, |s| match s.gesture {
+                    Some(Gesture::Resize { edge, .. }) => sizing_cursor(edge),
+                    Some(Gesture::Move { .. }) | None => {
+                        if s.hover.is_some() {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        }
+                    }
+                })
+                .unwrap_or(IDC_ARROW);
+                SetCursor(LoadCursorW(None, cursor).ok());
                 return LRESULT(1);
             }
             WM_TIMER if wp.0 == TIMER_THROUGH => {
