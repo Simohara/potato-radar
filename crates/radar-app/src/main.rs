@@ -12,6 +12,7 @@ mod flags;
 mod fonts;
 mod joint;
 mod lang;
+mod local_names;
 mod misans;
 mod news;
 mod recent;

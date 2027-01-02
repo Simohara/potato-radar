@@ -79,6 +79,8 @@ pub struct Lists<'a> {
     pub(crate) book_index: Option<&'a notebook::BookIndex>,
     /// System font families enumerated via DirectWrite, for 设置 → 显示 font selection.
     pub font_list: &'a [crate::fonts::FontEntry],
+    /// 船名使用游戏本地翻译: whether local game translation is available, and the last manual refresh's notice.
+    pub local_names: crate::local_names::Ui<'a>,
 }
 
 /// Outcome of the last feedback send, shown in place inside the feedback card.

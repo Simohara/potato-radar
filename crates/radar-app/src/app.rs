@@ -584,6 +584,9 @@ pub struct Radar {
     /// Why the folder picked by hand was not taken; empty before any, and once one is. Whether its dialog is open.
     game_pick: String,
     picking: Arc<AtomicBool>,
+    /// 船名使用游戏本地翻译: whether the selected game's local translation can be used, and the last refresh notice.
+    local_available: bool,
+    local_notice: String,
     /// 主播模式's friends mod as last looked at, and when (`tick` looks again every few seconds while 设置 is on show).
     friends: (Option<radar_core::streamer::Link>, f64),
     friends_checking: Arc<AtomicBool>,
@@ -772,6 +775,7 @@ impl Radar {
         radar.want_font();
         radar.view.share_ask = !radar.view.prefs.share_asked;
         radar.relist();
+        radar.refresh_local_names(false);
         if !radar.saved.mod_purged {
             radar.purge_mods(had);
         }
@@ -964,6 +968,7 @@ impl Radar {
         self.saved.game = Some(dir);
         self.save();
         self.relist();
+        self.refresh_local_names(false);
         self.friends_mod();
         if let (Some(i), true) = (self.chosen(), self.own) {
             crate::serve(self.port, Some(&self.games[i].path), self.view.prefs);
@@ -1179,6 +1184,8 @@ impl Radar {
             game_rows: Vec::new(),
             game_pick: String::new(),
             picking: Arc::default(),
+            local_available: false,
+            local_notice: String::new(),
             friends: (None, 0.0),
             friends_checking: Arc::default(),
             friends_epoch: 0,
@@ -1533,6 +1540,20 @@ impl Radar {
             return dir.clone();
         }
         radar_core::data::dir()
+    }
+
+    /// 船名使用游戏本地翻译: checks the selected install's game files, parses only when their hashes changed (or when
+    /// the user clicked 强制更新解析), and installs the resulting table for `Player::ship_name`.
+    fn refresh_local_names(&mut self, force: bool) {
+        let game = self.in_use().map(|i| self.games[i].path.clone());
+        let out = crate::local_names::refresh(game.as_deref(), &self.data_dir(), force);
+        self.local_available = out.available;
+        if out.available {
+            self.local_notice = if force { "已重新解析游戏船名翻译".to_string() } else { String::new() };
+        } else {
+            self.local_notice = out.problem.message().to_string();
+        }
+        crate::local_names::install(self.view.prefs.local_ship_names, out.available, out.names);
     }
 
     fn open_url(&self, url: impl Into<String>) {
@@ -2582,11 +2603,32 @@ impl Radar {
             }
             Hit::Reload => self.request_recent(),
             Hit::Account => self.cycle_account(),
+            Hit::LocalNamesInfo => {
+                self.view.local_names_info = !self.view.local_names_info;
+            }
+            Hit::LocalNamesRefresh => {
+                self.refresh_local_names(true);
+            }
             Hit::NavTheme | Hit::Toggle(_) => {
                 let which = if let Hit::Toggle(which) = hit { which } else { Toggle::Dark };
+                let local_available = self.local_available;
                 let p = &mut self.view.prefs;
                 match which {
-                    Toggle::Zh => p.zh = !p.zh,
+                    Toggle::Zh => {
+                        p.zh = !p.zh;
+                        if p.zh {
+                            p.local_ship_names = false;
+                        }
+                    }
+                    // 船名使用游戏本地翻译 and the built-in ship-name language checkbox exclude each other.
+                    Toggle::LocalNames => {
+                        if local_available {
+                            p.local_ship_names = !p.local_ship_names;
+                            if p.local_ship_names {
+                                p.zh = false;
+                            }
+                        }
+                    }
                     Toggle::Dark => p.dark = !p.dark,
                     Toggle::HardwareAcceleration => p.hardware_acceleration = !p.hardware_acceleration,
                     Toggle::Karma => p.karma = !p.karma,
@@ -2615,6 +2657,9 @@ impl Radar {
                     Toggle::Full => p.model = if p.model == Mode::Full { Mode::NoApi } else { Mode::Full },
                 }
                 self.save();
+                if matches!(which, Toggle::Zh | Toggle::LocalNames) {
+                    crate::local_names::set_pref(self.view.prefs.local_ship_names);
+                }
                 if which == Toggle::HardwareAcceleration {
                     self.apply_hardware_acceleration();
                 }
@@ -3814,7 +3859,8 @@ impl Radar {
             Some(o) => o.0 == *id,
             None => self.ended_id().as_ref() == Some(id),
         });
-        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, font_list: &self.font_list, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, battle_replay_err: battle_replay_err.map_or("", |e| e.1.as_str()), notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
+        let local_names = crate::local_names::Ui { available: self.local_available, notice: &self.local_notice };
+        Lists { history: self.history.as_deref(), recent: self.recent.as_ref(), hist_days: (!self.hist_days.is_empty()).then_some(self.hist_days.as_slice()), book_index: None, font_list: &self.font_list, local_names, me, games: &self.game_rows, game: self.in_use(), game_pick: &self.game_pick, backup: [&self.backup[0], &self.backup[1]], log_note: &self.log_note, release: self.release.as_ref().map(|r| &r.1), playback: self.playback.as_ref().filter(|_| self.opened.as_ref().is_some_and(|o| o.0 == REPLAY)), replay: &self.replay, replay_at: self.replay_at, battle_replay_err: battle_replay_err.map_or("", |e| e.1.as_str()), notes: Some(&self.notes), contacts: &self.contacts, watchlist: &self.watchlist, found: &self.found, found_targets: &self.found_targets, mod_at: &self.mod_at, friends: self.friends.0.filter(|l| self.view.prefs.streamer || *l == radar_core::streamer::Link::Unsupported), mod_in: self.mod_in, drop_failed: self.drop_failed, book_open: &self.book_open, book: self.book.as_ref(), drop_tag: self.drop_tag.as_deref(), quick: self.quick.as_ref(), from_github: self.release.as_ref().is_some_and(|r| r.0.first() == Some(&0)), running: None, feedback, replies: &self.replies }
     }
 
     fn cycle_account(&mut self) {

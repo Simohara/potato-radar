@@ -965,6 +965,22 @@ fn render_the_settings() {
     }
 }
 
+/// 船名使用游戏本地翻译: ticked/available, info unfolded, and unavailable with its notice, at three widths.
+#[test]
+#[ignore = "writes PNGs; run by hand to inspect 船名使用游戏本地翻译"]
+fn render_local_game_ship_names_settings() {
+    let dir = shots_dir();
+    let m = Model::default();
+    for w in [1060.0, 840.0, 480.0] {
+        let base = View { size: (w, 900.0), scale: 1.0, tab: Tab::Settings, topic: Some(Topic::Display), prefs: Prefs { local_ship_names: true, zh: false, ..Prefs::default() }, ..Default::default() };
+        let on = Lists { local_names: crate::local_names::Ui { available: true, notice: "" }, ..Lists::default() };
+        shoot(&dir, &format!("local-names-{w}"), &m, &on, base, None);
+        shoot(&dir, &format!("local-names-info-{w}"), &m, &on, View { local_names_info: true, ..base }, None);
+        let off = Lists { local_names: crate::local_names::Ui { available: false, notice: crate::local_names::Problem::Lesta.message() }, ..Lists::default() };
+        shoot(&dir, &format!("local-names-off-{w}"), &m, &off, base, None);
+    }
+}
+
 #[test]
 #[ignore = "writes PNGs; run by hand to inspect 帮助和反馈"]
 fn render_help_and_feedback() {

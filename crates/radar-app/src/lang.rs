@@ -630,6 +630,16 @@ const EXTRA: &[(&str, [&str; 3])] = &[
     ("2:00 起计直接伤害与侦察/潜伤折算，目标按开局整局估算", ["From 2:00, counts direct damage plus spot/potential credit against opening goal.", "2:00以降は直接ダメージと観測/潜在換算を開局目標に対して集計します。", "2:00 起計直接傷害與偵察/潛傷折算，目標按開局整局估算"]),
     ("没导出成：无法列出数据目录，未导出备份", ["Export failed: cannot list the data folder", "書き出せませんでした：データフォルダーを読み取れません", "沒匯出成：無法列出資料目錄，未匯出備份"]),
     ("没导出成：无法列出对局日志目录，未导出备份", ["Export failed: cannot list the battle log folder", "書き出せませんでした：戦闘ログのフォルダーを読み取れません", "沒匯出成：無法列出對局日誌目錄，未匯出備份"]),
+    ("船名使用游戏本地翻译", ["Use local game ship names", "ゲーム内の艦名を使用", "船名使用遊戲本地翻譯"]),
+    ("强制更新解析", ["Force refresh", "強制更新", "強制更新解析"]),
+    ("勾选后显示游戏内船名（官方译文，叠加本地船名 mod），不受雷达界面语言影响。与内置船名选项互斥；取消勾选不会自动恢复内置选项。游戏更新或改动 mod 后船名没有自动更新时，点「强制更新解析」重新读取。", ["When ticked, ship names are shown as in your game (official translations with local ship-name mods), regardless of this program's interface language. Mutually exclusive with the built-in ship-name option; unticking does not restore that option automatically. If names do not update after a game update or mod change, click “Force refresh” to read them again.", "チェックすると、ゲーム内の艦名（公式訳にローカルの艦名 mod を重ねたもの）を表示します。表示言語の設定には影響されません。組み込みの艦名オプションとは排他で、チェックを外しても自動では戻りません。ゲーム更新や mod の変更後に艦名が更新されない場合は「強制更新」を押して再読み込みしてください。", "勾選後顯示遊戲內船名（官方譯文，疊加本地船名 mod），不受雷達介面語言影響。與內建船名選項互斥；取消勾選不會自動恢復內建選項。遊戲更新或改動 mod 後船名沒有自動更新時，點「強制更新解析」重新讀取。"]),
+    ("已重新解析游戏船名翻译", ["Ship names refreshed from the game", "ゲーム内の艦名を再解析しました", "已重新解析遊戲船名翻譯"]),
+    ("未找到游戏目录，无法使用游戏内船名", ["Game folder not found: game ship names are unavailable", "ゲームフォルダーが見つからないため、ゲーム内の艦名は使用できません", "找不到遊戲目錄，無法使用遊戲內船名"]),
+    ("莱服暂不支持游戏内船名翻译", ["Game ship names are not supported on Lesta yet", "Lesta ではゲーム内の艦名はまだ使用できません", "萊服暫不支援遊戲內船名翻譯"]),
+    ("无法识别游戏区服，无法使用游戏内船名", ["Cannot identify the game region: game ship names are unavailable", "ゲームのサーバーを判別できないため、ゲーム内の艦名は使用できません", "無法辨識遊戲區服，無法使用遊戲內船名"]),
+    ("无法识别游戏界面语言，无法使用游戏内船名", ["Cannot identify the game's display language: game ship names are unavailable", "ゲームの表示言語を判別できないため、ゲーム内の艦名は使用できません", "無法辨識遊戲介面語言，無法使用遊戲內船名"]),
+    ("读取游戏翻译文件失败", ["Could not read the game's translation files", "ゲームの翻訳ファイルを読み込めませんでした", "讀取遊戲翻譯檔案失敗"]),
+    ("解析游戏翻译文件失败", ["Could not parse the game's translation files", "ゲームの翻訳ファイルを解析できませんでした", "解析遊戲翻譯檔案失敗"]),
 ];
 
 static TABLE: LazyLock<Table> = LazyLock::new(|| {
@@ -778,6 +788,7 @@ impl Table {
         // a ship's or a map's own name in that language is said as it is
         if lang == Lang::Zh
             || !s.chars().any(han)
+            || crate::local_names::is_known_name(s)
             || (matches!(lang, Lang::Ja | Lang::Tw) && crate::battle::is_ship_name(s))
             || (lang == Lang::Ja && crate::battle::is_map_name(s))
         {

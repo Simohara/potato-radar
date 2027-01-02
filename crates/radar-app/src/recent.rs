@@ -306,6 +306,11 @@ pub fn brief_ship_name(b: &Brief, ships: &HashMap<String, ShipInfo>, zh: bool) -
 
 fn name_of(key: &str, info: Option<&ShipInfo>, zh: bool) -> String {
     let id = key.trim_end_matches('L'); // `Row::ship_key` of a Lesta battle
+    if let Some(s) = info
+        && let Some(name) = crate::local_names::for_parts(id, &s.nation, &s.kind, s.lesta || key.len() != id.len())
+    {
+        return name.to_string();
+    }
     let en = info.map(|s| s.name.as_str()).filter(|n| !n.is_empty());
     crate::battle::local_ship_name_for(id, zh, info.is_some_and(|s| s.lesta)).or(en).unwrap_or(id).to_string()
 }
