@@ -7526,3 +7526,45 @@ fn display_font_sliders_drag_snap_and_reset() {
     assert_eq!(r.saved.prefs.font_weight, view::FONT_WEIGHT_DEFAULT);
     assert_eq!(r.saved.prefs.font_size, view::FONT_SIZE_DEFAULT);
 }
+
+#[test]
+fn local_ship_name_toggle_excludes_builtin_and_remembers_tick_when_disabled() {
+    let (_tx, news) = channel();
+    let mut r = Radar::bare(0, Box::new(Flat), news, None, Saved::default());
+    r.view.size = (1060.0, 1100.0);
+    r.local_available = true;
+    r.shelf(view::Topic::Display);
+    assert!(r.view.prefs.zh && !r.view.prefs.local_ship_names, "old default unchanged");
+    assert!(r.at(Hit::Toggle(Toggle::LocalNames)).is_some());
+    // ticking local names unticks the built-in ship-name language checkbox
+    r.press(Hit::Toggle(Toggle::LocalNames));
+    assert!(r.view.prefs.local_ship_names && !r.view.prefs.zh);
+    // ticking the built-in one unticks local names
+    r.press(Hit::Toggle(Toggle::Zh));
+    assert!(r.view.prefs.zh && !r.view.prefs.local_ship_names);
+    // ticking local names again then unticking it leaves both off (English names), not auto-restored
+    r.press(Hit::Toggle(Toggle::LocalNames));
+    r.press(Hit::Toggle(Toggle::LocalNames));
+    assert!(!r.view.prefs.local_ship_names && !r.view.prefs.zh);
+    // info icon unfolds and folds the explanation
+    r.press(Hit::LocalNamesInfo);
+    assert!(r.view.local_names_info);
+    let shown: String = r.scene().items.iter().filter_map(|i| match &i.kind {
+        kit::scene::Kind::Text { text, .. } | kit::scene::Kind::Styled { text, .. } => Some(text.to_string()),
+        _ => None,
+    }).collect::<Vec<_>>().join("");
+    assert!(shown.contains("勾选后显示游戏内船名"), "{shown}");
+    r.press(Hit::LocalNamesInfo);
+    assert!(!r.view.local_names_info);
+    // unavailable: the checkbox is not clickable, the force button still is and reports why
+    r.view.prefs.local_ship_names = true;
+    r.local_available = false;
+    r.bump_scene();
+    r.settle();
+    assert!(r.at(Hit::Toggle(Toggle::LocalNames)).is_none());
+    assert!(r.at(Hit::LocalNamesRefresh).is_some());
+    r.press(Hit::LocalNamesRefresh);
+    assert!(!r.local_available);
+    assert_eq!(r.local_notice, crate::local_names::Problem::NoGame.message());
+    assert!(r.view.prefs.local_ship_names, "remembered while unavailable");
+}

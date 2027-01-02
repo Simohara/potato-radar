@@ -599,6 +599,8 @@ pub enum Toggle {
     Dark,
     HardwareAcceleration,
     Zh,
+    /// 船名使用游戏本地翻译: reads the player's own game mo files (mutually exclusive with `Zh`).
+    LocalNames,
     Karma,
     Yuyuko,
     /// 主播模式: the names as the streamer mod shows them.
@@ -896,6 +898,10 @@ pub struct Prefs {
     pub hardware_acceleration: bool,
     pub dark_style: DarkStyle,
     pub zh: bool,
+    /// 船名使用游戏本地翻译: ship names come from the player's game files (preference alone; the runtime also needs
+    /// local translation detection to succeed). Off by default, as before this feature existed.
+    #[serde(default)]
+    pub local_ship_names: bool,
     pub karma: bool,
     pub yuyuko: bool,
     /// Which name a map goes by.
@@ -1086,6 +1092,7 @@ impl Default for Prefs {
             hardware_acceleration: true,
             dark_style: DarkStyle::Original,
             zh: true,
+            local_ship_names: false,
             karma: true,
             yuyuko: true,
             maps: Maps::Asia,
@@ -1263,6 +1270,9 @@ pub enum Hit {
     DarkStyle(DarkStyle),
     /// One of the three languages, in 设置.
     Lang(Lang),
+    /// 设置 → 显示: 强制更新解析 of 船名使用游戏本地翻译, and its info icon (click to unfold the explanation).
+    LocalNamesRefresh,
+    LocalNamesInfo,
     /// The project's website, and its Privacy Policy page (Store edition), in 设置.
     Site,
     Privacy,
@@ -1434,6 +1444,8 @@ pub struct View {
     pub help_tab: HelpTab,
     /// 设置: the category of 全部设置 on show; none: 快捷设置.
     pub topic: Option<Topic>,
+    /// 设置 → 显示: the info paragraph of 船名使用游戏本地翻译 is unfolded.
+    pub local_names_info: bool,
     /// 导入好友分组: the groups ticked, a bit each by their place in `Lists::found`; the window asking whether the
     /// mod may go into the game is open, and for which of the two that use it.
     pub pick: u32,

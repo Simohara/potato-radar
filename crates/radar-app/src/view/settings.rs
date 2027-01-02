@@ -293,6 +293,12 @@ fn display(pen: &mut Pen, d: &Lists, v: &View, card: &mut Card) {
         let row = card.row(pen, ROW);
         toggle(pen, v, row, Toggle::Zh);
     }
+    // 船名使用游戏本地翻译: shown in every language (English has no 中文船名 row above, so this stands alone there).
+    let row = card.row(pen, ROW);
+    local_names_row(pen, d, v, row);
+    if v.local_names_info || !d.local_names.notice.is_empty() {
+        local_names_note(pen, d, v, card);
+    }
     // 地图名: one of three; Japanese or English in a Japanese window, where Asia and China both stand for the Japanese name
     if matches!(lang, Lang::Zh | Lang::Ja) {
         let row = card.row(pen, ROW);
@@ -458,6 +464,67 @@ fn dark_choices(pen: &mut Pen, row: f32, v: &View) {
     pen.check(Rect::new(box_x, row + 14.0, 20.0, 20.0), 2.0, true);
 }
 
+/// The info paragraph of 船名使用游戏本地翻译, unfolded by clicking its ⓘ.
+const LOCAL_NAMES_INFO: &str = "勾选后显示游戏内船名（官方译文，叠加本地船名 mod），不受雷达界面语言影响。与内置船名选项互斥；取消勾选不会自动恢复内置选项。游戏更新或改动 mod 后船名没有自动更新时，点「强制更新解析」重新读取。";
+
+/// 船名使用游戏本地翻译: right-aligned `[label] [check] [强制更新解析] [ⓘ]`, in every interface language.
+/// It is greyed and not clickable only when the game/locale cannot be used (Lesta, no game, unknown locale, unreadable).
+fn local_names_row(pen: &mut Pen, d: &Lists, v: &View, row: f32) {
+    let (_, right) = pen.pane;
+    let available = d.local_names.available;
+    let info = Rect::new(right - INSET - 18.0, row + (ROW - 18.0) / 2.0, 18.0, 18.0);
+    let button_ink = choice(TEXT, false, v.hover == Some(Hit::LocalNamesRefresh));
+    let button_w = pen.width("强制更新解析", button_ink) + 20.0;
+    let button = Rect::new(info.x - S3 - button_w, row + 10.0, button_w, 28.0);
+    let check_x = button.x - S4 - 20.0;
+    let label = if available { NAME } else { (BODY, 600, MUTE) };
+    let label_w = pen.width("船名使用游戏本地翻译", label);
+    let label_x = check_x - S2 - label_w;
+    pen.text("船名使用游戏本地翻译", label_x, row + base(ROW, label.0), Align::Left, label);
+    pen.check(Rect::new(check_x, row + 14.0, 20.0, 20.0), 2.0, v.prefs.local_ship_names);
+    if available {
+        pen.hit(Rect::new(label_x - S2, row, (check_x + 20.0 + S2) - (label_x - S2), ROW), Hit::Toggle(Toggle::LocalNames));
+    }
+    pen.fill(button.x, button.y, button.w, button.h, 6.0, Color::hex(if v.hover == Some(Hit::LocalNamesRefresh) { 0xdde1e5 } else { 0xe6e9ec }, 1.0));
+    pen.text("强制更新解析", button.x + button.w / 2.0, row + base(ROW, TEXT), Align::Center, button_ink);
+    pen.hit(button, Hit::LocalNamesRefresh);
+    let lit = v.hover == Some(Hit::LocalNamesInfo) || v.local_names_info;
+    pen.fill(info.x, info.y, info.w, info.h, 9.0, if lit { INK } else { Color::hex(0x8a929b, 1.0) });
+    pen.text("i", info.x + info.w / 2.0, row + base(ROW, 12.0), Align::Center, (12.0, 700, WHITE));
+    pen.hit(info, Hit::LocalNamesInfo);
+}
+
+/// The unfolded info paragraph and/or the last refresh notice, in the card under the row.
+fn local_names_note(pen: &mut Pen, d: &Lists, v: &View, card: &mut Card) {
+    let (left, right) = pen.pane;
+    let room = (right - left - 2.0 * INSET).max(80.0);
+    let info_ink = (NOTE, 400, MUTE);
+    let mut rows: Vec<(String, Ink)> = Vec::new();
+    let info;
+    if v.local_names_info {
+        info = crate::lang::t(LOCAL_NAMES_INFO);
+        for line in wrap(&info, room, &|s| pen.wide(s, info_ink)) {
+            rows.push((line, info_ink));
+        }
+    }
+    let notice;
+    if !d.local_names.notice.is_empty() {
+        notice = crate::lang::t(d.local_names.notice);
+        let ink = if d.local_names.available { (NOTE, 400, US) } else { (NOTE, 400, THEM) };
+        for line in wrap(&notice, room, &|s| pen.wide(s, ink)) {
+            rows.push((line, ink));
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let height = 8.0 + 22.0 * rows.len() as f32 + 4.0;
+    let row = card.row(pen, height);
+    for (i, (line, ink)) in rows.into_iter().enumerate() {
+        pen.put(&line, left + INSET, row + 8.0 + 22.0 * i as f32 + base(22.0, ink.0), Align::Left, ink);
+    }
+}
+
 /// A switch: the whole row a click, the box on the right.
 fn toggle(pen: &mut Pen, v: &View, row: f32, which: Toggle) {
     let p = &v.prefs;
@@ -478,8 +545,8 @@ fn toggle(pen: &mut Pen, v: &View, row: f32, which: Toggle) {
         Toggle::PersonalOperator => ("共享个人修正", p.personal_operator, "set_personal_operator"),
         Toggle::Update => ("自动更新", p.update, "set_update"),
         Toggle::HardwareAcceleration => ("硬件加速", p.hardware_acceleration, "set_hardware_acceleration"),
-        // those of 重点 itself, and the modes (`modes`)
-        Toggle::Sink | Toggle::Why | Toggle::Podium | Toggle::Medals | Toggle::Upload(_) => return,
+        // those of 重点 itself, the local names row (drawn by `local_names_row`) and the modes (`modes`)
+        Toggle::LocalNames | Toggle::Sink | Toggle::Why | Toggle::Podium | Toggle::Medals | Toggle::Upload(_) => return,
     };
     let (left, right) = pen.pane;
     pen.hit(Rect::new(left, row, right - left, ROW), Hit::Toggle(which));

@@ -36,6 +36,9 @@ pub struct Ship {
     pub stand_in: Option<String>,
     #[serde(default)]
     pub lesta: bool,
+    /// The catalog's nation (empty in old logs): the local game translation key needs it.
+    #[serde(default)]
+    pub nation: String,
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -833,8 +836,12 @@ impl Player {
         self.status == "bot" || self.flags.afk_bot
     }
 
-    /// In the window's language, or the English name when `zh` (设置's local names) is off.
+    /// In the window's language, or the English name when `zh` (设置's local names) is off. With 船名使用游戏本地翻译
+    /// on and a local game translation available, the effective game name comes first (and ignores `zh`).
     pub fn ship_name(&self, zh: bool) -> &str {
+        if let Some(name) = crate::local_names::for_ship(&self.ship) {
+            return name;
+        }
         local_ship_name_for(&self.ship.id, zh, self.ship.lesta).unwrap_or(&self.ship.name)
     }
 

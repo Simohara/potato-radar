@@ -10662,3 +10662,26 @@ fn inter_num_vf_interpolates_continuously() {
         prev_ink = Some(ink);
     }
 }
+
+#[test]
+fn local_game_ship_names_controls_exist_in_every_language_and_info_unfolds() {
+    let on = Lists { local_names: crate::local_names::Ui { available: true, notice: "" }, ..Default::default() };
+    for lang in [Lang::Zh, Lang::Tw, Lang::En, Lang::Ja] {
+        let p = super::page(&Model::default(), &on, &View { tab: Tab::Settings, topic: Some(Topic::Display), size: (840.0, 1500.0), prefs: Prefs { lang, ..Default::default() }, ..view() }, &Flat);
+        assert!(p.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::LocalNames)), "{lang:?} local names checkbox");
+        assert!(p.hits.iter().any(|h| h.1 == Hit::LocalNamesRefresh), "{lang:?} force refresh");
+        assert!(p.hits.iter().any(|h| h.1 == Hit::LocalNamesInfo), "{lang:?} info icon");
+        assert!(p.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::Zh)) == (lang != Lang::En), "{lang:?} original checkbox only outside English");
+    }
+    // Unavailable: checkbox is not clickable; the button and info icon still are.
+    let off = Lists { local_names: crate::local_names::Ui { available: false, notice: "读取游戏翻译文件失败" }, ..Default::default() };
+    let p = super::page(&Model::default(), &off, &View { tab: Tab::Settings, topic: Some(Topic::Display), size: (840.0, 1500.0), ..view() }, &Flat);
+    assert!(!p.hits.iter().any(|h| h.1 == Hit::Toggle(Toggle::LocalNames)));
+    assert!(p.hits.iter().any(|h| h.1 == Hit::LocalNamesRefresh) && p.hits.iter().any(|h| h.1 == Hit::LocalNamesInfo));
+    assert!(texts(&p).contains(&"读取游戏翻译文件失败"));
+    // Info unfolded: explanation and notice are drawn.
+    let p = super::page(&Model::default(), &off, &View { tab: Tab::Settings, topic: Some(Topic::Display), size: (840.0, 1500.0), local_names_info: true, ..view() }, &Flat);
+    let all = texts(&p).join("");
+    assert!(all.contains("勾选后显示游戏内船名"), "{all}");
+    assert!(all.contains("强制更新解析"));
+}
